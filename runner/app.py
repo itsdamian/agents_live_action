@@ -1,13 +1,20 @@
 """Runner service entry point (plan E7). Only this service may talk to Docker."""
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI
 
 from auth import DEFAULT_TOKEN_FILE, load_or_create_token, require_token
+from sandbox import SandboxManager
+from workspaces import router as workspaces_router
+
+log = logging.getLogger("runner")
 
 
 def _env_allowlist() -> list[str]:
@@ -26,7 +33,17 @@ def create_app(
     docker_client_factory: Callable[[], Any] | None = None,
     image_allowlist: list[str] | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="ala-runner", docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # Remove sandboxes left behind by a previous run (plan E7, spec R10).
+        try:
+            await asyncio.to_thread(lambda: SandboxManager(
+                app.state.docker_factory(), app.state.image_allowlist).cleanup_stale())
+        except Exception:  # noqa: BLE001 - Docker may be down; /health reports it
+            log.warning("start-up cleanup skipped: Docker unavailable", exc_info=True)
+        yield
+
+    app = FastAPI(title="ala-runner", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.token = load_or_create_token(
         token_path or os.environ.get("RUNNER_TOKEN_FILE", DEFAULT_TOKEN_FILE))
     app.state.docker_factory = docker_client_factory or _default_docker_client
@@ -53,7 +70,7 @@ def create_app(
             return {"status": "degraded", "docker": False, "images": []}
 
     app.include_router(api)
-    app.include_router(APIRouter(prefix="/v1", dependencies=[Depends(require_token)]))
+    app.include_router(workspaces_router)
     return app
 
 
