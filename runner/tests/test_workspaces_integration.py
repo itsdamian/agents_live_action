@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import create_app
-from conftest import IMAGE, create_ws, make_tar
+from conftest import IMAGE, create_ws, make_tar, run
 
 pytestmark = pytest.mark.integration
 
@@ -156,15 +156,6 @@ def test_failed_start_leaves_nothing_behind(real_app, docker_client):
 # ---- Task 4: exec -----------------------------------------------------------
 import json  # noqa: E402
 import threading  # noqa: E402
-
-
-def run(client, ws_id, argv, timeout_s=30, **kw):
-    """POST exec and return the list of NDJSON events."""
-    with client.stream("POST", f"/v1/workspaces/{ws_id}/exec",
-                       json={"argv": argv, "timeout_s": timeout_s, **kw}) as r:
-        assert r.status_code == 200, r.read()
-        assert r.headers["content-type"].startswith("application/x-ndjson")
-        return [json.loads(line) for line in r.iter_lines() if line]
 
 
 def test_exec_streams_started_then_exited(real_app, docker_client):

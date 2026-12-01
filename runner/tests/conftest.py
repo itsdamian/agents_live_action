@@ -75,3 +75,12 @@ def create_ws(client, tar=None, image=IMAGE, env=None, ttl_s=60):
         data={"spec": json.dumps({"image": image, "env": env or {}, "ttl_s": ttl_s})},
         files={"files": ("w.tar", tar if tar is not None else make_tar({"hello.txt": "hi\n"}))},
     )
+
+
+def run(client, ws_id, argv, timeout_s=30, **kw):
+    """POST exec and return the list of NDJSON events."""
+    with client.stream("POST", f"/v1/workspaces/{ws_id}/exec",
+                       json={"argv": argv, "timeout_s": timeout_s, **kw}) as r:
+        assert r.status_code == 200, r.read()
+        assert r.headers["content-type"].startswith("application/x-ndjson")
+        return [json.loads(line) for line in r.iter_lines() if line]
