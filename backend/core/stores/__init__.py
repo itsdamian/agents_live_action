@@ -307,7 +307,7 @@ class RunRepository(Protocol):
 AGENT_UPDATABLE_FIELDS = frozenset(
     {"kind", "display_name", "duty", "look", "system_prompt", "llm", "max_retries"}
 )
-AGENT_KINDS = ("make", "check")
+AGENT_KINDS = ("make", "check", "run")
 # Built-ins are listed first, in station order.
 BUILTIN_ORDER = {"pm": 0, "swe": 1, "qa": 2}
 

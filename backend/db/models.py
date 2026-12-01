@@ -56,7 +56,7 @@ APPROVALS = ("none", "after_swe", "after_qa")
 TASK_SOURCES = ("yaml", "todo", "api")
 RUN_OUTCOMES = ("done", "failed")
 STEP_KINDS = ("station", "rework", "gate")
-AGENT_KINDS = ("make", "check")
+AGENT_KINDS = ("make", "check", "run")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
