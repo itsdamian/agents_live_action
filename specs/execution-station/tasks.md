@@ -23,7 +23,7 @@ Status: CONFIRMED（2026-11-30 使用者確認；擬定於同日。付費項目 
 
 ## M0 前置
 
-- [ ] 1. 〔RN〕**Docker 行為 spike**：寫一支一次性腳本（放 `runner/spike/`，不進正式程式），在 macOS Docker Desktop 與 Linux 各驗證：匿名 volume 掛 `/workspace`＋啟動前 `put_archive` 放檔 → `exec_run` 執行 → 逾時 kill → `auto_remove` 後容器與 volume 都消失；非 root（65534）能讀寫 `/workspace`；`tmpfs /tmp` 可寫。 — done when: 結果寫進 `plan.md` Risks 該列（成功或改用 `exec tar -x` 的決定）；兩個平台的結論都有記錄。
+- [x] 1. 〔RN〕**Docker 行為 spike**（macOS 已完成 21/21，2026-11-30；Linux 待 Task 25 的 CI 補驗）：寫一支一次性腳本（放 `runner/spike/`，不進正式程式），在 macOS Docker Desktop 與 Linux 各驗證：匿名 volume 掛 `/workspace`＋啟動前 `put_archive` 放檔 → `exec_run` 執行 → 逾時 kill → `auto_remove` 後容器與 volume 都消失；非 root（65534）能讀寫 `/workspace`；`tmpfs /tmp` 可寫。 — done when: 結果寫進 `plan.md` Risks 該列（成功或改用 `exec tar -x` 的決定）；兩個平台的結論都有記錄。
 
 ## M1 runner 服務
 

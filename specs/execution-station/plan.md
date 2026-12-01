@@ -91,8 +91,8 @@ Status: CONFIRMED（2026-11-26 使用者確認：Go＋Java 範本、Java 只保�
   - `DELETE /v1/workspaces/{id}`。
   - 全部需要 `Authorization: Bearer <token>`，錯了回 401。
 - **密鑰零設定**：runner 第一次啟動時產生隨機 token，寫入具名 volume `runner-secret` 的檔案；backend 以唯讀掛載同一個 volume 讀取。不需要使用者在 `.env` 設定。
-- **沙盒容器參數（寫死，呼叫端不能改）**：`network_mode="none"`、`user="65534:65534"`、`read_only=True`、`tmpfs={"/tmp": "size=256m"}`、匿名 volume 掛在 `/workspace`（`working_dir`）、`cap_drop=["ALL"]`、`security_opt=["no-new-privileges"]`、`mem_limit="1g"`、`memswap_limit="1g"`、`nano_cpus=1e9`、`pids_limit=256`、`environment` 只有 spec 的 `env`、`labels={"ala.runner": "1"}`、`auto_remove=True`，容器指令為 `["sleep", str(ttl_s)]`（存活時間到了自己結束並被移除，處理後端重啟留下的孤兒，spec R10）。
-- 檔案在容器啟動前用 `put_archive` 放進 `/workspace`；每個指令用 `exec_run`（argv、不經 shell）在 worker thread 執行；逾時 → kill 整個容器，該指令記為 `timed_out`，後續指令標「因逾時未執行」。
+- **沙盒容器參數（寫死，呼叫端不能改）**：`network_mode="none"`、`user="65534:65534"`、`read_only=True`、`tmpfs={"/tmp": "size=256m"}`、匿名 volume 掛在 `/workspace`，`working_dir="/workspace/src"`（volume 根目錄屬 root，檔案放在 65534 擁有的 `src/` 子目錄，見 Risks，Task 1 spike）、`cap_drop=["ALL"]`、`security_opt=["no-new-privileges"]`、`mem_limit="1g"`、`memswap_limit="1g"`、`nano_cpus=1e9`、`pids_limit=256`、`environment` 只有 spec 的 `env`、`labels={"ala.runner": "1"}`、`auto_remove=True`，容器指令為 `["sleep", str(ttl_s)]`（存活時間到了自己結束並被移除，處理後端重啟留下的孤兒，spec R10）。
+- 檔案在容器啟動前用 `put_archive` 放進 `/workspace/src`；每個指令用 `exec_run`（argv、不經 shell）在 worker thread 執行；逾時 → kill 整個容器，該指令記為 `timed_out`，後續指令標「因逾時未執行」。
 - 輸出上限：每指令保留開頭 64 KB＋結尾，總計 ≤ 1 MB，超過標 `truncated`。
 - 同時工作區上限 `RUNNER_MAX_WORKSPACES`（預設 2），超過時排隊（`asyncio.Semaphore`）。
 - 啟動時清除帶 `ala.runner=1` 標籤的殘留容器。
@@ -172,7 +172,7 @@ Status: CONFIRMED（2026-11-26 使用者確認：Go＋Java 範本、Java 只保�
 | runner 掛 Docker socket＝持有主機 root 權限 | runner 不處理 LLM、不讀 `.env`、不對主機開 port、要密鑰；容器參數寫死、映像檔允許清單在 runner 端檢查；只在 `compose.runner.yml` 啟用；README 寫清楚風險；日後可換 gVisor（`RUNNER_RUNTIME`）。 |
 | 沙盒逃逸或資源耗盡 | 無網路、非 root、唯讀根目錄、`cap_drop ALL`、`no-new-privileges`、記憶體／CPU／程序數上限、逾時殺容器、存活時間到自動移除；AC6 逐項有測試。 |
 | 機密進沙盒 | 工作區排除 `.env*`、`.git/`；路徑規則擋 `.env`；`env` 的 key 檢查；runner 不帶任何環境變數進沙盒；AC6／AC7 測試。 |
-| `put_archive` 與匿名 volume、`auto_remove` 的實際行為（含 Docker Desktop） | 第一個任務先做 spike：在 macOS Docker Desktop 與 GitHub Linux runner 各驗證「放檔→執行→逾時 kill→移除後 volume 也消失」，不符時改用 `exec tar -x`。 |
+| `put_archive` 與匿名 volume、`auto_remove` 的實際行為（含 Docker Desktop） | **Task 1 spike 已做（2026-11-30，macOS Docker Desktop／Server 29.8.0，`runner/spike/spike_docker.py`，21/21 通過）**：匿名 volume＋啟動前 `put_archive`、非 root 讀寫、`tmpfs /tmp`、唯讀根、無網路、`exec_run` 結束碼、kill 後容器與 volume 一併消失（`auto_remove`）、`sleep ttl` 到期自行消失、`cap_drop`／`no-new-privileges`／記憶體／pids 設定皆確認。**發現一項修正**：匿名 volume 的根目錄屬於 root，`put_archive` 無法改它（tar 的 `.` 項無效、唯讀根不能寫 `/`），非 root 因此不能寫 `/workspace`；改成 tar 內放 65534 擁有的 `src/` 子目錄、`working_dir=/workspace/src`（已驗證可寫檔、建目錄、覆蓋）。不需要改用 `exec tar -x`。Linux 尚未驗證：本機沒有 Linux，由 CI 的 runner job（Task 25）執行同一支 spike 腳本，結果補記於此。 |
 | LLM 不照檔案清單格式輸出 | 格式說明簡短、附範例；解析不到檔案時以 `failed` 退件並附格式說明，讓 SWE 修正；記錄格式錯誤次數供觀察。 |
 | 相依套件無法下載（沙盒無網路） | 第一版只支援標準函式庫、vendor 或映像檔內建的相依（spec 非目標）；Go 範本設 `GOPROXY=off`、`GOFLAGS=-mod=mod` 讓錯誤訊息清楚；Java 範本預熱標準 plugin 與 JUnit 5、以 `mvn -o` 執行；README 說明。 |
 | Maven 預熱清單不夠（Spring Boot 等大量相依的專案跑不起來） | 第一版明確只保證「純 JDK＋JUnit 5」的 Maven 專案；預熱清單集中在 `runner/images/java/` 一處，之後可擴充或改成專案自帶映像檔。 |
