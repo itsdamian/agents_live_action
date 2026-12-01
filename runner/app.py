@@ -17,9 +17,17 @@ from workspaces import router as workspaces_router
 log = logging.getLogger("runner")
 
 
+# Images of the backend's built-in templates (backend/core/execution/templates.py); a test keeps
+# the two lists in sync. RUNNER_IMAGE_ALLOWLIST only adds to them.
+BUILTIN_IMAGES = [
+    "golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
+]
+
+
 def _env_allowlist() -> list[str]:
     raw = os.environ.get("RUNNER_IMAGE_ALLOWLIST", "")
-    return [s.strip() for s in raw.split(",") if s.strip()]
+    extra = [s.strip() for s in raw.split(",") if s.strip()]
+    return BUILTIN_IMAGES + [i for i in extra if i not in BUILTIN_IMAGES]
 
 
 def _default_docker_client() -> Any:

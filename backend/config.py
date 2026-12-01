@@ -88,6 +88,53 @@ def is_mock_check_fail_first() -> bool:
     return (os.environ.get(MOCK_CHECK_FAIL_FIRST_ENV) or "").strip().lower() in _TRUTHY
 
 
+MOCK_RUN_FAIL_FIRST_ENV = "MOCK_RUN_FAIL_FIRST"
+
+
+def is_mock_run_fail_first() -> bool:
+    """``MOCK_RUN_FAIL_FIRST`` truthy: the Mock SWE's first file manifest does not compile, so a
+    Mock run shows the execution station failing once and then passing after the rework."""
+
+    return (os.environ.get(MOCK_RUN_FAIL_FIRST_ENV) or "").strip().lower() in _TRUTHY
+
+
+# ---------------------------------------------------------------------------
+# Execution station / runner (execution-station plan E1)
+# ---------------------------------------------------------------------------
+
+RUNNER_MODES = ("off", "remote", "fake")
+DEFAULT_RUNNER_TOKEN_FILE = "/run/runner-secret/token"
+
+
+def get_runner_mode() -> str:
+    """``RUNNER_MODE``: ``off`` (default, no run seats can execute), ``remote`` (the runner service)
+    or ``fake`` (in-process FakeRunner for tests/demos). Anything else counts as ``off`` with a warning."""
+
+    raw = (os.environ.get("RUNNER_MODE") or "").strip().lower()
+    if not raw:
+        return "off"
+    if raw not in RUNNER_MODES:
+        logging.getLogger(__name__).warning(
+            "RUNNER_MODE=%r is not one of %s; using 'off'.", raw, ", ".join(RUNNER_MODES)
+        )
+        return "off"
+    return raw
+
+
+def get_runner_url() -> str:
+    return (os.environ.get("RUNNER_URL") or "").strip().rstrip("/")
+
+
+def get_runner_token_file() -> str:
+    return (os.environ.get("RUNNER_TOKEN_FILE") or "").strip() or DEFAULT_RUNNER_TOKEN_FILE
+
+
+def is_fake_runner_fail_first() -> bool:
+    """``FAKE_RUNNER_FAIL_FIRST`` truthy: the FakeRunner fails each task's first required command once."""
+
+    return (os.environ.get("FAKE_RUNNER_FAIL_FIRST") or "").strip().lower() in _TRUTHY
+
+
 MOCK_STEP_DELAY_MS_ENV = "MOCK_STEP_DELAY_MS"
 _warned_mock_step_delay: set[str] = set()
 
