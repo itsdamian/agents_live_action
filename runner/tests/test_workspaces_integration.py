@@ -151,3 +151,138 @@ def test_failed_start_leaves_nothing_behind(real_app, docker_client):
     app.state.sandbox = SandboxManager(Client(docker_client), [IMAGE])
     assert create_ws(client).status_code == 503
     assert docker_client.containers.list(all=True, filters={"label": "ala.runner=1"}) == []
+
+
+# ---- Task 4: exec -----------------------------------------------------------
+import json  # noqa: E402
+import threading  # noqa: E402
+
+
+def run(client, ws_id, argv, timeout_s=30, **kw):
+    """POST exec and return the list of NDJSON events."""
+    with client.stream("POST", f"/v1/workspaces/{ws_id}/exec",
+                       json={"argv": argv, "timeout_s": timeout_s, **kw}) as r:
+        assert r.status_code == 200, r.read()
+        assert r.headers["content-type"].startswith("application/x-ndjson")
+        return [json.loads(line) for line in r.iter_lines() if line]
+
+
+def test_exec_streams_started_then_exited(real_app, docker_client):
+    app, client = real_app
+    ws = create_ws(client).json()["id"]
+    ev = run(client, ws, ["cat", "hello.txt"])
+    assert [e["type"] for e in ev] == ["started", "exited"]
+    x = ev[1]
+    assert x["exit_code"] == 0 and x["output"] == "hi\n"
+    assert x["timed_out"] is False and x["truncated"] is False and x["duration_ms"] >= 0
+
+
+def test_exec_reports_exit_code_and_merges_stderr(real_app):
+    app, client = real_app
+    ws = create_ws(client).json()["id"]
+    x = run(client, ws, ["sh", "-c", "echo out; echo err >&2; exit 3"])[-1]
+    assert x["exit_code"] == 3
+    assert "out" in x["output"] and "err" in x["output"]
+
+
+def test_exec_runs_argv_without_a_shell(real_app):
+    app, client = real_app
+    ws = create_ws(client).json()["id"]
+    x = run(client, ws, ["echo", "$HOME; id -u && `whoami`"])[-1]
+    assert x["output"].strip() == "$HOME; id -u && `whoami`"
+
+
+def test_exec_runs_as_65534_in_workspace_src(real_app):
+    app, client = real_app
+    ws = create_ws(client).json()["id"]
+    assert run(client, ws, ["id", "-u"])[-1]["output"].strip() == "65534"
+    assert run(client, ws, ["pwd"])[-1]["output"].strip() == "/workspace/src"
+
+
+def test_exec_missing_executable_is_127_not_an_error(real_app):
+    app, client = real_app
+    ws = create_ws(client).json()["id"]
+    x = run(client, ws, ["definitely-not-a-command"])[-1]
+    assert x["type"] == "exited" and x["exit_code"] == 127
+    assert "not found" in x["output"]
+
+
+def test_exec_unknown_workspace_is_404(real_app):
+    app, client = real_app
+    r = client.post("/v1/workspaces/" + "0" * 32 + "/exec", json={"argv": ["ls"]})
+    assert r.status_code == 404
+
+
+def test_exec_timeout_kills_the_container(real_app, docker_client):
+    app, client = real_app
+    ws = create_ws(client).json()["id"]
+    t0 = time.time()
+    x = run(client, ws, ["sleep", "60"], timeout_s=2)[-1]
+    elapsed = time.time() - t0
+    assert x["timed_out"] is True and x["exit_code"] == -1
+    assert elapsed < 10, elapsed
+    assert gone(docker_client, f"ala-ws-{ws}")
+    # later commands on that workspace cannot run
+    assert client.post(f"/v1/workspaces/{ws}/exec", json={"argv": ["ls"]}).status_code == 404
+
+
+def test_exec_truncates_huge_output_keeping_head_and_tail(real_app):
+    app, client = real_app
+    ws = create_ws(client).json()["id"]
+    script = "echo START; head -c 400000 /dev/zero | tr '\\0' 'a'; echo; echo END"
+    x = run(client, ws, ["sh", "-c", script], max_output_bytes=100_000)[-1]
+    assert x["truncated"] is True and x["exit_code"] == 0
+    assert x["output"].startswith("START") and x["output"].rstrip().endswith("END")
+    assert "[truncated" in x["output"]
+    assert len(x["output"].encode()) < 100_000 + 200
+
+
+def test_third_workspace_waits_for_a_free_slot(real_app, docker_client):
+    app, client = real_app  # RUNNER_MAX_WORKSPACES defaults to 2
+    first = create_ws(client).json()["id"]
+    create_ws(client)
+    result = {}
+
+    def third():
+        result["r"] = create_ws(client)
+
+    t = threading.Thread(target=third)
+    t.start()
+    t.join(timeout=2)
+    assert t.is_alive(), "third workspace should be queued, not rejected or created"
+    assert len(docker_client.containers.list(filters={"label": "ala.runner=1"})) == 2
+    assert client.delete(f"/v1/workspaces/{first}").status_code == 204
+    t.join(timeout=15)
+    assert not t.is_alive() and result["r"].status_code == 201
+
+
+def test_slot_is_freed_by_ttl_expiry_without_a_delete(tmp_path, docker_client):
+    app = create_app(token_path=str(tmp_path / "t"), image_allowlist=[IMAGE], max_workspaces=1)
+    with TestClient(app) as client:
+        client.headers["Authorization"] = f"Bearer {app.state.token}"
+        create_ws(client, ttl_s=5)  # never deleted
+        t0 = time.time()
+        r = create_ws(client, ttl_s=5)  # waits for the first one's ttl + grace
+        assert r.status_code == 201 and time.time() - t0 < 30
+        client.delete(f"/v1/workspaces/{r.json()['id']}")
+
+
+def test_queue_wait_times_out_with_503(tmp_path, docker_client):
+    app = create_app(token_path=str(tmp_path / "t"), image_allowlist=[IMAGE],
+                     max_workspaces=1, queue_timeout_s=1)
+    with TestClient(app) as client:
+        client.headers["Authorization"] = f"Bearer {app.state.token}"
+        first = create_ws(client).json()["id"]
+        assert create_ws(client).status_code == 503
+        client.delete(f"/v1/workspaces/{first}")
+
+
+def test_timeout_frees_the_slot(tmp_path, docker_client):
+    app = create_app(token_path=str(tmp_path / "t"), image_allowlist=[IMAGE], max_workspaces=1)
+    with TestClient(app) as client:
+        client.headers["Authorization"] = f"Bearer {app.state.token}"
+        ws = create_ws(client).json()["id"]
+        assert run(client, ws, ["sleep", "60"], timeout_s=1)[-1]["timed_out"] is True
+        r = create_ws(client)  # would block if the slot had leaked
+        assert r.status_code == 201
+        client.delete(f"/v1/workspaces/{r.json()['id']}")

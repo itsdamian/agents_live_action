@@ -32,6 +32,8 @@ def create_app(
     token_path: str | None = None,
     docker_client_factory: Callable[[], Any] | None = None,
     image_allowlist: list[str] | None = None,
+    max_workspaces: int | None = None,
+    queue_timeout_s: float | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -48,6 +50,8 @@ def create_app(
         token_path or os.environ.get("RUNNER_TOKEN_FILE", DEFAULT_TOKEN_FILE))
     app.state.docker_factory = docker_client_factory or _default_docker_client
     app.state.image_allowlist = image_allowlist if image_allowlist is not None else _env_allowlist()
+    app.state.max_workspaces = max_workspaces or int(os.environ.get("RUNNER_MAX_WORKSPACES", "2"))
+    app.state.queue_timeout_s = queue_timeout_s or float(os.environ.get("RUNNER_QUEUE_TIMEOUT_S", "900"))
 
     # Every route (including /health) requires the shared token.
     api = APIRouter(dependencies=[Depends(require_token)])

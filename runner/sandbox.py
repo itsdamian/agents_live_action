@@ -13,7 +13,9 @@ import posixpath
 import re
 import tarfile
 import threading
+import time
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 SANDBOX_UID = 65534
@@ -27,6 +29,11 @@ SECRET_KEY_RE = re.compile(r"(_KEY|_TOKEN|_SECRET)$", re.IGNORECASE)
 MAX_TAR_BYTES = 32 * 1024 * 1024       # uncompressed payload (project copy ≤ 20 MB + SWE files ≤ 5 MB)
 MAX_TAR_FILES = 20000
 MIN_TTL_S, MAX_TTL_S = 5, 3600
+MAX_EXEC_TIMEOUT_S = 1200
+MAX_OUTPUT_BYTES = 1024 * 1024         # per command (plan E7)
+HEAD_BYTES = 64 * 1024                 # kept from the start of the output
+MIN_OUTPUT_BYTES = 1024
+TTL_GRACE_S = 3                        # slot is freed this long after the container's own ttl
 
 
 class SandboxError(Exception):
@@ -52,6 +59,45 @@ class DockerUnavailable(SandboxError):
 
 class WorkspaceNotFound(SandboxError):
     status = 404
+
+
+class Busy(SandboxError):
+    status = 503
+
+
+class OutputBuffer:
+    """Keeps the head and the tail of a command's output, never more than `limit` bytes
+    (plus a one-line marker), however much the command prints."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(MIN_OUTPUT_BYTES, min(limit, MAX_OUTPUT_BYTES))
+        self.head_size = min(HEAD_BYTES, self.limit // 2)
+        self.tail_size = self.limit - self.head_size
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total = 0
+
+    def add(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        room = self.head_size - len(self.head)
+        if room > 0:
+            self.head += chunk[:room]
+            chunk = chunk[room:]
+        if chunk:
+            self.tail += chunk
+            if len(self.tail) > self.tail_size:
+                del self.tail[: len(self.tail) - self.tail_size]
+
+    @property
+    def truncated(self) -> bool:
+        return self.total > self.limit
+
+    def text(self) -> str:
+        dec = lambda b: bytes(b).decode("utf-8", errors="replace")  # noqa: E731
+        if not self.truncated:
+            return dec(self.head + self.tail)
+        dropped = self.total - self.limit
+        return dec(self.head) + f"\n…[truncated {dropped} bytes]…\n" + dec(self.tail)
 
 
 def repack_tar(data: bytes, max_bytes: int = MAX_TAR_BYTES, max_files: int = MAX_TAR_FILES) -> bytes:
@@ -139,11 +185,25 @@ def validate_env(env: Any) -> dict[str, str]:
 
 
 class SandboxManager:
-    def __init__(self, client: Any, allowlist: list[str], runtime: str | None = None) -> None:
+    def __init__(self, client: Any, allowlist: list[str], runtime: str | None = None,
+                 max_workspaces: int = 2, queue_timeout_s: float = 900) -> None:
         self.client = client
         self.allowlist = list(allowlist)
         self.runtime = runtime or None
+        self.queue_timeout_s = queue_timeout_s
         self._lock = threading.Lock()
+        # Concurrency limit: a slot is taken when a workspace is created and given back on
+        # delete, on a timed-out kill, or (as a safety net) shortly after its ttl.
+        self._slots = threading.BoundedSemaphore(max(1, max_workspaces))
+        self._held: dict[str, threading.Timer] = {}
+
+    def release(self, ws_id: str) -> None:
+        """Give a workspace's slot back. Idempotent."""
+        with self._lock:
+            timer = self._held.pop(ws_id, None)
+        if timer is not None:
+            timer.cancel()
+            self._slots.release()
 
     # -- helpers ---------------------------------------------------------
     @staticmethod
@@ -181,8 +241,22 @@ class SandboxManager:
         if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or not (MIN_TTL_S <= ttl_s <= MAX_TTL_S):
             raise BadRequest(f"ttl_s must be an integer in [{MIN_TTL_S}, {MAX_TTL_S}]")
         archive = repack_tar(files_tar)
-        self._ensure_image(image)
+        if not self._slots.acquire(timeout=self.queue_timeout_s):
+            raise Busy("too many running workspaces; timed out waiting for a free slot")
+        ok = False
+        try:
+            ws_id = self._create_locked_slot(image, env, ttl_s, archive)
+            ok = True
+        finally:
+            if not ok:
+                self._slots.release()
+        return ws_id
 
+    def _create_locked_slot(self, image: str, env: dict[str, str], ttl_s: int, archive: bytes) -> str:
+        import docker
+        import docker.errors as de
+
+        self._ensure_image(image)
         ws_id = uuid.uuid4().hex
         kwargs: dict[str, Any] = dict(
             image=image,
@@ -216,6 +290,11 @@ class SandboxManager:
             if container is not None:
                 self._force_remove(container)
             raise DockerUnavailable(f"cannot start sandbox: {e}") from e
+        timer = threading.Timer(ttl_s + TTL_GRACE_S, self.release, [ws_id])
+        timer.daemon = True
+        with self._lock:
+            self._held[ws_id] = timer
+        timer.start()
         return ws_id
 
     def get(self, ws_id: str) -> Any:
@@ -233,10 +312,13 @@ class SandboxManager:
     def delete(self, ws_id: str) -> None:
         """Idempotent: a workspace that is already gone is fine."""
         try:
-            container = self.get(ws_id)
-        except WorkspaceNotFound:
-            return
-        self._force_remove(container)
+            try:
+                container = self.get(ws_id)
+            except WorkspaceNotFound:
+                return
+            self._force_remove(container)
+        finally:
+            self.release(ws_id)
 
     @staticmethod
     def _force_remove(container: Any) -> None:
@@ -253,6 +335,66 @@ class SandboxManager:
             if getattr(e, "status_code", None) == 409:
                 return
             raise
+
+    def prepare_exec(self, ws_id: str, argv: list[str], timeout_s: int,
+                     max_output_bytes: int = MAX_OUTPUT_BYTES) -> Iterator[dict[str, Any]]:
+        """Validate and look the workspace up now (so the API can answer 404 before it
+        starts streaming), then return the event stream for the command."""
+        container = self.get(ws_id)
+        container.reload()
+        if container.status != "running":
+            raise WorkspaceNotFound(f"workspace is not running: {ws_id}")
+        return self._exec_events(container, ws_id, argv, timeout_s, max_output_bytes)
+
+    def _exec_events(self, container: Any, ws_id: str, argv: list[str], timeout_s: int,
+                     max_output_bytes: int) -> Iterator[dict[str, Any]]:
+        import docker.errors as de
+
+        yield {"type": "started"}
+        api = self.client.api
+        buf = OutputBuffer(max_output_bytes)
+        timed_out = threading.Event()
+
+        def on_timeout() -> None:
+            # Kill the whole container (also stops fork bombs); auto_remove cleans it up.
+            timed_out.set()
+            try:
+                container.kill()
+            except Exception:  # noqa: BLE001 - already gone is fine
+                pass
+            self.release(ws_id)
+
+        timer = threading.Timer(timeout_s, on_timeout)
+        timer.daemon = True
+        timer.start()
+        t0 = time.perf_counter()
+        exit_code: int | None = None
+        try:
+            try:
+                eid = api.exec_create(container.id, argv, user=f"{SANDBOX_UID}:{SANDBOX_UID}",
+                                      workdir=WORKDIR, stdout=True, stderr=True)["Id"]
+                for chunk in api.exec_start(eid, stream=True):
+                    buf.add(chunk)
+                exit_code = api.exec_inspect(eid).get("ExitCode")
+            except de.DockerException as e:
+                if timed_out.is_set():
+                    pass  # the container was killed under the command; expected
+                elif "executable file not found" in str(e) or "no such file or directory" in str(e):
+                    exit_code = 127
+                    buf.add(f"{argv[0]}: executable file not found\n".encode())
+                else:
+                    yield {"type": "error", "message": f"docker error: {e}"}
+                    return
+        finally:
+            timer.cancel()
+        yield {
+            "type": "exited",
+            "exit_code": -1 if timed_out.is_set() or exit_code is None else exit_code,
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+            "timed_out": timed_out.is_set(),
+            "truncated": buf.truncated,
+            "output": buf.text(),
+        }
 
     def cleanup_stale(self) -> int:
         """Remove every container this runner ever labelled (called on start-up)."""

@@ -4,12 +4,16 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Iterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 from auth import require_token
-from sandbox import MAX_TAR_BYTES, BadRequest, SandboxError, SandboxManager, WorkspaceNotFound
+from sandbox import (MAX_EXEC_TIMEOUT_S, MAX_OUTPUT_BYTES, MAX_TAR_BYTES, MIN_OUTPUT_BYTES, BadRequest,
+                     SandboxError, SandboxManager, WorkspaceNotFound)
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(require_token)])
 _lock = threading.Lock()
@@ -22,7 +26,9 @@ def get_manager(request: Request) -> SandboxManager:
         mgr = getattr(app.state, "sandbox", None)
         if mgr is None:
             mgr = SandboxManager(app.state.docker_factory(), app.state.image_allowlist,
-                                 runtime=os.environ.get("RUNNER_RUNTIME"))
+                                 runtime=os.environ.get("RUNNER_RUNTIME"),
+                                 max_workspaces=app.state.max_workspaces,
+                                 queue_timeout_s=app.state.queue_timeout_s)
             app.state.sandbox = mgr
     return mgr
 
@@ -61,3 +67,27 @@ def delete_workspace(ws_id: str, mgr: SandboxManager = Depends(get_manager)) -> 
     except SandboxError as e:
         raise to_http(e) from e
     return Response(status_code=204)
+
+
+class ExecRequest(BaseModel):
+    argv: list[str] = Field(min_length=1, max_length=32)
+    timeout_s: int = Field(default=120, ge=1, le=MAX_EXEC_TIMEOUT_S)
+    max_output_bytes: int = Field(default=MAX_OUTPUT_BYTES, ge=MIN_OUTPUT_BYTES, le=MAX_OUTPUT_BYTES)
+
+
+@router.post("/workspaces/{ws_id}/exec")
+def exec_in_workspace(ws_id: str, body: ExecRequest,
+                      mgr: SandboxManager = Depends(get_manager)) -> StreamingResponse:
+    if any(not a for a in body.argv):
+        raise HTTPException(status_code=422, detail="argv entries must be non-empty strings")
+    try:
+        events: Iterator[dict[str, Any]] = mgr.prepare_exec(
+            ws_id, body.argv, body.timeout_s, body.max_output_bytes)
+    except SandboxError as e:
+        raise to_http(e) from e
+
+    def ndjson() -> Iterator[bytes]:
+        for ev in events:
+            yield (json.dumps(ev, ensure_ascii=False) + "\n").encode()
+
+    return StreamingResponse(ndjson(), media_type="application/x-ndjson")

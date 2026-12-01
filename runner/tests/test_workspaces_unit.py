@@ -141,3 +141,57 @@ def test_delete_with_malformed_id_is_a_noop(client):
     h = {"Authorization": f"Bearer {app.state.token}"}
     assert c.delete("/v1/workspaces/..%2Fetc", headers=h).status_code in (204, 404)
     assert c.delete("/v1/workspaces/not-hex", headers=h).status_code == 204
+
+
+# ---- exec: output buffer and request validation (no Docker) ----
+from sandbox import HEAD_BYTES, OutputBuffer  # noqa: E402
+
+
+def test_output_buffer_keeps_everything_under_the_limit():
+    b = OutputBuffer(10_000)
+    for part in (b"hello ", b"world"):
+        b.add(part)
+    assert b.text() == "hello world" and not b.truncated
+
+
+def test_output_buffer_keeps_head_and_tail_and_bounds_memory():
+    b = OutputBuffer(100_000)
+    b.add(b"HEAD" + b"x" * 500_000)
+    b.add(b"y" * 500_000 + b"TAIL")
+    assert b.truncated and b.total == 1_000_008
+    assert len(b.head) == 50_000 and len(b.tail) == 50_000  # head = limit // 2 for small limits
+    text = b.text()
+    assert text.startswith("HEAD") and text.endswith("TAIL")
+    assert "[truncated 900008 bytes]" in text
+    assert len(text) < 100_000 + 100
+
+
+def test_output_buffer_default_limit_keeps_a_64k_head():
+    b = OutputBuffer(1024 * 1024)
+    b.add(b"x" * 3_000_000)
+    assert len(b.head) == HEAD_BYTES and len(b.head) + len(b.tail) == 1024 * 1024
+
+
+def test_output_buffer_small_limit_and_bad_utf8():
+    b = OutputBuffer(1)  # clamped to the minimum
+    assert b.limit == 1024
+    b.add("é".encode()[:1] + b"ok")  # a cut multi-byte char must not raise
+    assert "ok" in b.text()
+
+
+def test_exec_requires_token_and_validates_body(client):
+    app, c = client
+    url = "/v1/workspaces/" + "a" * 32 + "/exec"
+    assert c.post(url, json={"argv": ["ls"]}).status_code == 401
+    h = {"Authorization": f"Bearer {app.state.token}"}
+    for bad in ({}, {"argv": []}, {"argv": [""]}, {"argv": ["ls"], "timeout_s": 0},
+                {"argv": ["ls"], "timeout_s": 99999}, {"argv": ["ls"], "max_output_bytes": 5},
+                {"argv": ["ls"] * 33}, {"argv": [1]}):
+        assert c.post(url, json=bad, headers=h).status_code == 422, bad
+
+
+def test_exec_unknown_or_malformed_workspace_is_404(client):
+    app, c = client
+    h = {"Authorization": f"Bearer {app.state.token}"}
+    # malformed id is rejected before Docker is touched (FakeDocker would raise)
+    assert c.post("/v1/workspaces/not-hex/exec", json={"argv": ["ls"]}, headers=h).status_code == 404
