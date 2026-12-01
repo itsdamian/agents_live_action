@@ -99,6 +99,8 @@ class AgentResult:
     llm_model: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    # Station-specific details (the execution station puts ``passed`` and per-command results here).
+    meta: dict | None = None
 
 
 class BaseAgent(ABC):
