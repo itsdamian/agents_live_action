@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -311,6 +312,11 @@ def get_task_detail(project_id: str, task_id: str, request: Request) -> dict:
         }
         for path in list_deliverables(project_path, task_id)
     ]
+
+    for run in runs:
+        for execution in run.get("executions", []):
+            name = Path(execution["report_path"]).name if execution.get("report_path") else None
+            execution["report_url"] = f"{base}/deliverables/{name}" if name else None
 
     return {
         "task": detail,

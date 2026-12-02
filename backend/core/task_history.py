@@ -7,6 +7,7 @@ for every event of a project before the event goes out (DB mode only: it needs a
 
 * ``task:created`` starts a run (an unfinished older run of the task is closed as superseded).
 * ``station:update`` done / error / rework and ``task:approved`` / ``task:rejected`` add steps.
+* ``run:executed`` adds an execution (``task_run_executions``) of the run seat.
 * ``usage:update`` refreshes the run's cost and tokens, re-summed from the usage records since
   the run started (the records are the truth; numbers in the event are never added up, so a
   restart neither loses nor double-counts anything).
@@ -111,6 +112,12 @@ class HistoryRecorder:
                 run.id, kind="gate", at=self._clock(), station=data.get("station"),
                 status="approved" if event == "task:approved" else "rejected",
                 note=data.get("note") if event == "task:rejected" else None,
+            )
+        elif event == "run:executed":
+            run = await self._run(project_id, data["task_id"])
+            await self._runs.add_execution(
+                run.id, station=data["station"], passed=bool(data["passed"]),
+                commands=data.get("commands") or [], report_path=data.get("report_path"), at=self._clock(),
             )
         elif event == "usage:update":
             await self._refresh_totals(await self._run(project_id, data["task_id"]))

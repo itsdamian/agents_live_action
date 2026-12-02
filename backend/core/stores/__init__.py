@@ -116,6 +116,23 @@ class StepRecord:
 
 
 @dataclass(frozen=True)
+class ExecutionRecord:
+    """One pass of an execution station in a run (``task_run_executions`` row).
+
+    ``seq`` counts the passes of ``station`` within the run (1, 2, ... after each rework);
+    ``commands`` has one entry per command and never the output (that is in the report file).
+    """
+
+    run_id: int
+    station: str
+    seq: int
+    passed: bool
+    commands: list[dict]
+    report_path: str | None
+    at: datetime
+
+
+@dataclass(frozen=True)
 class MigratedRun:
     """The ``imported`` history run created for a task that had already finished (plan D3 (3))."""
 
@@ -280,6 +297,21 @@ class RunRepository(Protocol):
         """Append a step; ``seq`` is the run's highest seq plus one (from 1, no gaps)."""
 
     async def list_steps(self, run_id: int) -> list[StepRecord]: ...
+
+    async def add_execution(
+        self,
+        run_id: int,
+        *,
+        station: str,
+        passed: bool,
+        commands: Sequence[dict],
+        report_path: str | None,
+        at: datetime,
+    ) -> ExecutionRecord:
+        """Record one pass of an execution station; ``seq`` is that station's highest seq in the run plus one."""
+
+    async def list_executions(self, run_id: int) -> list[ExecutionRecord]:
+        """The run's executions, oldest first."""
 
     async def update_totals(
         self, run_id: int, *, cost_usd: float, input_tokens: int, output_tokens: int

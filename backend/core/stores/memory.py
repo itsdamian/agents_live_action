@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 
 from core.stores import (
+    ExecutionRecord,
     AGENT_KINDS,
     AGENT_UPDATABLE_FIELDS,
     TASK_SOURCES,
@@ -201,6 +202,7 @@ class InMemoryRunRepository:
     def __init__(self) -> None:
         self._runs: dict[int, RunRecord] = {}
         self._steps: dict[int, list[StepRecord]] = {}
+        self._executions: dict[int, list[ExecutionRecord]] = {}
         self._next_id = 0
 
     async def open_run(
@@ -227,6 +229,7 @@ class InMemoryRunRepository:
         )
         self._runs[run.id] = run
         self._steps[run.id] = []
+        self._executions[run.id] = []
         return self._copy(run)
 
     @staticmethod
@@ -271,6 +274,25 @@ class InMemoryRunRepository:
 
     async def list_steps(self, run_id: int) -> list[StepRecord]:
         return list(self._steps.get(run_id, []))
+
+    async def add_execution(
+        self,
+        run_id: int,
+        *,
+        station: str,
+        passed: bool,
+        commands: Sequence[dict],
+        report_path: str | None,
+        at: datetime,
+    ) -> ExecutionRecord:
+        executions = self._executions[run_id]  # KeyError for an unknown run, like a foreign-key error
+        seq = 1 + sum(1 for e in executions if e.station == station)
+        record = ExecutionRecord(run_id, station, seq, bool(passed), deepcopy(list(commands)), report_path, at)
+        executions.append(record)
+        return deepcopy(record)
+
+    async def list_executions(self, run_id: int) -> list[ExecutionRecord]:
+        return [deepcopy(e) for e in self._executions.get(run_id, [])]
 
     async def update_totals(
         self, run_id: int, *, cost_usd: float, input_tokens: int, output_tokens: int

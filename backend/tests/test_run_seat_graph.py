@@ -74,7 +74,7 @@ def test_passing_run_goes_straight_to_qa(tmp_path):
     assert len(executed) == 1
     d = executed[0]
     assert (d["station"], d["attempt"], d["passed"], d["files"]) == ("runner", 1, True, 2)
-    assert d["report_path"].endswith("_runner.md") and [c["argv"][0] for c in d["commands"]][:2] == ["gofmt", "go"]
+    assert d["report_path"].endswith("_runner_report.md") and [c["argv"][0] for c in d["commands"]][:2] == ["gofmt", "go"]
     assert "output" not in d["commands"][0]
     assert f.live == set() and len(f.deleted) == 1
     # the deliverable is the full report; QA sees the report through upstream

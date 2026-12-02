@@ -552,7 +552,9 @@ class PipelineGraphRunner:
                 return {"error": result.error or f"{seat.id.upper()} station failed"}
             meta = result.meta or {}
             passed = bool(meta.get("passed"))
-            paths = await orch._persist_deliverable(task, seat.id, meta.get("report_full") or result.output)
+            paths = await orch._persist_deliverable(
+                task, seat.id, meta.get("report_full") or result.output, name_suffix="_report"
+            )
             attempt = (state.get("run_attempts") or {}).get(seat.id, 0) + 1
             await orch._emit(EVENT_RUN_EXECUTED, {
                 "task_id": task.id, "station": seat.id, "attempt": attempt, "passed": passed,

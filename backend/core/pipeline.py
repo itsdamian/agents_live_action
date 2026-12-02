@@ -932,7 +932,7 @@ class PipelineOrchestrator:
         )
 
     async def _persist_deliverable(
-        self, task: Task, station: str, content: str | None
+        self, task: Task, station: str, content: str | None, name_suffix: str = ""
     ) -> list[str]:
         """Write a station's output to disk and return the project-relative paths.
 
@@ -948,7 +948,7 @@ class PipelineOrchestrator:
                 write_deliverable,
                 self.project_path,
                 task.id,
-                agent.name,
+                agent.name + name_suffix,
                 content,
             )
         except OSError:  # pragma: no cover - defensive I/O guard

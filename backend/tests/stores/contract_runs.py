@@ -111,6 +111,36 @@ class RunRepositoryContract:
 
         self.run(scenario())
 
+    def test_executions_number_per_station_and_run(self, repo):
+        async def scenario():
+            r1 = await repo.open_run("p", "t1", started_at=at(0))
+            r2 = await repo.open_run("p", "t2", started_at=at(0))
+            cmds = [{"argv": ["go", "build", "./..."], "exit_code": 1, "duration_ms": 12, "timed_out": False}]
+            e1 = await repo.add_execution(r1.id, station="runner", passed=False, commands=cmds,
+                                          report_path="deliverables/t1/01_runner_report.md", at=at(1))
+            e2 = await repo.add_execution(r1.id, station="runner", passed=True, commands=[], report_path=None, at=at(2))
+            e3 = await repo.add_execution(r1.id, station="other", passed=True, commands=[], report_path=None, at=at(3))
+            e4 = await repo.add_execution(r2.id, station="runner", passed=True, commands=[], report_path=None, at=at(4))
+            assert [(e.station, e.seq) for e in (e1, e2, e3, e4)] == [
+                ("runner", 1), ("runner", 2), ("other", 1), ("runner", 1)]
+            listed = await repo.list_executions(r1.id)
+            assert [(e.station, e.seq, e.passed) for e in listed] == [
+                ("runner", 1, False), ("runner", 2, True), ("other", 1, True)]
+            assert listed[0].commands == cmds and listed[0].commands is not cmds
+            assert listed[0].report_path == "deliverables/t1/01_runner_report.md" and listed[1].report_path is None
+            assert (listed[0].run_id, listed[0].at) == (r1.id, at(1))
+            assert [e.run_id for e in await repo.list_executions(r2.id)] == [r2.id]
+            assert await repo.list_executions(10**9) == []
+
+        self.run(scenario())
+
+    def test_execution_for_an_unknown_run_is_refused(self, repo):
+        async def scenario():
+            with pytest.raises(Exception):
+                await repo.add_execution(10**9, station="runner", passed=True, commands=[], report_path=None, at=at(0))
+
+        self.run(scenario())
+
     def test_update_totals_and_finish_run(self, repo):
         async def scenario():
             run = await repo.open_run("p", "t1", started_at=at(0))
