@@ -80,3 +80,34 @@ def validate_project_execution(raw: Any) -> ExecutionSettings:
     if settings.enabled:
         check_image_allowed(settings.image)
     return settings
+
+
+# -- Mock SWE output: the smallest manifest that passes the template's commands -------------------
+
+_GO_MOD = "module example.com/hello\n\ngo 1.21\n"
+_GO_SRC = (
+    "package hello\n\n"
+    "// Greet returns a greeting for name.\n"
+    "func Greet(name string) string {\n"
+    '\treturn "Hello, " + name + "!"\n'
+    "}\n"
+)
+_GO_SRC_BROKEN = _GO_SRC.replace('"!"', "exclamation")  # undefined: exclamation
+_GO_TEST = (
+    "package hello\n\n"
+    'import "testing"\n\n'
+    "func TestGreet(t *testing.T) {\n"
+    '\tif got := Greet("Go"); got != "Hello, Go!" {\n'
+    '\t\tt.Fatalf("Greet() = %q", got)\n'
+    "\t}\n"
+    "}\n"
+)
+
+
+def mock_manifest(template: str, broken: bool = False) -> str | None:
+    """File manifest of the Mock SWE for ``template`` (``broken``: does not compile); ``None`` if unknown."""
+
+    if template != "go":
+        return None
+    files = {"go.mod": _GO_MOD, "hello.go": _GO_SRC_BROKEN if broken else _GO_SRC, "hello_test.go": _GO_TEST}
+    return "".join(f"```go path={path}\n{body}```\n" for path, body in files.items())

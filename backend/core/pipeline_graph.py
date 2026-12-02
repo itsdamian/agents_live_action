@@ -391,7 +391,7 @@ class PipelineGraphRunner:
         return {
             f"{seat.id}_output": outputs[seat.id]
             for seat in lineup.seats[: lineup.index(seat_id)]
-            if not seat.builtin and outputs.get(seat.id) is not None
+            if not seat.builtin and seat.kind != "run" and outputs.get(seat.id) is not None
         }
 
     async def pm(self, state: PipelineState, *, lineup: Lineup = DEFAULT_LINEUP) -> dict:
@@ -443,6 +443,10 @@ class PipelineGraphRunner:
         task = self._task(state)
         context = {"swe_output": task.swe_output, "pm_output": task.pm_output}
         context.update(self._custom_upstream(state, lineup, STATION_QA))
+        # The real execution result of a run seat in front of QA (plan E6); absent on the default lineup.
+        for seat in lineup.seats[: lineup.index(STATION_QA)]:
+            if seat.kind == "run" and (state.get("outputs") or {}).get(seat.id) is not None:
+                context["execution_report"] = state["outputs"][seat.id]
         result = await self._orch._run_station(STATION_QA, task, context)
         if not result.success:
             return {"error": result.error or "QA agent failed"}

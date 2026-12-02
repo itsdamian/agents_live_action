@@ -303,3 +303,22 @@ def validate_llm_choice(value, *, allow_null: bool = True) -> list[dict]:
     if value.get("model") not in ANTHROPIC_MODELS:
         return [_error("llm", f"model 只能是 {'、'.join(ANTHROPIC_MODELS)} 其中之一")]
     return []
+
+
+def execution_mode_for(lineup: Lineup, seat_id: str, template: str | None) -> tuple[str, str] | None:
+    """The prompt mode of a seat in a lineup with a run seat (execution-station plan E6).
+
+    ``("manifest", template)`` for a make seat with a run seat after it, ``("report", template)``
+    for a check seat with a run seat in front of it, else ``None`` (the text-only note stays).
+    """
+
+    kinds = [seat.kind for seat in lineup.seats]
+    if "run" not in kinds or template is None:
+        return None
+    index = lineup.index(seat_id)
+    kind = kinds[index]
+    if kind == "make" and "run" in kinds[index + 1:]:
+        return ("manifest", template)
+    if kind == "check" and "run" in kinds[:index]:
+        return ("report", template)
+    return None

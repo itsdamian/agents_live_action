@@ -43,7 +43,7 @@ from tenacity import (
     wait_exponential,
 )
 
-from core.llm_client import LLMClient, get_llm_client
+from core.llm_client import FILE_MANIFEST_MARKER_PREFIX, LLMClient, get_llm_client
 from core.project_scanner import DEFAULT_PROJECTS_DIR
 from models.agent import AgentConfig
 from models.task import Status, Task
@@ -75,6 +75,50 @@ NO_EXECUTION_NOTE = {
         "不能只因為缺少執行輸出就判 FAIL；可以列出應該執行的指令。"
     ),
 }
+
+# With a run (execution) seat in the lineup (execution-station plan E6): the make seats in front
+# of it hand over files, the reviewers behind it get the real execution report.
+
+def file_manifest_marker(template: str) -> str:
+    return f"{FILE_MANIFEST_MARKER_PREFIX}{template}]]"
+
+
+FILE_MANIFEST_NOTE = {
+    "en": (
+        "Note: after you, a sandbox will build and test your work (no network, only the standard "
+        "toolchain; the sandbox runs the project's configured commands, you cannot run anything yourself). "
+        "Hand over every file as a fenced block whose info string carries the project-relative path, e.g. "
+        "```go path=core/hello.go. Blocks without path= are not placed in the sandbox. Paths must be "
+        "relative (no absolute paths, no .., nothing under .git, .env*, agents/, deliverables/, logs/). "
+        "Include everything needed to compile, including the module file. You may suggest extra commands "
+        "in one ```run-commands block holding a JSON array of argv arrays; only allow-listed programs run. "
+        "If you receive an execution report, fix exactly what it shows. {marker}"
+    ),
+    "zh": (
+        "注意：你之後會有一個沙盒實際編譯並測試你的成果（沒有網路、只有標準工具鏈；沙盒執行專案設定好的指令，"
+        "你自己不能執行任何東西）。請把每個檔案放在帶專案內相對路徑的程式碼區塊，例如 ```go path=core/hello.go；"
+        "沒有 path= 的區塊不會放進沙盒。路徑必須是相對路徑（不可用絕對路徑、..，也不可放在 .git、.env*、"
+        "agents/、deliverables/、logs/ 底下）。要包含編譯所需的一切，包括模組檔。可以用一個 ```run-commands "
+        "區塊（JSON 陣列，每個元素是 argv 陣列）建議額外指令，只有允許清單內的程式會執行。"
+        "收到執行報告時，請精準修正報告顯示的問題。{marker}"
+    ),
+}
+
+EXECUTION_REPORT_NOTE = {
+    "en": (
+        "Note: the upstream execution report shows the real result of building and testing the code "
+        "in a sandbox. Base your judgement of whether it compiles and passes its tests on that report; "
+        "judge everything else by reading the code."
+    ),
+    "zh": (
+        "注意：上游的執行報告是程式碼在沙盒中實際編譯與測試的結果。能否編譯、測試是否通過，"
+        "以該報告為準；其餘部分依程式碼審查判斷。"
+    ),
+}
+
+
+def file_manifest_note(template: str, lang: str = "en") -> str:
+    return FILE_MANIFEST_NOTE[lang].format(marker=file_manifest_marker(template))
 
 
 @dataclass
@@ -172,12 +216,32 @@ class BaseAgent(ABC):
 
     # -- LLM access with retry ----------------------------------------------
 
-    def with_no_execution_note(self, system_prompt: str | None, lang: str = "en") -> str | None:
-        """``system_prompt`` plus :data:`NO_EXECUTION_NOTE` for a real LLM; unchanged for Mock."""
+    # Set by the runtime when the lineup has a run seat (see models.lineup.execution_mode_for):
+    # ("manifest", template) for a make seat in front of it, ("report", template) for a reviewer
+    # behind it. ``None`` (the default, and every lineup without a run seat) keeps the text-only note.
+    execution_mode: tuple[str, str] | None = None
 
-        if self.llm_client.is_mock:
-            return system_prompt
-        note = NO_EXECUTION_NOTE[lang]
+    def with_no_execution_note(self, system_prompt: str | None, lang: str = "en") -> str | None:
+        """``system_prompt`` plus the note matching this agent's lineup, for a real LLM.
+
+        Without a run seat that is :data:`NO_EXECUTION_NOTE`; with one, :data:`FILE_MANIFEST_NOTE`
+        (make seats in front of it) or :data:`EXECUTION_REPORT_NOTE` (reviewers behind it). A Mock
+        gets no note, except the bare manifest marker that makes the Mock SWE emit a file manifest.
+        """
+
+        mode = self.execution_mode
+        if mode is None:
+            if self.llm_client.is_mock:
+                return system_prompt
+            note = NO_EXECUTION_NOTE[lang]
+        else:
+            kind, template = mode
+            if kind == "manifest":
+                note = file_manifest_marker(template) if self.llm_client.is_mock else file_manifest_note(template, lang)
+            else:
+                if self.llm_client.is_mock:
+                    return system_prompt
+                note = EXECUTION_REPORT_NOTE[lang]
         return f"{system_prompt}\n\n{note}" if system_prompt else note
 
     def call_llm(self, prompt: str, system_prompt: str | None = None) -> str:
