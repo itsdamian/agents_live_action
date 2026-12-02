@@ -72,6 +72,7 @@ EVENT_TASK_APPROVED = "task:approved"
 EVENT_TASK_REJECTED = "task:rejected"
 # Live channel (plan D16, section 6.3): sent through ``on_live_event`` only, never ``on_event``.
 EVENT_AGENT_PHASE = "agent:phase"
+EVENT_RUN_EXECUTED = "run:executed"
 EVENT_AGENT_JOINED = "agent:joined"
 EVENT_AGENT_LEFT = "agent:left"
 EVENT_PIPELINE_UPDATED = "pipeline:updated"
