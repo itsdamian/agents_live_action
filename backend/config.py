@@ -129,6 +129,24 @@ def get_runner_token_file() -> str:
     return (os.environ.get("RUNNER_TOKEN_FILE") or "").strip() or DEFAULT_RUNNER_TOKEN_FILE
 
 
+DEFAULT_RUNNER_TTL_MARGIN_S = 120
+MIN_RUNNER_TTL_MARGIN_S = 4  # the runner refuses a sandbox TTL under 5 s (settings total timeout is at least 1 s)
+
+
+def get_runner_ttl_margin_s() -> int:
+    """``RUNNER_TTL_MARGIN_S``: how long past the run's total timeout a sandbox may live if the backend
+    never deletes it (crash, restart). Default 120; lowered only by tests that wait for the cleanup."""
+
+    raw = (os.environ.get("RUNNER_TTL_MARGIN_S") or "").strip()
+    if raw == "":
+        return DEFAULT_RUNNER_TTL_MARGIN_S
+    try:
+        return max(MIN_RUNNER_TTL_MARGIN_S, int(raw))
+    except ValueError:
+        logging.getLogger(__name__).warning("RUNNER_TTL_MARGIN_S=%r is not an integer; using %d.", raw, DEFAULT_RUNNER_TTL_MARGIN_S)
+        return DEFAULT_RUNNER_TTL_MARGIN_S
+
+
 def is_fake_runner_fail_first() -> bool:
     """``FAKE_RUNNER_FAIL_FIRST`` truthy: the FakeRunner fails each task's first required command once."""
 

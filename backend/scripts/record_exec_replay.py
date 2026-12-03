@@ -39,7 +39,6 @@ os.environ.update(ENV)
 
 import yaml  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 
 from core.execution import templates  # noqa: E402
 from core.runtime import FactoryRuntime  # noqa: E402
@@ -67,7 +66,7 @@ def record(title: str) -> list[dict]:
         app = create_app(projects_dir=str(root))
         app.state.runtime = FactoryRuntime(
             projects_dir=root, task_store="db", task_repo=tasks, run_repo=runs, project_repo=projects,
-            lineup_repo=InMemoryLineupRepository(projects), checkpointer=InMemorySaver(),
+            lineup_repo=InMemoryLineupRepository(projects),
         )
         base = f"/api/projects/{PROJECT}"
         lines: list[dict] = []

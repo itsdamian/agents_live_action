@@ -27,7 +27,6 @@ for _name in ("TASK_STORE", "PIPELINE_CHECKPOINTER", "DATABASE_URL", "ANTHROPIC_
 
 import uvicorn  # noqa: E402
 import yaml  # noqa: E402
-from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 
 from core.runtime import FactoryRuntime  # noqa: E402
 from core.stores.memory import (  # noqa: E402
@@ -53,7 +52,7 @@ def main() -> int:
         app = create_app(projects_dir=str(root))
         app.state.runtime = FactoryRuntime(
             projects_dir=root, task_store="db", task_repo=tasks, run_repo=runs, project_repo=projects,
-            lineup_repo=InMemoryLineupRepository(projects), checkpointer=InMemorySaver(),
+            lineup_repo=InMemoryLineupRepository(projects),
         )
         uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
     return 0

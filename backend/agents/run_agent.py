@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import config
 from agents.base_agent import _LOG_TIMESTAMP_FMT, LOGS_DIRNAME, AgentResult
 from core.execution.manifest import Manifest
 from core.execution.report import (
@@ -34,7 +35,7 @@ from models.task import Task
 
 logger = logging.getLogger(__name__)
 
-TTL_MARGIN_S = 120
+# The sandbox lives total_timeout_s + this long if nobody deletes it (RUNNER_TTL_MARGIN_S, default 120).
 
 
 class RunAgent:
@@ -131,7 +132,7 @@ class RunAgent:
         )
         ws_id = self.runner.create(
             self.settings.image, dict(self.settings.env), tar,
-            ttl_s=self.settings.total_timeout_s + TTL_MARGIN_S, label=task.id,
+            ttl_s=self.settings.total_timeout_s + config.get_runner_ttl_margin_s(), label=task.id,
         )
         try:
             deadline = time.monotonic() + self.settings.total_timeout_s

@@ -64,7 +64,7 @@ Status: CONFIRMED（2026-11-30 使用者確認；擬定於同日。付費項目 
 
 - [x] 25. 〔Ops〕**CI**：`.github/workflows/ci.yml` 新增 `runner` job（runner 單元測試＋需 Docker 的沙盒整合測試，含拉 `golang` 映像檔）；changes 分流加 `runner/`、`backend/core/execution/`；images job 加 runner 與 `ala-sandbox-java` 建置；映像檔釘 digest。 — done when: PR 上新 job 綠燈；只改前端的 PR 不觸發 runner job；gitleaks 仍通過。
 - [x] 26. 〔BE〕**README 與設定範例**：`README.md` 新增「執行站」一節（啟用方式 `compose.runner.yml`、runner 掛 Docker socket 的風險說明、無網路限制與相依套件作法、Go／Java 範本與 Java 的支援範圍、假 runner 模式）；`.env.example` 新增相關變數；live-action-hud spec 非目標「匯入的程式碼不會被執行」的例外在文件中註明。 — done when: 照 README 從零啟用 runner 並跑通 Go 範本任務（Mock）；未啟用時 quickstart 步驟與現在相同。
-- [ ] 27. 〔BE〕**重啟與孤兒清除驗證（AC12 後半、R10）**：整合測試：執行站執行中重啟後端 → 該任務依現行規則標 failed，runner 端工作區在 TTL 內被清除；runner 執行中重啟 → 執行站結果 `error`。 — done when: 兩個情境各有測試，且測試結束後 `docker ps -a --filter label=ala.runner=1` 為空。
+- [x] 27. 〔BE〕**重啟與孤兒清除驗證（AC12 後半、R10）**：整合測試：執行站執行中重啟後端 → 該任務依現行規則標 failed，runner 端工作區在 TTL 內被清除；runner 執行中重啟 → 執行站結果 `error`。 — done when: 兩個情境各有測試，且測試結束後 `docker ps -a --filter label=ala.runner=1` 為空。
 - [ ] 28. 〔使用者〕**總驗收（AC1–AC12）**：逐項對照 `spec.md` 的 AC 勾稽表（寫進 `progress.md`），在乾淨的 `docker compose -f docker-compose.yml -f compose.runner.yml up --build` 下手動跑一次通過與一次失敗退件的流程；使用者確認後合併到 `dev`。 — done when: 每個 AC 有對應測試或手動紀錄；使用者簽收。
 
 ## 選做（需要使用者同意，會產生費用）

@@ -28,7 +28,7 @@ INTEGRATION_DIR = Path(__file__).resolve().parent
 
 # The tests that start the real runner service and sandbox containers (execution station). CI runs
 # them in the ``runner`` job (``-m "integration and execution"``) and the backend job skips them.
-EXECUTION_FILES = {"test_runner_client_real.py", "test_execution_e2e_real.py", "test_java_template_real.py"}
+EXECUTION_FILES = {"test_runner_client_real.py", "test_execution_e2e_real.py", "test_java_template_real.py", "test_execution_restart_real.py"}
 
 
 def pytest_collection_modifyitems(config, items):

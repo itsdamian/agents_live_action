@@ -179,7 +179,7 @@ docker compose -f docker-compose.yml -f compose.runner.yml up --build
 
 runner 是整個專案裡**唯一**掛載 `/var/run/docker.sock` 的服務，能操作它的人就等於控制宿主機的 Docker。
 所以它刻意做得很小：沒有 LLM 程式碼、不讀 `.env`、不對外開埠、只在自己的網路（只有 backend 一起加入）、每個
-呼叫都要帶共用密鑰（首次啟動時隨機產生，放在 volume）。沙盒的參數寫死在 runner 裡，不能由專案或 agent 改：
+呼叫都要帶共用密鑰（首次啟動時隨機產生，放在 volume）。backend 或 runner 重啟時：進行中的任務依既有規則標為失敗（`interrupted by restart`），沒被刪除的沙盒會在存活時間（總逾時＋上述 TTL）到期後自己消失，不需要手動清理；runner 掛掉時，執行站以 `error` 結束、不退回 SWE。沙盒的參數寫死在 runner 裡，不能由專案或 agent 改：
 無網路、非 root（uid 65534）、唯讀根目錄（只有工作區與 `/tmp` 可寫，`/tmp` 可執行但上限 256 MB）、丟掉所有
 capabilities、`no-new-privileges`、記憶體 1 GB、程序數 256、工作區 20 MB；映像檔必須在允許清單內（字串完全相符）。
 **只在自己的機器使用，不要把服務暴露在公開網路。** 這是對 live-action-hud 規格「匯入的程式碼不會被執行」的
@@ -217,6 +217,7 @@ FORCE_MOCK=true RUNNER_MODE=fake FAKE_RUNNER_FAIL_FIRST=1 MOCK_RUN_FAIL_FIRST=1 
 | `RUNNER_URL`、`RUNNER_TOKEN_FILE` | 由 compose 設定 | `remote` 時 backend 連線的位址與密鑰檔 |
 | `RUNNER_IMAGE_ALLOWLIST` | 空 | 在內建映像檔之外額外允許的映像檔（逗號分隔） |
 | `RUNNER_MAX_WORKSPACES` | `2` | runner 同時存在的沙盒數上限 |
+| `RUNNER_TTL_MARGIN_S` | `120` | backend 沒來得及刪除（當機、重啟）的沙盒，在總逾時之後再多活幾秒就自動消失；只有測試會調小 |
 | `FAKE_RUNNER_FAIL_FIRST`、`MOCK_RUN_FAIL_FIRST`、`MOCK_STEP_DELAY_MS` | 關／關／0 | 見上，只用於示範與測試 |
 
 ## 專案結構

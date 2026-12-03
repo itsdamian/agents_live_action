@@ -244,3 +244,17 @@ def test_feedback_is_bounded_and_lists_only_required_failures():
     o.commands.append(CommandRun(["go", "run", "."], required=False, suggested=True, exit_code=1, output="optional-fail"))
     fb = rework_feedback(o)
     assert len(fb) <= 6100 and "optional-fail" not in fb and "go test ./p0" in fb
+
+
+# ---- sandbox TTL (RUNNER_TTL_MARGIN_S, Task 27) ----
+
+
+@pytest.mark.parametrize("value,expected", [(None, 120), ("", 120), ("5", 5), ("1", 4), ("abc", 120), (" 30 ", 30)])
+def test_ttl_margin_env(monkeypatch, value, expected):
+    import config
+
+    if value is None:
+        monkeypatch.delenv("RUNNER_TTL_MARGIN_S", raising=False)
+    else:
+        monkeypatch.setenv("RUNNER_TTL_MARGIN_S", value)
+    assert config.get_runner_ttl_margin_s() == expected
