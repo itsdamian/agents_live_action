@@ -21,7 +21,9 @@ from core.stores.memory import InMemoryRunRepository, InMemoryTaskRepository
 from core.stores.usage_store import InMemoryUsageStore
 from models.task import Approval, Status
 from tests.hud_harness import make_orchestrator_with_repo
-from tests.pipeline_harness import deliverable_names, make_project, make_task, signatures
+from tests.pipeline_harness import (
+    assert_same_channels, deliverable_names, make_project, make_task, signatures_by_channel,
+)
 
 PROJECT = "demo"
 TASK = "task-g"
@@ -132,7 +134,7 @@ async def _reference(root: Path, approval: str, actions) -> dict:
         await asyncio.sleep(0.05)
     finally:
         await runtime.shutdown()
-    return {"after": signatures(events[first_decision:]), "deliverables": deliverable_names(project, TASK)}
+    return {"after": signatures_by_channel(events[first_decision:]), "deliverables": deliverable_names(project, TASK)}
 
 
 async def _restart_scenario(root: Path, approval: str, actions, *, stop_at_gate_event=False) -> dict:
@@ -168,7 +170,7 @@ async def _restart_scenario(root: Path, approval: str, actions, *, stop_at_gate_
     return {
         "restored": restored,
         "events": events,
-        "after": signatures(events),
+        "after": signatures_by_channel(events),
         "deliverables_at_gate": deliverables_at_gate,
         "deliverables": deliverable_names(project, TASK),
         "first_events": first_events,
@@ -191,7 +193,7 @@ def test_an_after_swe_gate_is_resumed_after_a_restart_without_rerunning_pm_or_sw
     names = [name for name, _ in result["events"]]
     assert "task:awaiting_approval" not in names and "task:created" not in names  # E5: not re-sent
     assert names[0] == "task:approved"
-    assert result["after"] == reference["after"]  # from task:approved on, as if nothing happened
+    assert_same_channels(result["after"], reference["after"])  # from task:approved on, as if nothing happened
     assert llm_calls == reference_calls == {"PM_agent": 1, "SWE_agent": 1, "QA_agent": 1}
     assert result["deliverables"] == reference["deliverables"]  # nothing written twice
     assert len(result["deliverables"]) == len(set(result["deliverables"]))
@@ -207,7 +209,7 @@ def test_a_restart_right_at_the_gate_event_still_resumes(tmp_path, llm_calls):
                                            stop_at_gate_event=True))
 
     assert result["restored"]["awaiting"] == [(TASK, "swe", "after_swe")]
-    assert result["after"] == reference["after"]
+    assert_same_channels(result["after"], reference["after"])
     assert llm_calls == {"PM_agent": 1, "SWE_agent": 1, "QA_agent": 1}
 
 
@@ -223,7 +225,7 @@ def test_an_after_qa_gate_rejected_after_the_restart_reworks_then_completes(tmp_
     names = [name for name, _ in result["events"]]
     assert names[0] == "task:rejected"
     assert names.count("task:awaiting_approval") == 1  # only the NEW gate after the rework
-    assert result["after"] == reference["after"]
+    assert_same_channels(result["after"], reference["after"])
     assert llm_calls == reference_calls == {"PM_agent": 1, "SWE_agent": 2, "QA_agent": 2}
     assert result["deliverables"] == reference["deliverables"]
 

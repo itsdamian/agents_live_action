@@ -17,7 +17,7 @@ import yaml
 
 from core.runtime import FactoryRuntime
 from models.task import Status
-from tests.pipeline_harness import deliverable_names, signatures
+from tests.pipeline_harness import assert_same_channels, deliverable_names, signatures_by_channel
 from tests.test_gate_restart import llm_calls  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.integration
@@ -97,7 +97,7 @@ def _reference(root: Path, approval: str, actions) -> dict:
         finally:
             await runtime.shutdown()
         first = next(i for i, (name, _) in enumerate(events) if name in ("task:approved", "task:rejected"))
-        return signatures(events[first:])
+        return signatures_by_channel(events[first:])
 
     return {"after": asyncio.run(scenario()), "deliverables": deliverable_names(project, TASK)}
 
@@ -165,7 +165,7 @@ def test_ac5_after_swe_gate_survives_a_restart(tmp_path, pg_env, migrated_db_url
     assert result["station"]["swe"] == "awaiting_approval"
     names = [name for name, _ in result["events"]]
     assert "task:awaiting_approval" not in names and "task:created" not in names  # not re-sent
-    assert signatures(result["events"]) == reference["after"]  # from task:approved on, unchanged
+    assert_same_channels(signatures_by_channel(result["events"]), reference["after"])  # from task:approved on, unchanged
     assert llm_calls == {"PM_agent": 1, "SWE_agent": 1, "QA_agent": 1}  # PM and SWE not rerun
     assert result["deliverables_between"] == [n for n in reference["deliverables"] if "QA" not in n]
     assert result["deliverables"] == reference["deliverables"]  # no duplicates
@@ -183,6 +183,6 @@ def test_an_after_qa_gate_rejected_after_a_restart_reworks_and_completes(tmp_pat
     assert result["awaiting"] == [(TASK, "qa")]
     names = [name for name, _ in result["events"]]
     assert names[0] == "task:rejected" and names.count("task:awaiting_approval") == 1
-    assert signatures(result["events"]) == reference["after"]
+    assert_same_channels(signatures_by_channel(result["events"]), reference["after"])
     assert llm_calls == reference_calls == {"PM_agent": 1, "SWE_agent": 2, "QA_agent": 2}
     assert result["deliverables"] == reference["deliverables"]
