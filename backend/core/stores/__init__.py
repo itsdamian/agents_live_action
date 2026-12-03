@@ -231,6 +231,12 @@ class ProjectRepository(Protocol):
         ``False`` (nothing written) when the project row does not exist.
         """
 
+    async def set_execution(self, project_id: str, execution: dict) -> bool:
+        """Set ``settings.execution`` (the execution station's settings), keeping the other settings.
+
+        ``False`` (nothing written) when the project row does not exist.
+        """
+
     async def create_from_migration(
         self, project_id: str, *, settings: dict, tasks: Sequence[MigratedTask]
     ) -> bool:

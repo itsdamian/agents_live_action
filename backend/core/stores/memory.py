@@ -351,6 +351,12 @@ class InMemoryProjectRepository:
         self._projects[project_id]["llm"] = deepcopy(llm)
         return True
 
+    async def set_execution(self, project_id: str, execution: dict) -> bool:
+        if project_id not in self._projects:
+            return False
+        self._projects[project_id]["execution"] = deepcopy(execution)
+        return True
+
     async def create_from_migration(
         self, project_id: str, *, settings: dict, tasks: Sequence[MigratedTask]
     ) -> bool:

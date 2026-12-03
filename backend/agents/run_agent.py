@@ -26,7 +26,7 @@ from core.execution.report import (
     qa_report,
     rework_feedback,
 )
-from core.execution.runner_client import Runner, RunnerError
+from core.execution.runner_client import Runner, RunnerError, RunnerUnavailable
 from core.execution.settings import ExecutionSettings
 from core.execution.workspace import WorkspaceError, build_workspace
 from models.lineup import short_image_name
@@ -42,7 +42,7 @@ class RunAgent:
         self,
         name: str,
         settings: ExecutionSettings,
-        runner: Runner,
+        runner: Runner | None,
         projects_dir: str | Path | None = None,
     ) -> None:
         self.name = name
@@ -66,6 +66,11 @@ class RunAgent:
         )
         error: str | None = None
         try:
+            # Not an author mistake, so no rework: the station is switched off (settings or RUNNER_MODE).
+            if not self.settings.enabled:
+                raise RunnerUnavailable("這個專案沒有啟用執行站（請在「執行環境」啟用）")
+            if self.runner is None:
+                raise RunnerUnavailable("runner 沒有啟用（RUNNER_MODE=off）")
             if manifest.empty:
                 outcome.empty_manifest = True
             else:

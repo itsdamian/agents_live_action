@@ -538,6 +538,14 @@ class PgProjectRepository:
             row.settings = {**(row.settings or {}), "llm": deepcopy(llm)}
             return True
 
+    async def set_execution(self, project_id: str, execution: dict) -> bool:
+        async with self._sessions.begin() as session:
+            row = await session.get(Project, project_id, with_for_update=True)
+            if row is None:
+                return False
+            row.settings = {**(row.settings or {}), "execution": deepcopy(execution)}
+            return True
+
     async def create_from_migration(
         self, project_id: str, *, settings: dict, tasks: Sequence[MigratedTask]
     ) -> bool:

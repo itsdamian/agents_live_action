@@ -43,7 +43,8 @@ from core.stores import LineupRepository, PipelineRecord, TaskRepository
 from core.task_watcher import write_task_status
 from core.usage_tracker import UsageTracker
 from models.lineup import (
-    BUILTIN_SEATS, DEFAULT_LINEUP, DEFAULT_PIPELINE_NAME, AgentView, InvalidLineup, Lineup, Seat, lineup_errors,
+    BUILTIN_SEATS, DEFAULT_LINEUP, DEFAULT_PIPELINE_NAME, AgentView, InvalidLineup, Lineup, Seat,
+    execution_mode_for, lineup_errors,
 )
 from models.task import Approval, Priority, Status, Task
 
@@ -245,10 +246,27 @@ class PipelineOrchestrator:
         self.extra_agents = {k: v for k, v in agents.items() if k not in STATIONS}
         self._agents.update(self.extra_agents)
         self.lineup = lineup
+        self._set_execution_modes(lineup)
         idle = {"status": "idle", "task_id": None, "task_title": None}
         self.station_states = {
             seat.id: self.station_states.get(seat.id, dict(idle)) for seat in lineup.seats
         }
+
+    def _set_execution_modes(self, lineup: Lineup) -> None:
+        """Tell each agent which prompt note fits this lineup (execution-station plan E6).
+
+        Done when the lineup is applied (not when agents are built), so a task already running on
+        the previous lineup keeps the notes it started with. Without a run seat every mode is
+        ``None``: the text-only note, exactly as before the execution station.
+        """
+
+        run_agent = next((self._agents.get(s.id) for s in lineup.seats if s.kind == "run"), None)
+        settings = getattr(run_agent, "settings", None)
+        template = (getattr(settings, "template", None) or "custom") if run_agent is not None else None
+        for seat in lineup.seats:
+            agent = self._agents.get(seat.id)
+            if agent is not None and hasattr(agent, "llm_client"):
+                agent.execution_mode = execution_mode_for(lineup, seat.id, template)
 
     def adopt_lineup(self, lineup: Lineup, agents: Mapping[str, BaseAgent]) -> None:
         """Start from ``lineup`` (restored at startup): no events, nothing written to the repository.

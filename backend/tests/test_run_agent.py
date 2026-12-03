@@ -43,7 +43,7 @@ def proj(tmp_path):
 
 
 def agent(runner, **over):
-    s = templates.get_template("go")
+    s = templates.get_template("go").model_copy(update={"enabled": True})
     if over:
         s = s.model_copy(update=over)
     return RunAgent("runner", s, runner)
@@ -136,6 +136,15 @@ def test_delete_failure_is_swallowed(proj):
 
     r = run(agent(BadDelete(fail_first=False, step_delay_ms=0)), proj)
     assert r.success and r.meta["passed"] is True
+
+
+def test_disabled_settings_or_no_runner_is_an_infrastructure_error(proj):
+    f = FakeRunner(step_delay_ms=0)
+    r = run(agent(f, enabled=False), proj)
+    assert r.success is False and "沒有啟用執行站" in r.error and f.created == []
+    off = RunAgent("runner", templates.get_template("go").model_copy(update={"enabled": True}), None)
+    r = run(off, proj)
+    assert r.success is False and "RUNNER_MODE=off" in r.error
 
 
 def test_empty_manifest_fails_with_format_help_and_no_runner_call(proj):

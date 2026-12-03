@@ -21,7 +21,14 @@ _SECRET_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET")
 
 
 class ExecutionSettingsError(ValueError):
-    """Settings failed validation; the message is meant for the user."""
+    """Settings failed validation; the message is meant for the user.
+
+    ``errors`` is the same information as ``[{"field", "message"}]`` for API answers.
+    """
+
+    def __init__(self, message: str, errors: list[dict] | None = None) -> None:
+        super().__init__(message)
+        self.errors = errors if errors is not None else [{"field": "execution", "message": message}]
 
 
 class ExecutionCommand(BaseModel):
@@ -120,13 +127,15 @@ class ExecutionSettings(BaseModel):
         return self
 
 
-def _format(err: ValidationError) -> str:
-    parts = []
-    for e in err.errors():
-        loc = ".".join(str(p) for p in e["loc"])
-        msg = e["msg"].removeprefix("Value error, ")
-        parts.append(f"{loc}: {msg}" if loc else msg)
-    return "；".join(parts)
+def _field_errors(err: ValidationError) -> list[dict]:
+    return [
+        {"field": ".".join(str(p) for p in e["loc"]) or "execution", "message": e["msg"].removeprefix("Value error, ")}
+        for e in err.errors()
+    ]
+
+
+def _format(errors: list[dict]) -> str:
+    return "；".join(f"{e['field']}: {e['message']}" if e["field"] != "execution" else e["message"] for e in errors)
 
 
 def parse_execution_settings(raw: Any) -> ExecutionSettings:
@@ -139,4 +148,5 @@ def parse_execution_settings(raw: Any) -> ExecutionSettings:
     try:
         return ExecutionSettings.model_validate(raw)
     except ValidationError as err:
-        raise ExecutionSettingsError(_format(err)) from err
+        errors = _field_errors(err)
+        raise ExecutionSettingsError(_format(errors), errors) from err
