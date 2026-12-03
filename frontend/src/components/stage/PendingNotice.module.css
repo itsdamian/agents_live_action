@@ -1,4 +1,4 @@
 .notice {
-  margin: 0; padding: 8px 14px; border: 2px dashed var(--wait); border-radius: 12px; color: var(--wait);
-  background: var(--surface); font-size: 14px;
+  margin: 0; padding: 10px 16px; border: 1px dashed var(--wait); border-left: 6px solid var(--wait); border-radius: var(--r-md); color: var(--wait);
+  background: var(--wait-soft); font-size: 14px; font-weight: 600;
 }

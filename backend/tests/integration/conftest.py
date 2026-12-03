@@ -26,12 +26,20 @@ from tests.integration.images import POSTGRES_IMAGE
 INTEGRATION_DIR = Path(__file__).resolve().parent
 
 
+# The tests that start the real runner service and sandbox containers (execution station). CI runs
+# them in the ``runner`` job (``-m "integration and execution"``) and the backend job skips them.
+EXECUTION_FILES = {"test_runner_client_real.py", "test_execution_e2e_real.py", "test_java_template_real.py", "test_execution_restart_real.py"}
+
+
 def pytest_collection_modifyitems(config, items):
     """Mark every test in this directory ``integration`` so ``-m integration`` selects it."""
 
     for item in items:
-        if INTEGRATION_DIR in Path(str(item.fspath)).resolve().parents:
+        path = Path(str(item.fspath)).resolve()
+        if INTEGRATION_DIR in path.parents:
             item.add_marker(pytest.mark.integration)
+            if path.name in EXECUTION_FILES:
+                item.add_marker(pytest.mark.execution)
 
 
 def _docker_unavailable_reason() -> str | None:

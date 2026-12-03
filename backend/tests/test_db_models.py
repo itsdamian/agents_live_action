@@ -20,7 +20,8 @@ from db.models import Base
 from db.session import create_engine_for, session_factory
 
 BACKEND = Path(__file__).resolve().parent.parent
-TABLES = {"projects", "tasks", "task_runs", "task_run_steps", "usage_records", "agents", "pipelines"}
+TABLES = {"projects", "tasks", "task_runs", "task_run_steps", "task_run_executions", "usage_records", "agents",
+          "pipelines"}
 FAKE_URL = "postgresql+psycopg://user:pw@db.invalid:5432/factory"
 
 
@@ -32,7 +33,7 @@ def _config(url: str = FAKE_URL) -> Config:
     return cfg
 
 
-def test_the_models_define_exactly_the_phase_1a_tables():
+def test_the_models_define_exactly_the_known_tables():
     assert set(Base.metadata.tables) == TABLES
 
 
@@ -54,13 +55,35 @@ def test_no_agent_api_key_column_and_money_is_numeric():
         assert (col.type.precision, col.type.scale) == (12, 6)
 
 
-def test_task_run_steps_reference_their_run_and_cascade():
-    (fk,) = Base.metadata.tables["task_run_steps"].foreign_keys
+@pytest.mark.parametrize("table", ["task_run_steps", "task_run_executions"])
+def test_child_tables_reference_their_run_and_cascade(table):
+    (fk,) = Base.metadata.tables[table].foreign_keys
 
     assert fk.target_fullname == "task_runs.id" and fk.ondelete == "CASCADE"
-    # No other table has foreign keys: project rows are never created implicitly.
-    others = [n for n, t in Base.metadata.tables.items() if n != "task_run_steps" and t.foreign_keys]
-    assert others == []
+
+
+def test_no_other_table_has_foreign_keys():
+    # Project rows are never created implicitly: nothing points at projects.
+    children = {"task_run_steps", "task_run_executions"}
+    assert [n for n, t in Base.metadata.tables.items() if n not in children and t.foreign_keys] == []
+
+
+def test_task_run_executions_columns_and_unique_key():
+    t = Base.metadata.tables["task_run_executions"]
+
+    assert [c.name for c in t.primary_key.columns] == ["id"]
+    assert {c.name: c.nullable for c in t.columns} == {
+        "id": False, "run_id": False, "seq": False, "station": False,
+        "passed": False, "commands": False, "report_path": True, "at": False}
+    uniques = [[c.name for c in u.columns] for u in t.constraints if u.__class__.__name__ == "UniqueConstraint"]
+    assert uniques == [["run_id", "station", "seq"]]
+    assert "output" not in t.c  # the full output lives in the report deliverable, not the database
+
+
+def test_agent_kinds_accept_run_in_the_model_constraint():
+    (ck,) = [c for c in Base.metadata.tables["agents"].constraints if c.name == "ck_agents_kind_valid"]
+
+    assert str(ck.sqltext) == "kind IN ('make', 'check', 'run')"
 
 
 def test_constraint_names_are_stable():
@@ -89,8 +112,9 @@ def test_alembic_ini_is_at_the_backend_root_where_start_sh_looks_for_it():
 def test_there_is_a_single_linear_head():
     script = ScriptDirectory.from_config(_config())
 
-    assert script.get_heads() == ["0001"]
+    assert script.get_heads() == ["0002"]
     assert script.get_revision("0001").down_revision is None
+    assert script.get_revision("0002").down_revision == "0001"
 
 
 def test_offline_upgrade_emits_every_table_without_a_database():
@@ -112,11 +136,27 @@ def test_offline_downgrade_drops_every_table():
     cfg = _config()
     cfg.output_buffer = out
 
-    command.downgrade(cfg, "0001:base", sql=True)
+    command.downgrade(cfg, "0002:base", sql=True)
 
     sql = out.getvalue()
     for table in TABLES:
         assert f"DROP TABLE {table};" in sql
+
+
+def test_offline_0002_upgrade_and_downgrade_sql():
+    up, down = io.StringIO(), io.StringIO()
+    cfg_up, cfg_down = _config(), _config()
+    cfg_up.output_buffer, cfg_down.output_buffer = up, down
+
+    command.upgrade(cfg_up, "0001:0002", sql=True)
+    command.downgrade(cfg_down, "0002:0001", sql=True)
+
+    assert "CREATE TABLE task_run_executions (" in up.getvalue()
+    assert "kind IN ('make', 'check', 'run')" in up.getvalue()
+    assert "CREATE TABLE" not in down.getvalue()  # nothing is created on the way down
+    assert "DROP TABLE task_run_executions;" in down.getvalue()
+    assert "DELETE FROM agents WHERE kind = 'run'" in down.getvalue()
+    assert "kind IN ('make', 'check')" in down.getvalue()
 
 
 def test_env_falls_back_to_database_url_from_the_environment(monkeypatch):

@@ -5,6 +5,8 @@
 
 import type {
   AgentKind,
+  RunCommandSummary,
+  RunnerStatus,
   AgentView,
   Approval,
   HistoryCounts,
@@ -149,6 +151,21 @@ export interface TaskRun {
   imported: boolean;
   seats: SeatSnapshot[];
   steps: TaskRunStep[];
+  /** One entry per pass of an execution seat, oldest first; absent in older data (execution station). */
+  executions?: RunExecution[];
+}
+
+/** `GET /tasks/{tid}` → `runs[].executions[]`: the commands of one pass, never their output. */
+export interface RunExecution {
+  station: string;
+  /** 1, 2, … within the run (a rework runs the station again). */
+  seq: number;
+  passed: boolean;
+  commands: RunCommandSummary[];
+  /** Name of the report deliverable, or null when none was written. */
+  report_path: string | null;
+  report_url?: string | null;
+  at: string;
 }
 
 /** One entry per station, ordered by the newest run's seats; `content` is capped at 20,000 chars. */
@@ -169,6 +186,49 @@ export interface TaskDetailResponse {
   agent_outputs: AgentOutput[];
 }
 
+// ---- execution station -----------------------------------------------------
+
+/** One command of a project's execution settings (`ExecutionCommand`). */
+export interface ExecutionCommandSetting {
+  argv: string[];
+  required: boolean;
+  timeout_s: number;
+  fail_on_output: boolean;
+}
+
+/** `projects.settings.execution` (`ExecutionSettings.model_dump()`). */
+export interface ExecutionSettingsView {
+  enabled: boolean;
+  template: string | null;
+  image: string;
+  env: Record<string, string>;
+  commands: ExecutionCommandSetting[];
+  total_timeout_s: number;
+  exclude: string[];
+  suggest_allow: string[];
+  max_suggested: number;
+}
+
+/** `GET /projects/{p}/execution`; also the body of a successful `PUT`. */
+export interface ExecutionOverview {
+  settings: ExecutionSettingsView;
+  runner: RunnerStatus;
+  /** Images a project may choose (the runner's allowlist as the backend sees it). */
+  images: string[];
+  /** Ids of the run seats in the project's roster. */
+  run_seats: string[];
+}
+
+/** `PUT /projects/{p}/execution` → 200 (`now`) or 202 (`next_task`): the new overview. */
+export interface ExecutionPutResponse extends ExecutionOverview {
+  effective: Effective;
+}
+
+/** `GET /execution/templates` item: a template's settings under its name. */
+export interface ExecutionTemplate extends ExecutionSettingsView {
+  name: string;
+}
+
 // ---- agents, pipelines, settings -------------------------------------------
 
 export interface AgentsResponse {
@@ -179,7 +239,8 @@ export interface AgentsResponse {
 export interface NewAgentRequest {
   display_name: string;
   duty: string;
-  prompt: string;
+  /** Omitted for `kind: "run"` (no model is called, so there is nothing to instruct). */
+  prompt?: string;
   kind: AgentKind;
   look: Look;
   llm?: LlmChoice | null;
@@ -287,6 +348,8 @@ export interface HistoryItem {
   deliverable_count: number;
   runs: number;
   stale: boolean;
+  /** Whether the last execution pass of the newest run passed; null/absent when it had none. */
+  run_passed?: boolean | null;
   /** Newest run's seat snapshot (current lineup when no run yet; built-in three in file mode). */
   seats: SeatSnapshot[];
 }

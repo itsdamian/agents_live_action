@@ -34,12 +34,17 @@ from agents.custom_agent import CustomAgent, custom_agent_config
 from agents.devops_agent import DevOpsAgent, DevOpsAlert, EVENT_DEVOPS_ALERT
 from agents.pm_agent import PMAgent
 from agents.qa_agent import QAAgent
+from agents.run_agent import RunAgent
 from agents.swe_agent import SWEAgent
 from core.agent_config import (
     DEFAULT_AGENT_CONFIGS,
     create_default_agents,
     load_agent_configs,
 )
+from core.execution import templates as exec_templates
+from core.execution.runner_client import FakeRunner, RemoteRunner, Runner, RunnerError, build_runner
+from core.execution.settings import ExecutionSettings, ExecutionSettingsError, parse_execution_settings
+from core.execution.settings_yaml import import_execution_file
 from core.llm_client import LLMClient, get_llm_client
 from core.llm_selection import key_present, model_options, resolve_llm
 from core.lineup_yaml import LineupImportError, export_yaml, import_from_agent_files, parse_import
@@ -80,8 +85,10 @@ from models.lineup import (
     Seat,
     derive_agent_id,
     lineup_errors,
+    sandbox_effective_llm,
     validate_agent_fields,
     validate_llm_choice,
+    validate_llm_for_kind,
 )
 from models.project import Project
 from models.task import Approval, Priority, Status, Task
@@ -207,6 +214,7 @@ class FactoryRuntime:
         lineup_repo: LineupRepository | None = None,
         checkpointer=None,
         event_bus: EventBus | None = None,
+        runner: Runner | None = None,
     ) -> None:
         """Args beyond ``projects_dir`` are for DB mode (``TASK_STORE=db``).
 
@@ -257,6 +265,14 @@ class FactoryRuntime:
         self._leaving: dict[str, set[str]] = {}
         # Snapshot ``live``: the latest agent:phase of every seat, per project (plan §6.4).
         self._live: dict[str, dict[str, dict]] = {}
+        # The execution station (plan E1): per-project settings from ``projects.settings.execution``
+        # and the one runner all projects share (None while RUNNER_MODE=off).
+        self._executions: dict[str, ExecutionSettings] = {}
+        self.runner: Runner | None = runner if runner is not None else self._make_runner()
+        self._runner_mode = config.get_runner_mode() if runner is None else (
+            "fake" if isinstance(runner, FakeRunner) else "remote")
+        self._runner_ok: bool | None = None
+        self._runner_task: asyncio.Task | None = None
         self.history: HistoryRecorder | None = None
         self.checkpointer = checkpointer
         self._checkpointer_stack: contextlib.AsyncExitStack | None = None  # owned saver, if opened
@@ -294,6 +310,7 @@ class FactoryRuntime:
         """Bootstrap every project on disk and start the global monitor."""
 
         self._loop = asyncio.get_running_loop()
+        await self._start_runner_monitor()
         if self.task_store == "db":
             await self._open_database()
             if self.run_repo is not None:
@@ -354,6 +371,12 @@ class FactoryRuntime:
                 pass
             self._devops_task = None
 
+        if self._runner_task is not None:
+            self._runner_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._runner_task
+            self._runner_task = None
+
         for future in self._init_futures.values():
             future.cancel()
         self._init_futures.clear()
@@ -373,6 +396,102 @@ class FactoryRuntime:
             self._sync_engine.dispose()
             self._sync_engine = None
         logger.info("Factory runtime shut down.")
+
+    # -- execution station: runner and settings (execution-station plan E1, E5) ----------------------
+
+    @staticmethod
+    def _make_runner() -> Runner | None:
+        try:
+            return build_runner()
+        except RunnerError as exc:  # e.g. RUNNER_MODE=remote without RUNNER_URL: the station stays unusable
+            logger.warning("The runner is not usable: %s", exc)
+            return None
+
+    def runner_status(self) -> dict:
+        """``{"mode": "off" | "fake" | "remote", "ok": bool}`` for ``/api/health`` and the snapshot."""
+
+        mode = self._runner_mode
+        if mode == "fake":
+            return {"mode": mode, "ok": True}
+        if mode == "remote":
+            return {"mode": mode, "ok": bool(self._runner_ok) and self.runner is not None}
+        return {"mode": "off", "ok": False}
+
+    def _probe_runner(self) -> bool:
+        try:
+            return bool(self.runner.health().get("docker"))
+        except Exception:  # noqa: BLE001 - any failure means "not usable right now"
+            return False
+
+    async def _start_runner_monitor(self) -> None:
+        """Remote runner: check ``/health`` now and every 10 s, so reading ``runner.ok`` never blocks."""
+
+        if self._runner_mode != "remote" or self.runner is None or not hasattr(self.runner, "health"):
+            return
+        self._runner_ok = await asyncio.to_thread(self._probe_runner)
+
+        async def loop() -> None:
+            while True:
+                await asyncio.sleep(10)
+                self._runner_ok = await asyncio.to_thread(self._probe_runner)
+
+        self._runner_task = asyncio.create_task(loop(), name="runner-monitor")
+
+    def execution_settings(self, project_id: str) -> ExecutionSettings:
+        """The project's execution settings (disabled defaults when it has none)."""
+
+        return self._executions.get(project_id) or parse_execution_settings(None)
+
+    async def _load_execution(self, project_id: str) -> None:
+        settings = await self.project_repo.get_settings(project_id) if self.project_repo is not None else None
+        try:
+            self._executions[project_id] = parse_execution_settings((settings or {}).get("execution"))
+        except ExecutionSettingsError as exc:
+            logger.warning("Project %s: stored execution settings are invalid (%s); execution stays off",
+                           project_id, exc)
+            self._executions[project_id] = parse_execution_settings(None)
+
+    async def execution_overview(self, project_id: str) -> dict:
+        """``GET /execution``: the settings, the runner status and the images a project may choose."""
+
+        await self._ready_for_reads(project_id)
+        return {
+            "settings": self.execution_settings(project_id).model_dump(),
+            "runner": self.runner_status(),
+            "images": exec_templates.image_allowlist(),
+            "run_seats": [r.id for r in self._rosters.get(project_id, []) if r.kind == "run"],
+        }
+
+    async def update_execution(self, project_id: str, payload) -> tuple[dict, str]:
+        """``PUT /execution``: replace the project's execution settings; agents are rebuilt and the
+        change follows ``request_lineup`` (now when idle, else with the next task)."""
+
+        orchestrator = await self._writable(project_id)
+        if self.project_repo is None:
+            raise LineupRequestError(409, "沒有專案資料表，無法儲存設定")
+        try:
+            settings = exec_templates.validate_project_execution(payload)
+        except ExecutionSettingsError as exc:
+            raise LineupRequestError(422, "執行設定的內容不合格", exc.errors) from None
+        if settings.enabled and self.runner_status()["mode"] == "off":
+            raise LineupRequestError(409, "runner 沒有啟用（RUNNER_MODE=off），無法啟用執行站；請用 compose.runner.yml 啟動")
+        async with self._lock_for(project_id):
+            run_seats = [r for r in self._rosters[project_id] if r.kind == "run"]
+            if not settings.enabled and run_seats:
+                names = "、".join(f"「{r.display_name}」" for r in run_seats)
+                raise LineupRequestError(409, f"編制裡還有執行座位{names}，請先把它刪除再停用執行站")
+            before = self.execution_settings(project_id)
+            await self.project_repo.set_execution(project_id, settings.model_dump())
+            try:
+                self._executions[project_id] = settings
+                await self._refresh_roster(project_id)
+                effective = await self._request_lineup(project_id, orchestrator, self._base_seats(orchestrator))
+            except BaseException:
+                self._executions[project_id] = before
+                await self.project_repo.set_execution(project_id, before.model_dump())
+                await self._refresh_roster(project_id)
+                raise
+        return (await self.execution_overview(project_id)), effective
 
     # -- project bootstrap -------------------------------------------------------
 
@@ -643,6 +762,9 @@ class FactoryRuntime:
         """
 
         await import_from_agent_files(project_id, self.project_path(project_id), self.lineup_repo)
+        if self.project_repo is not None:
+            await import_execution_file(project_id, self.project_path(project_id), self.project_repo)
+        await self._load_execution(project_id)
         await self.reload_project_llm(project_id, rebuild=False)
         await self._refresh_roster(project_id)
         ids = {r.id for r in self._rosters[project_id] if not r.builtin}
@@ -756,6 +878,12 @@ class FactoryRuntime:
         agents: dict[str, BaseAgent] = {}
         effective: dict[str, dict] = {}
         for record in records:
+            if record.kind == "run":
+                # No LLM: the station runs the project's commands in a sandbox (plan E1, E9).
+                settings = self.execution_settings(project_id)
+                agents[record.id] = RunAgent(record.id, settings, self.runner, projects_dir=self.projects_dir)
+                effective[record.id] = sandbox_effective_llm(settings.image)
+                continue
             resolved = self._resolve(project_id, record.llm)
             effective[record.id] = resolved.to_dict()
             if record.builtin:
@@ -1040,6 +1168,10 @@ class FactoryRuntime:
                 agent_id=agent_id if isinstance(agent_id, str) else "",
             )
             errors += validate_llm_choice(payload.get("llm"))
+            if payload.get("kind") == "run":
+                errors += validate_llm_for_kind("run", payload.get("llm"))
+                if not self.execution_settings(project_id).enabled:
+                    errors.append({"field": "kind", "message": "這個專案還沒有啟用執行站，請先在「執行環境」啟用"})
             if payload.get("pipeline_id", DEFAULT_PIPELINE_ID) != DEFAULT_PIPELINE_ID:
                 errors.append({"field": "pipeline_id", "message": f"沒有這條線：{payload.get('pipeline_id')}"})
             seats = self._base_seats(orchestrator)
@@ -1057,7 +1189,7 @@ class FactoryRuntime:
             else:
                 seats.insert(0 if after is None else seats.index(after) + 1, agent_id)
             record = AgentRecord(agent_id, False, payload["kind"], payload["display_name"], payload["duty"],
-                                 payload["look"], payload["prompt"], llm=payload.get("llm"))
+                                 payload["look"], payload.get("prompt") or "", llm=payload.get("llm"))
             seat_errors = self._seat_errors(project_id, seats, extra=record)
             if seat_errors:
                 raise LineupRequestError(422, "這個座位排不進去", seat_errors)
@@ -1094,9 +1226,14 @@ class FactoryRuntime:
                 "kind": payload.get("kind", record.kind),
                 "look": payload.get("look", record.look),
             }
-            errors += validate_agent_fields(prompt=payload.get("prompt", "-"), **fields)
+            errors += validate_agent_fields(
+                prompt=payload.get("prompt", None if fields["kind"] == "run" else "-"), **fields)
             if "llm" in payload:
                 errors += validate_llm_choice(payload["llm"])
+            if fields["kind"] == "run":
+                errors += validate_llm_for_kind("run", payload.get("llm"))
+                if record.kind != "run" and not self.execution_settings(project_id).enabled:
+                    errors.append({"field": "kind", "message": "這個專案還沒有啟用執行站，請先在「執行環境」啟用"})
             if errors:
                 raise LineupRequestError(422, "修改 agent 的內容不合格", errors)
             if "kind" in payload:
@@ -1106,6 +1243,8 @@ class FactoryRuntime:
             changes = {key: payload[key] for key in ("display_name", "duty", "kind", "look", "llm") if key in payload}
             if "prompt" in payload:
                 changes["system_prompt"] = payload["prompt"]
+            if fields["kind"] == "run" and record.kind != "run":
+                changes.update(system_prompt="", llm=None)  # a station that calls no LLM has neither
             updated = replace(record, **changes)
             for seat_ids in {tuple(orchestrator.lineup.ids), tuple(self._base_seats(orchestrator))}:
                 if agent_id in seat_ids:
@@ -1568,6 +1707,7 @@ class FactoryRuntime:
             "pipelines": self.pipeline_views(project_id),
             "live": {station: dict(entry) for station, entry in self._live.get(project_id, {}).items()},
             "llm": {"project": settings["llm"], **{k: v for k, v in settings.items() if k != "llm"}},
+            "runner": self.runner_status(),
         }
 
     def usage_summary(self, project_id: str) -> dict:

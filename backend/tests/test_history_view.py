@@ -33,7 +33,7 @@ T0 = datetime(2026, 5, 1, 9, 0, 0)
 
 ITEM_KEYS = {
     "task_id", "title", "priority", "status", "pipeline_id", "outcome", "reason", "rework_count", "path",
-    "cost_usd", "started_at", "finished_at", "deliverable_count", "runs", "stale", "seats",
+    "cost_usd", "started_at", "finished_at", "deliverable_count", "runs", "stale", "seats", "run_passed",
 }
 
 
@@ -122,7 +122,7 @@ def test_an_item_carries_its_newest_run(tmp_path):
         "task_id": "t1", "title": "title t1", "priority": "medium", "status": "done", "pipeline_id": None,
         "outcome": "done", "reason": None, "rework_count": 1, "path": ["pm", "swe", "qa", "swe", "qa"],
         "cost_usd": 0.25, "started_at": at(2).isoformat(), "finished_at": at(9).isoformat(),
-        "deliverable_count": 3, "runs": 2, "stale": False, "seats": DEFAULT_SEATS,
+        "deliverable_count": 3, "runs": 2, "stale": False, "seats": DEFAULT_SEATS, "run_passed": None,
     }
 
 
@@ -284,7 +284,7 @@ def test_task_runs_view_newest_first_with_steps(tmp_path):
 
     assert [r["run_no"] for r in view] == [2, 1]
     assert set(view[0]) == {"run_no", "pipeline_id", "outcome", "reason", "rework_count", "started_at",
-                            "finished_at", "cost_usd", "input_tokens", "output_tokens", "imported", "seats", "steps"}
+                            "finished_at", "cost_usd", "input_tokens", "output_tokens", "imported", "seats", "steps", "executions"}
     assert (view[1]["outcome"], view[1]["reason"], view[1]["started_at"], view[1]["finished_at"]) == (
         "failed", "r", at(0).isoformat(), at(1).isoformat())
     assert (view[0]["cost_usd"], view[0]["input_tokens"], view[0]["imported"], view[0]["seats"]) == (

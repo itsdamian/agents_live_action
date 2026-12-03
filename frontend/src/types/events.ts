@@ -5,10 +5,10 @@
 export type Priority = "critical" | "high" | "medium" | "low";
 export type TaskStatus = "pending" | "in_progress" | "awaiting_approval" | "done" | "failed";
 export type Approval = "none" | "after_swe" | "after_qa";
-export type AgentKind = "make" | "check";
-export type Look = "cap" | "glasses" | "headset" | "bow" | "antenna" | "beret";
+export type AgentKind = "make" | "check" | "run";
+export type Look = "cap" | "glasses" | "headset" | "bow" | "antenna" | "beret" | "visor";
 
-export const LOOKS: readonly Look[] = ["cap", "glasses", "headset", "bow", "antenna", "beret"];
+export const LOOKS: readonly Look[] = ["cap", "glasses", "headset", "bow", "antenna", "beret", "visor"];
 export const PRIORITIES: readonly Priority[] = ["critical", "high", "medium", "low"];
 export const TASK_STATUSES: readonly TaskStatus[] = [
   "pending",
@@ -65,9 +65,10 @@ export type LlmChoice = "mock" | { provider: "anthropic"; model: string };
 export type MockReason = "force_mock" | "missing_key" | "configured_mock";
 
 export interface EffectiveLlm {
-  provider: "mock" | "anthropic";
+  /** `sandbox`: an execution seat (`kind: "run"`) calls no model; `model` is the short image name. */
+  provider: "mock" | "anthropic" | "sandbox";
   model: string;
-  source: "agent" | "project";
+  source: "agent" | "project" | "execution";
   mock_reason: MockReason | null;
 }
 
@@ -150,7 +151,14 @@ export interface LlmInfo {
   models: LlmModelOption[];
 }
 
-export type LivePhase = "intake" | "thinking" | "output" | "verdict";
+/** `exec`: one command of an execution seat is running (execution-station plan E4). */
+export type LivePhase = "intake" | "thinking" | "exec" | "output" | "verdict";
+
+/** `/api/health` and the snapshot: whether this server can run execution seats (plan E1). */
+export interface RunnerStatus {
+  mode: "off" | "fake" | "remote";
+  ok: boolean;
+}
 
 export interface LiveEntry {
   task_id: string;
@@ -182,6 +190,8 @@ export interface Snapshot {
   pipelines: PipelineView[];
   live: Record<string, LiveEntry>;
   history_counts: HistoryCounts;
+  /** Absent in recordings made before the execution station. */
+  runner?: RunnerStatus;
 }
 
 // ---- event data ------------------------------------------------------------
@@ -265,6 +275,32 @@ export interface AgentPhaseData {
   rework_target: string | null;
 }
 
+/** One command of an execution pass, as in `CommandRun.public()` (the output stays in the report). */
+export interface RunCommandSummary {
+  argv: string[];
+  required: boolean;
+  suggested: boolean;
+  exit_code: number | null;
+  duration_ms: number;
+  timed_out: boolean;
+  truncated: boolean;
+  /** Why the command did not run (e.g. a suggested command outside the allowlist), else null. */
+  skipped_reason: string | null;
+  ok: boolean;
+}
+
+/** One pass of an execution seat (`run:executed`); the report lives in `report_path`. */
+export interface RunExecutedData {
+  task_id: string;
+  station: string;
+  attempt: number;
+  passed: boolean;
+  files: number;
+  rejected_paths: string[];
+  commands: RunCommandSummary[];
+  report_path: string | null;
+}
+
 /** Stage 2 (not in the MVP backend, typed so the reducer can ignore it explicitly). */
 export interface AgentTokenData {
   task_id: string;
@@ -317,6 +353,7 @@ export interface EventDataMap {
   "task:approved": ApprovedData;
   "task:rejected": RejectedData;
   "agent:phase": AgentPhaseData;
+  "run:executed": RunExecutedData;
   "agent:token": AgentTokenData;
   "agent:joined": AgentJoinedData;
   "agent:left": AgentLeftData;
@@ -339,6 +376,7 @@ export const EVENT_NAMES: readonly EventName[] = [
   "task:approved",
   "task:rejected",
   "agent:phase",
+  "run:executed",
   "agent:token",
   "agent:joined",
   "agent:left",

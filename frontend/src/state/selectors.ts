@@ -58,7 +58,7 @@ export function selectDeskModels(state: FactoryState): Record<string, EffectiveL
 }
 
 export interface ModelBadge {
-  label: "Opus" | "Sonnet" | "Haiku" | "Fable" | "Mock";
+  label: "Opus" | "Sonnet" | "Haiku" | "Fable" | "Mock" | "沙盒";
   /** Why a Claude choice runs as Mock; null when nothing needs explaining. */
   hint: "force_mock" | "missing_key" | null;
 }
@@ -66,6 +66,7 @@ export interface ModelBadge {
 /** Badge next to the desk's name plate (D21). */
 export function modelBadge(llm: EffectiveLlm): ModelBadge {
   const hint = llm.mock_reason === "force_mock" || llm.mock_reason === "missing_key" ? llm.mock_reason : null;
+  if (llm.provider === "sandbox") return { label: "沙盒", hint: null };
   if (llm.provider === "mock") return { label: "Mock", hint };
   const m = llm.model.toLowerCase();
   if (m.includes("opus")) return { label: "Opus", hint };

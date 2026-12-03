@@ -16,11 +16,16 @@ from models.lineup import (
     AgentView,
     Lineup,
     Seat,
+    KINDS,
     derive_agent_id,
+    sandbox_effective_llm,
+    short_image_name,
     validate_agent_fields,
     validate_agent_id,
     validate_lineup,
     validate_llm_choice,
+    validate_llm_for_kind,
+    lineup_errors,
 )
 
 
@@ -61,8 +66,10 @@ def test_signature_follows_ids_and_kinds_only():
     assert not a.is_default()
 
 
-def test_looks_are_the_six_avatar_looks_of_the_frontend():
-    assert LOOKS == ("cap", "glasses", "headset", "bow", "antenna", "beret")
+def test_looks_are_the_avatar_looks_of_the_frontend():
+    # the first six are the original avatars; "visor" is the execution station's look
+    # (the frontend's Look type and Avatar get it with execution-station Task 21)
+    assert LOOKS == ("cap", "glasses", "headset", "bow", "antenna", "beret", "visor")
 
 
 # -- id rules ------------------------------------------------------------------------------------
@@ -291,3 +298,128 @@ def test_agent_view_dict_is_a_copy():
     out = view.to_dict()
     out["llm"]["model"] = "changed"
     assert view.to_dict()["llm"]["model"] == "claude-opus-5-5"
+
+
+# -- execution station: kind "run" (execution-station spec R1, plan E1) ----------------------------
+
+RUN_ROSTER = {**ROSTER, "runner": "run", "runner2": "run"}
+
+
+def test_run_is_a_kind_and_visor_a_look():
+    assert KINDS == ("make", "check", "run")
+    assert "visor" in LOOKS
+
+
+@pytest.mark.parametrize("seats", [
+    ["pm", "swe", "runner", "qa"],
+    ["pm", "swe", "runner"],  # nothing after it is fine
+    ["writer", "runner"],
+    ["pm", "swe", "runner", "runner2", "qa"],  # several run seats
+    ["pm", "swe", "qa", "runner"],  # after a check, as long as a make is ahead
+    ["pm", "runner", "swe", "runner2", "qa"],
+    ["pm", "runner2", "runner"],  # pm is a make ahead of both
+    ["pm", "swe", "runner", "qa", "runner2"],
+])
+def test_a_run_seat_needs_a_make_ahead_of_it(seats):
+    assert validate_lineup(seats, RUN_ROSTER) == []
+
+
+@pytest.mark.parametrize("seats", [
+    ["runner", "pm", "swe"],  # first
+    ["runner", "pm", "swe", "qa"],
+    ["qa", "runner", "pm"],  # a check ahead does not count
+])
+def test_run_before_any_make_is_refused_in_chinese(seats):
+    errors = [e for e in validate_lineup(seats, RUN_ROSTER) if "執行站" in e["message"]]
+    assert [e["field"] for e in errors] == ["seats"]
+    assert "runner" in errors[0]["message"] and "make" in errors[0]["message"]
+
+
+def test_a_lineup_of_only_a_run_seat_has_both_problems():
+    errors = validate_lineup(["runner"], RUN_ROSTER)
+    messages = " ".join(e["message"] for e in errors)
+    assert "至少要有一個 make 型的座位" in messages and "執行站" in messages
+
+
+def test_a_run_seat_is_not_a_check_seat_for_the_first_seat_rule():
+    # the old rule is about check seats only; a run seat in front gets its own message
+    errors = validate_lineup(["runner", "pm"], RUN_ROSTER)
+    assert len(errors) == 1 and "第一席" not in errors[0]["message"]
+
+
+def test_lineup_errors_accepts_run_seats_and_rejects_unknown_kinds():
+    swe = BUILTIN_SEATS[1]
+    run = Seat("runner", "run", False, "Runner", "跑測試", "visor")
+    assert lineup_errors(Lineup("main", (BUILTIN_SEATS[0], swe, run, BUILTIN_SEATS[2]))) == []
+    bad = Seat("runner", "exec", False, "Runner", "跑測試", "visor")
+    errors = lineup_errors(Lineup("main", (BUILTIN_SEATS[0], swe, bad)))
+    assert any(e["field"] == "kind" and "run" in e["message"] for e in errors)
+
+
+def test_run_seat_snapshot_and_default_lineup_are_unchanged():
+    run = Seat("runner", "run", False, "Runner", "跑測試", "visor")
+    assert run.snapshot() == {"id": "runner", "display_name": "Runner", "look": "visor", "kind": "run"}
+    assert DEFAULT_LINEUP.ids == ("pm", "swe", "qa")
+    assert [s.kind for s in DEFAULT_LINEUP.seats] == ["make", "make", "check"]
+    assert Lineup("main", (*BUILTIN_SEATS, run)).signature() != DEFAULT_LINEUP.signature()
+
+
+RUN_FIELDS = dict(display_name="Runner", duty="跑測試", kind="run", look="visor")
+
+
+@pytest.mark.parametrize("prompt", [None, "", "   "])
+def test_a_run_agent_needs_no_prompt(prompt):
+    assert validate_agent_fields(**RUN_FIELDS, prompt=prompt) == []
+
+
+@pytest.mark.parametrize("prompt", ["do something", 5, ["x"]])
+def test_a_run_agent_must_not_have_a_prompt(prompt):
+    errors = validate_agent_fields(**RUN_FIELDS, prompt=prompt)
+    assert _fields(errors) == ["prompt"]
+    assert "LLM" in errors[0]["message"]
+
+
+def test_make_and_check_agents_still_need_a_prompt():
+    for kind in ("make", "check"):
+        errors = validate_agent_fields(**{**RUN_FIELDS, "kind": kind}, prompt=None)
+        assert _fields(errors) == ["prompt"]
+
+
+def test_a_run_agent_still_gets_the_other_field_checks():
+    errors = validate_agent_fields(display_name="", duty="x" * 99, prompt=None, kind="run", look="nope")
+    assert _fields(errors) == ["display_name", "duty", "look"]
+
+
+def test_unknown_kind_message_lists_all_three_kinds():
+    errors = validate_agent_fields(display_name="A", duty="d", prompt="p", kind="exec", look="cap")
+    assert errors == [{"field": "kind", "message": "kind 只能是 make、check 或 run"}]
+
+
+def test_a_run_agent_must_have_no_llm():
+    assert validate_llm_for_kind("run", None) == []
+    for llm in ("mock", {"provider": "mock"}, {"provider": "anthropic", "model": ANTHROPIC_MODELS[0]}):
+        errors = validate_llm_for_kind("run", llm)
+        assert _fields(errors) == ["llm"] and "LLM" in errors[0]["message"]
+    for kind in ("make", "check"):
+        assert validate_llm_for_kind(kind, "mock") == []  # other kinds are checked by validate_llm_choice
+
+
+@pytest.mark.parametrize(("image", "short"), [
+    ("golang:1.27-bookworm@sha256:" + "a" * 64, "golang:1.27-bookworm"),
+    ("ala-sandbox-java:21", "ala-sandbox-java:21"),
+    ("ghcr.io/acme/tools/golang:1.27", "golang:1.27"),
+    ("alpine", "alpine"),
+    ("", "(未設定)"),
+    (None, "(未設定)"),
+])
+def test_short_image_name(image, short):
+    assert short_image_name(image) == short
+
+
+def test_sandbox_effective_llm_has_the_frozen_shape():
+    view = AgentView.from_seat(
+        Seat("runner", "run", False, "Runner", "跑測試", "visor"),
+        llm=None, effective_llm=sandbox_effective_llm("golang:1.27-bookworm@sha256:abc"))
+    assert view.to_dict()["effective_llm"] == {
+        "provider": "sandbox", "model": "golang:1.27-bookworm", "source": "execution", "mock_reason": None}
+    assert view.to_dict()["kind"] == "run" and view.to_dict()["llm"] is None

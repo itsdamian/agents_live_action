@@ -1,0 +1,91 @@
+"""Runner service entry point (plan E7). Only this service may talk to Docker."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import APIRouter, Depends, FastAPI
+
+from auth import DEFAULT_TOKEN_FILE, load_or_create_token, require_token
+from sandbox import SandboxManager
+from workspaces import router as workspaces_router
+
+log = logging.getLogger("runner")
+
+
+# Images of the backend's built-in templates (backend/core/execution/templates.py); a test keeps
+# the two lists in sync. RUNNER_IMAGE_ALLOWLIST only adds to them.
+BUILTIN_IMAGES = [
+    "golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
+    "ala-sandbox-java:21-1",  # built locally by compose.runner.yml (runner/images/java)
+]
+
+
+def _env_allowlist() -> list[str]:
+    raw = os.environ.get("RUNNER_IMAGE_ALLOWLIST", "")
+    extra = [s.strip() for s in raw.split(",") if s.strip()]
+    return BUILTIN_IMAGES + [i for i in extra if i not in BUILTIN_IMAGES]
+
+
+def _default_docker_client() -> Any:
+    import docker
+
+    return docker.from_env()
+
+
+def create_app(
+    token_path: str | None = None,
+    docker_client_factory: Callable[[], Any] | None = None,
+    image_allowlist: list[str] | None = None,
+    max_workspaces: int | None = None,
+    queue_timeout_s: float | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # Remove sandboxes left behind by a previous run (plan E7, spec R10).
+        try:
+            await asyncio.to_thread(lambda: SandboxManager(
+                app.state.docker_factory(), app.state.image_allowlist).cleanup_stale())
+        except Exception:  # noqa: BLE001 - Docker may be down; /health reports it
+            log.warning("start-up cleanup skipped: Docker unavailable", exc_info=True)
+        yield
+
+    app = FastAPI(title="ala-runner", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.token = load_or_create_token(
+        token_path or os.environ.get("RUNNER_TOKEN_FILE", DEFAULT_TOKEN_FILE))
+    app.state.docker_factory = docker_client_factory or _default_docker_client
+    app.state.image_allowlist = image_allowlist if image_allowlist is not None else _env_allowlist()
+    app.state.max_workspaces = max_workspaces or int(os.environ.get("RUNNER_MAX_WORKSPACES", "2"))
+    app.state.queue_timeout_s = queue_timeout_s or float(os.environ.get("RUNNER_QUEUE_TIMEOUT_S", "900"))
+
+    # Every route (including /health) requires the shared token.
+    api = APIRouter(dependencies=[Depends(require_token)])
+
+    @api.get("/health")
+    def health() -> dict[str, Any]:
+        # Sync def on purpose: FastAPI runs it in a worker thread; the Docker SDK blocks.
+        try:
+            client = app.state.docker_factory()
+            client.ping()
+            present = []
+            for ref in app.state.image_allowlist:
+                try:
+                    client.images.get(ref)
+                    present.append(ref)
+                except Exception:  # noqa: BLE001 - not pulled yet / not found
+                    pass
+            return {"status": "ok", "docker": True, "images": present}
+        except Exception:  # noqa: BLE001 - daemon unreachable
+            return {"status": "degraded", "docker": False, "images": []}
+
+    app.include_router(api)
+    app.include_router(workspaces_router)
+    return app
+
+
+def get_app() -> FastAPI:  # uvicorn --factory app:get_app
+    return create_app()

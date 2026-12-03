@@ -13,7 +13,8 @@
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "e2e": "playwright test",
-    "e2e:live": "playwright test -c playwright.live.config.ts"
+    "e2e:live": "playwright test -c playwright.live.config.ts",
+    "e2e:exec": "playwright test -c playwright.exec.config.ts"
   },
   "dependencies": {
     "react": "^19.3.1",

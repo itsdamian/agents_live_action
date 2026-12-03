@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from core.stores import (
+    ExecutionRecord,
     AGENT_UPDATABLE_FIELDS,
     AgentRecord,
     MigratedTask,
@@ -33,7 +34,16 @@ from core.stores import (
     priority_rank,
 )
 from core.usage_tracker import UsageRecord
-from db.models import AgentRow, PipelineRow, Project, TaskRow, TaskRun, TaskRunStep, UsageRecordRow
+from db.models import (
+    AgentRow,
+    PipelineRow,
+    Project,
+    TaskRow,
+    TaskRun,
+    TaskRunExecution,
+    TaskRunStep,
+    UsageRecordRow,
+)
 from models.task import Approval, Priority, Status, Task
 
 Clock = Callable[[], datetime]
@@ -308,6 +318,13 @@ def _run_from_row(row: TaskRun) -> RunRecord:
     )
 
 
+def _execution_from_row(row: TaskRunExecution) -> ExecutionRecord:
+    return ExecutionRecord(
+        run_id=row.run_id, station=row.station, seq=row.seq, passed=row.passed,
+        commands=deepcopy(row.commands), report_path=row.report_path, at=row.at,
+    )
+
+
 class PgRunRepository:
     def __init__(self, sessions: async_sessionmaker) -> None:
         self._sessions = sessions
@@ -422,6 +439,39 @@ class PgRunRepository:
                 for r in (await session.scalars(stmt)).all()
             ]
 
+    async def add_execution(
+        self,
+        run_id: int,
+        *,
+        station: str,
+        passed: bool,
+        commands: Sequence[dict],
+        report_path: str | None,
+        at: datetime,
+    ) -> ExecutionRecord:
+        async with self._sessions.begin() as session:
+            await _lock(session, f"executions:{run_id}")
+            highest = (
+                await session.execute(
+                    select(func.coalesce(func.max(TaskRunExecution.seq), 0)).where(
+                        TaskRunExecution.run_id == run_id, TaskRunExecution.station == station
+                    )
+                )
+            ).scalar_one()
+            # An unknown run id fails here on the foreign key, like the in-memory KeyError.
+            row = TaskRunExecution(
+                run_id=run_id, seq=highest + 1, station=station, passed=bool(passed),
+                commands=deepcopy(list(commands)), report_path=report_path, at=at,
+            )
+            session.add(row)
+            await session.flush()
+            return _execution_from_row(row)
+
+    async def list_executions(self, run_id: int) -> list[ExecutionRecord]:
+        stmt = select(TaskRunExecution).where(TaskRunExecution.run_id == run_id).order_by(TaskRunExecution.id)
+        async with self._sessions() as session:
+            return [_execution_from_row(r) for r in (await session.scalars(stmt)).all()]
+
     async def _update_run(self, run_id: int, values: dict) -> bool:
         async with self._sessions.begin() as session:
             result = await session.execute(update(TaskRun).where(TaskRun.id == run_id).values(**values))
@@ -486,6 +536,14 @@ class PgProjectRepository:
             if row is None:
                 return False
             row.settings = {**(row.settings or {}), "llm": deepcopy(llm)}
+            return True
+
+    async def set_execution(self, project_id: str, execution: dict) -> bool:
+        async with self._sessions.begin() as session:
+            row = await session.get(Project, project_id, with_for_update=True)
+            if row is None:
+                return False
+            row.settings = {**(row.settings or {}), "execution": deepcopy(execution)}
             return True
 
     async def create_from_migration(

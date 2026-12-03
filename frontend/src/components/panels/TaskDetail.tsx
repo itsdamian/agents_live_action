@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { approvalLabel, priorityLabel, STATUS_LABELS } from "../../lib/approval";
+import { commandLine, commandStatus, commandVerdict, durationText } from "../../lib/execution";
 import { formatBytes, formatCost, formatTime } from "../../lib/format";
 import { logAgentName, synthesizeTaskDetail } from "../../lib/taskDetail";
 import { ApiRequestError } from "../../net/api";
@@ -18,6 +19,7 @@ export const TABS = [
   { id: "overview", label: "概況" },
   { id: "logs", label: "日誌" },
   { id: "files", label: "交付檔" },
+  { id: "execution", label: "執行報告" },
   { id: "outputs", label: "各 agent 產出" },
   { id: "runs", label: "執行紀錄" },
 ] as const;
@@ -113,6 +115,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
             {tab === "overview" && <Overview detail={detail} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} />}
             {tab === "logs" && <Logs detail={detail} agents={state.agents} />}
             {tab === "files" && <Files detail={detail} />}
+            {tab === "execution" && <ExecutionReport runs={detail.runs} />}
             {tab === "outputs" && <Outputs detail={detail} />}
             {tab === "runs" && <Runs runs={detail.runs} />}
           </>
@@ -232,6 +235,61 @@ function Runs({ runs }: { runs: TaskRun[] }) {
                 ))}
               </ol>
             )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** Every pass of an execution seat, newest run first: the commands, how each ended, and the full report. */
+function ExecutionReport({ runs }: { runs: TaskRun[] }) {
+  const withPasses = runs.filter((r) => (r.executions ?? []).length > 0);
+  if (withPasses.length === 0) return <p className={ui.hint}>這張任務沒有經過執行站。</p>;
+  return (
+    <ul className={styles.list}>
+      {withPasses.map((r) => {
+        const names = new Map(r.seats.map((s) => [s.id, s.display_name]));
+        return (
+          <li key={r.run_no} className={styles.card} data-run={r.run_no}>
+            <div className={styles.cardHead}><b>第 {r.run_no} 次</b></div>
+            {(r.executions ?? []).map((x) => (
+              <section key={`${x.station}-${x.seq}`} className={styles.pass} data-passed={x.passed} aria-label={`${names.get(x.station) ?? x.station} 第 ${x.seq} 次執行`}>
+                <div className={styles.cardHead}>
+                  <b>{names.get(x.station) ?? x.station}　第 {x.seq} 次執行</b>
+                  <span className={x.passed ? styles.ok : styles.bad}>{x.passed ? "通過" : "沒通過"}</span>
+                  <span>{formatTime(x.at)}</span>
+                  {x.report_url ? (
+                    <a href={x.report_url} target="_blank" rel="noopener noreferrer">完整報告</a>
+                  ) : (
+                    <span>沒有報告檔</span>
+                  )}
+                </div>
+                {x.commands.length === 0 ? (
+                  <p className={ui.hint}>這次沒有執行任何指令。</p>
+                ) : (
+                  <table className={styles.cmds}>
+                    <thead>
+                      <tr><th scope="col">指令</th><th scope="col">結果</th><th scope="col">耗時</th><th scope="col">備註</th></tr>
+                    </thead>
+                    <tbody>
+                      {x.commands.map((c, i) => (
+                        <tr key={i} data-verdict={commandVerdict(c)}>
+                          <td><code>{commandLine(c)}</code></td>
+                          <td>{commandStatus(c)}</td>
+                          <td>{c.skipped_reason !== null ? "—" : durationText(c.duration_ms)}</td>
+                          <td>
+                            {c.suggested && <span className={styles.tag}>SWE 建議的</span>}
+                            {!c.required && !c.suggested && <span className={styles.tag}>非必要</span>}
+                            {c.truncated && <span className={styles.tag}>輸出已截斷</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </section>
+            ))}
           </li>
         );
       })}

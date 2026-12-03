@@ -2,6 +2,7 @@
 // Messages are validated here first (繁中); the server's 422/409 text is shown when it disagrees.
 
 import { useId, useRef, useState, type FormEvent } from "react";
+import { executionBlockedReason, useExecutionInfo } from "../../hooks/useExecutionInfo";
 import { useLineup } from "../../hooks/useLineup";
 import { DEFAULT_VALUE, fromSelectValue, llmOptions } from "../../lib/llmChoice";
 import { LIMITS, validateAgentForm, type FormErrors } from "../../lib/validation";
@@ -16,6 +17,7 @@ export const LOOK_LABELS: Record<Look, string> = {
   bow: "蝴蝶結",
   antenna: "天線",
   beret: "貝雷帽",
+  visor: "護目鏡",
 };
 
 export interface AddAgentFormProps {
@@ -26,6 +28,8 @@ export interface AddAgentFormProps {
 export function AddAgentForm({ onDone }: AddAgentFormProps) {
   const state = useFactoryState();
   const lineup = useLineup();
+  const execution = useExecutionInfo();
+  const runBlocked = executionBlockedReason(execution);
   const agents = Object.values(state.agents);
   const seats = lineup.mainSeats;
 
@@ -36,6 +40,7 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
   const [look, setLook] = useState<Look>("beret");
   const [after, setAfter] = useState<string>(seats[seats.length - 1] ?? "");
   const [llm, setLlm] = useState(DEFAULT_VALUE);
+  const isRun = kind === "run";
   const [errors, setErrors] = useState<FormErrors>({});
   const [serverErrors, setServerErrors] = useState<string[]>([]);
   const refs = {
@@ -50,8 +55,19 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
   const models = state.llm?.models ?? [];
   const afterValue = seats.includes(after) || after === "" ? after : (seats[seats.length - 1] ?? "");
 
+  function chooseKind(next: AgentKind) {
+    setKind(next);
+    // The visor is the execution station's look; leave it again when the choice is undone.
+    if (next === "run" && look === "beret") setLook("visor");
+    else if (next !== "run" && look === "visor") setLook("beret");
+  }
+
   async function submit(e: FormEvent) {
     e.preventDefault();
+    if (isRun && runBlocked) {
+      setErrors({ form: runBlocked });
+      return;
+    }
     const found = validateAgentForm({ displayName, duty, prompt, kind, after: afterValue }, { agents, seats });
     setErrors(found);
     setServerErrors([]);
@@ -65,10 +81,10 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
     const result = await lineup.createAgent({
       displayName: displayName.trim(),
       duty: duty.trim(),
-      prompt: prompt.trim(),
+      prompt: isRun ? "" : prompt.trim(),
       kind,
       look,
-      llm: fromSelectValue(llm),
+      llm: isRun ? null : fromSelectValue(llm),
       after: afterValue === "" ? null : afterValue,
     });
     if (result.ok) {
@@ -106,21 +122,32 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
         <input ref={refs.duty} className={ui.input} value={duty} onChange={(e) => setDuty(e.target.value)} placeholder="畫介面草圖" autoComplete="off" {...field("duty")} />
         {fieldError("duty")}
       </label>
-      <label className={`${ui.field} ${ui.wide}`}>
-        <span>給他的指示（prompt，最多 {LIMITS.prompt} 字）</span>
-        <textarea ref={refs.prompt} className={ui.input} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="你是介面設計師，請根據規格畫出草圖……" {...field("prompt")} />
-        {fieldError("prompt")}
-      </label>
+      {!isRun && (
+        <label className={`${ui.field} ${ui.wide}`}>
+          <span>給他的指示（prompt，最多 {LIMITS.prompt} 字）</span>
+          <textarea ref={refs.prompt} className={ui.input} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="你是介面設計師，請根據規格畫出草圖……" {...field("prompt")} />
+          {fieldError("prompt")}
+        </label>
+      )}
       <fieldset className={ui.fieldset}>
         <legend className={ui.legend}>工作方式</legend>
         <div className={ui.radios}>
           <label>
-            <input type="radio" name={idOf("kind")} value="make" checked={kind === "make"} onChange={() => setKind("make")} /> 做事
+            <input type="radio" name={idOf("kind")} value="make" checked={kind === "make"} onChange={() => chooseKind("make")} /> 做事
           </label>
           <label>
-            <input type="radio" name={idOf("kind")} value="check" checked={kind === "check"} onChange={() => setKind("check")} /> 把關（可以退件）
+            <input type="radio" name={idOf("kind")} value="check" checked={kind === "check"} onChange={() => chooseKind("check")} /> 把關（可以退件）
+          </label>
+          <label title={runBlocked ?? undefined}>
+            <input type="radio" name={idOf("kind")} value="run" checked={isRun} disabled={runBlocked !== null} aria-describedby={runBlocked ? idOf("run-why") : undefined} onChange={() => chooseKind("run")} /> 執行（在沙盒跑建置與測試）
           </label>
         </div>
+        {runBlocked && (
+          <p id={idOf("run-why")} className={ui.hint}>
+            「執行」暫時不能選：{runBlocked}
+          </p>
+        )}
+        {isRun && <p className={ui.hint}>執行站不呼叫模型，也不需要指示；它把前面同事寫的檔案放進沙盒，照專案的「執行環境」設定跑指令。</p>}
       </fieldset>
       <label className={ui.field}>
         <span>造型</span>
@@ -140,14 +167,16 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
         </select>
         {fieldError("after")}
       </label>
-      <label className={ui.field}>
-        <span>模型</span>
-        <select className={ui.input} value={llm} onChange={(e) => setLlm(e.target.value)}>
-          {llmOptions(models, { withDefault: true }).map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
-          ))}
-        </select>
-      </label>
+      {!isRun && (
+        <label className={ui.field}>
+          <span>模型</span>
+          <select className={ui.input} value={llm} onChange={(e) => setLlm(e.target.value)}>
+            {llmOptions(models, { withDefault: true }).map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+          </select>
+        </label>
+      )}
       <div className={`${ui.actions} ${ui.wide}`}>
         <button type="submit" className={`${ui.btn} ${ui.primary}`} disabled={lineup.busy}>
           請他上工

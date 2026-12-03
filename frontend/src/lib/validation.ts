@@ -47,11 +47,20 @@ export function validateAgentForm(v: AgentFormValues, ctx: FormContext): FormErr
   else if (length(duty) > LIMITS.duty) errors.duty = `負責的事最多 ${LIMITS.duty} 個字。`;
   else if (CONTROL_CHARS.test(duty)) errors.duty = "負責的事不能含控制字元（例如換行）。";
 
+  // An execution seat calls no model, so it has no prompt to write.
   const prompt = v.prompt.trim();
-  if (prompt === "") errors.prompt = "要寫下給他的指示。";
-  else if (length(prompt) > LIMITS.prompt) errors.prompt = `指示最多 ${LIMITS.prompt} 個字。`;
+  if (v.kind !== "run") {
+    if (prompt === "") errors.prompt = "要寫下給他的指示。";
+    else if (length(prompt) > LIMITS.prompt) errors.prompt = `指示最多 ${LIMITS.prompt} 個字。`;
+  }
 
   if (v.kind === "check" && v.after === "") errors.after = "把關的人不能排在第一席，請選「坐在某人後面」。";
+  if (v.kind === "run") {
+    const before = v.after === "" ? [] : ctx.seats.slice(0, ctx.seats.indexOf(v.after) + 1);
+    if (!before.some((id) => ctx.agents.find((a) => a.id === id)?.kind === "make")) {
+      errors.after = "執行站要排在「做事」的同事後面（它跑的是前面寫出來的檔案）。";
+    }
+  }
 
   if (ctx.agents.filter((a) => !a.builtin).length >= LIMITS.customAgents) {
     errors.form = `自訂同事最多 ${LIMITS.customAgents} 位，先請一位離開（刪除）。`;
@@ -69,6 +78,9 @@ export function validateSeats(seats: string[], agents: Record<string, AgentView>
   if (seats.some((id) => !agents[id])) return "有同事不在名單裡。";
   if (!seats.some((id) => agents[id]?.kind === "make")) return "至少要有一位「做事」的同事。";
   if (agents[seats[0]!]?.kind === "check") return "把關的人不能排在第一席。";
+  const firstMake = seats.findIndex((id) => agents[id]?.kind === "make");
+  const firstRun = seats.findIndex((id) => agents[id]?.kind === "run");
+  if (firstRun !== -1 && firstRun < firstMake) return "執行站前面至少要有一位「做事」的同事。";
   return null;
 }
 

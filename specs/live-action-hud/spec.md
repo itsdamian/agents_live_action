@@ -30,7 +30,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17：第 2 
 
 - **原生 app**。「行動版」指 responsive web（手機瀏覽器）。日後若要原生 app（例如 React Native），React 的概念與部分純 TypeScript 邏輯（事件 reducer、型別）可轉移，但元件與樣式不能直接共用。
 - OpenAI／Gemini provider、tool use、prompt caching（沿用 `specs/anthropic-provider` 的範圍）。
-- 私有 GitHub repo、其他 git 主機、zip 上傳；匯入的程式碼不會被執行或被 agent 修改。
+- 私有 GitHub repo、其他 git 主機、zip 上傳；匯入的程式碼不會被執行或被 agent 修改。（例外：選用的執行站，見 `specs/execution-station/`，會把 agent 產生的檔案放進隔離沙盒執行；匯入的原有程式碼仍不會被帶進沙盒。）
 - legacy 引擎的新功能（自訂編制、phase／token、多條 pipeline）。
 - 使用者帳號、權限、多人同時編輯的衝突合併。
 - 把交付檔（`deliverables/`）與 agent log 檔（`logs/`）搬進資料庫（仍是檔案）。

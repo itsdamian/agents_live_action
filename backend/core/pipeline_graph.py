@@ -11,8 +11,10 @@ This is the only production module that imports ``langgraph``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import operator
+import queue
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -22,7 +24,8 @@ from langgraph.types import Command, interrupt
 
 from agents.custom_agent import parse_verdict
 from agents.qa_agent import QAAgent
-from core.pipeline import EVENT_AGENT_PHASE, STATION_PM, STATION_QA, STATION_SWE
+from core.execution.manifest import parse_manifest
+from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, STATION_PM, STATION_QA, STATION_SWE
 from models.lineup import DEFAULT_LINEUP, Lineup, Seat
 from models.task import Status, Task
 
@@ -63,6 +66,9 @@ class PipelineState(TypedDict, total=False):
     rework_target: str | None  # make seat the rework goes back to
     review_feedback: str | None  # the failing check's report; cleared once the target succeeds
     review_from: str | None  # the seat that wrote review_feedback
+    # -- execution station (only set by a run seat) --
+    run_passed: bool  # verdict of the run seat that just ran (kept apart from check_passed)
+    run_attempts: Annotated[dict[str, int], merge_dicts]  # passes of each run seat in this task
 
 
 PHASES_PER_SEAT = 3
@@ -79,10 +85,14 @@ def phase_text(
     error: str | None = None,
     passed: bool | None = None,
     target_name: str = "",
+    file_count: int | None = None,
+    exec_text: str = "",
 ) -> str:
     """The one-line text of an ``agent:phase`` event (plan section 6.3)."""
 
     if phase == "intake":
+        if file_count is not None:
+            return f"收到 {file_count} 個檔案"
         if rework_note is not None:
             first_line = next((line.strip() for line in rework_note.splitlines() if line.strip()), "")
             return f"重做：{first_line[:30]}"
@@ -91,6 +101,8 @@ def phase_text(
         return f"收到 {upstream_count} 份上游產出"
     if phase == "thinking":
         return f"思考中…（{llm_model}）"
+    if phase == "exec":
+        return exec_text
     if phase == "output":
         return f"出錯了：{error[:30]}" if error else "交出成果，往下傳"
     if phase == "verdict":
@@ -181,6 +193,11 @@ def route_after_rework(state: PipelineState):
 # gate seat if that is a make seat, else to the make seat in front of it.
 
 
+# Seat kinds whose failure sends the work back to the make seat in front (the run seat counts as
+# a reviewer; it is not a check for the ``after_qa`` gate, which only looks at ``check`` seats).
+REJECTING_KINDS = ("check", "run")
+
+
 def gate_seat_index(lineup: Lineup, approval: str) -> int | None:
     """Index of the seat after which ``approval`` pauses, or ``None`` for no gate."""
 
@@ -213,6 +230,8 @@ def _after(lineup: Lineup, index: int) -> str:
 
 def _check_passed(seat: Seat, state: PipelineState) -> bool:
     # The built-in QA keeps its own flag (QAAgent.is_pass); custom checks use parse_verdict.
+    if seat.kind == "run":
+        return bool(state.get("run_passed"))
     if seat.builtin and seat.id == STATION_QA:
         return bool(state.get("qa_passed"))
     return bool(state.get("check_passed"))
@@ -229,7 +248,7 @@ def make_seat_router(lineup: Lineup, index: int):
     def route(state: PipelineState) -> str:
         if state.get("error"):
             return "fail"
-        if seat.kind == "check" and not _check_passed(seat, state):
+        if seat.kind in REJECTING_KINDS and not _check_passed(seat, state):
             return "rework"
         if gate_seat_index(lineup, state["approval"]) == index:
             return "gate_enter"
@@ -243,7 +262,7 @@ def seat_paths(lineup: Lineup, index: int) -> list[str]:
     """Path map of seat ``index`` (for the default lineup exactly the old lists)."""
 
     gate = ["gate_enter"] if index in _gate_indices(lineup) else []
-    if lineup.seats[index].kind == "check":
+    if lineup.seats[index].kind in REJECTING_KINDS:
         return ["rework", *gate, _after(lineup, index), "fail"]
     return [_after(lineup, index), *gate, "fail"]
 
@@ -268,7 +287,7 @@ def gate_paths(lineup: Lineup) -> list[str]:
 
 
 def _rework_targets(lineup: Lineup) -> list[str]:
-    targets = {prev_maker(lineup, i) for i, seat in enumerate(lineup.seats) if seat.kind == "check"}
+    targets = {prev_maker(lineup, i) for i, seat in enumerate(lineup.seats) if seat.kind in REJECTING_KINDS}
     targets |= {prev_maker(lineup, i) for i in _gate_indices(lineup)}
     return [seat_id for seat_id in lineup.ids if seat_id in targets]
 
@@ -313,6 +332,9 @@ class PipelineGraphRunner:
         self._checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
         # Compiled graphs by lineup signature (plan 5.1); _graph is the current lineup's.
         self._graphs: dict[tuple, object] = {}
+        # Progress channel of a running run seat, by task id: the RunAgent's worker thread puts
+        # command progress here and with_phases drains it on the event loop (thread-safe queue).
+        self._progress: dict[str, queue.SimpleQueue] = {}
         self._lineup = DEFAULT_LINEUP
         self._graph = self._compiled(DEFAULT_LINEUP)
 
@@ -369,7 +391,7 @@ class PipelineGraphRunner:
         return {
             f"{seat.id}_output": outputs[seat.id]
             for seat in lineup.seats[: lineup.index(seat_id)]
-            if not seat.builtin and outputs.get(seat.id) is not None
+            if not seat.builtin and seat.kind != "run" and outputs.get(seat.id) is not None
         }
 
     async def pm(self, state: PipelineState, *, lineup: Lineup = DEFAULT_LINEUP) -> dict:
@@ -421,6 +443,10 @@ class PipelineGraphRunner:
         task = self._task(state)
         context = {"swe_output": task.swe_output, "pm_output": task.pm_output}
         context.update(self._custom_upstream(state, lineup, STATION_QA))
+        # The real execution result of a run seat in front of QA (plan E6); absent on the default lineup.
+        for seat in lineup.seats[: lineup.index(STATION_QA)]:
+            if seat.kind == "run" and (state.get("outputs") or {}).get(seat.id) is not None:
+                context["execution_report"] = state["outputs"][seat.id]
         result = await self._orch._run_station(STATION_QA, task, context)
         if not result.success:
             return {"error": result.error or "QA agent failed"}
@@ -497,6 +523,63 @@ class PipelineGraphRunner:
         custom_seat.__name__ = seat.id
         return custom_seat
 
+    def _run_manifest(self, seat: Seat, lineup: Lineup, state: PipelineState, task: Task):
+        """The files and suggested commands of the make seats in front of a run seat (latest outputs)."""
+
+        index = lineup.index(seat.id)
+        outputs = [
+            self._seat_output(other, state, task) for other in lineup.seats[:index] if other.kind == "make"
+        ]
+        settings = getattr(self._orch._agents.get(seat.id), "settings", None)
+        allow = list(settings.suggest_allow) if settings else []
+        limit = settings.max_suggested if settings else 3
+        return parse_manifest([o for o in outputs if o], allow, limit)
+
+    def make_run_seat(self, seat: Seat, lineup: Lineup):
+        """The node of an execution seat (plan E2): manifest -> sandbox run -> pass / rework / error."""
+
+        index = lineup.index(seat.id)
+        orch = self._orch
+
+        async def run_seat(state: PipelineState) -> dict:
+            task = self._task(state)
+            context: dict = {"manifest": self._run_manifest(seat, lineup, state, task)}
+            channel = self._progress.get(task.id)
+            if channel is not None:
+                context["on_progress"] = lambda text, i, n: channel.put(text)
+            result = await orch._run_station(seat.id, task, context)
+            if not result.success:  # infrastructure error: fail the task, no rework (spec R1)
+                return {"error": result.error or f"{seat.id.upper()} station failed"}
+            meta = result.meta or {}
+            passed = bool(meta.get("passed"))
+            paths = await orch._persist_deliverable(
+                task, seat.id, meta.get("report_full") or result.output, name_suffix="_report"
+            )
+            attempt = (state.get("run_attempts") or {}).get(seat.id, 0) + 1
+            await orch._emit(EVENT_RUN_EXECUTED, {
+                "task_id": task.id, "station": seat.id, "attempt": attempt, "passed": passed,
+                "files": meta.get("files", 0), "rejected_paths": meta.get("rejected_paths", []),
+                "commands": meta.get("commands", []), "report_path": paths[0] if paths else None,
+            })
+            update: dict = {
+                "outputs": {seat.id: result.output},
+                "run_attempts": {seat.id: attempt},
+                "run_passed": passed,
+                "gate_station": seat.id,
+                "deliverables": paths,
+            }
+            if not passed:
+                update.update(
+                    rework_target=prev_maker(lineup, index),
+                    review_feedback=meta.get("feedback") or result.output,
+                    review_from=seat.id,
+                    rework_reason=f"{seat.id.upper()} still failing after {task.max_reworks} reworks",
+                )
+            return update
+
+        run_seat.__name__ = seat.id
+        return run_seat
+
     def _seat_output(self, seat: Seat, state: PipelineState, task: Task) -> str | None:
         if seat.builtin:
             return getattr(task, f"{seat.id}_output", None)
@@ -520,7 +603,60 @@ class PipelineGraphRunner:
         except KeyError:
             return seat_id or ""
 
-    def with_phases(self, node, seat: Seat):
+    def _with_run_phases(self, node, seat: Seat, lineup: Lineup):
+        """Phases of a run seat: intake (files received), exec (one event per command), verdict."""
+
+        runner = self
+
+        async def phased(state: PipelineState) -> dict:
+            writer = get_stream_writer()
+            task = runner._task(state)
+
+            def emit(step: int, phase: str, text: str, passed=None, rework_target=None) -> None:
+                writer({"event": EVENT_AGENT_PHASE, "data": {
+                    "task_id": task.id, "station": seat.id, "step": step, "of": PHASES_PER_SEAT,
+                    "phase": phase, "text": text, "passed": passed, "rework_target": rework_target,
+                }})
+
+            files = len(runner._run_manifest(seat, lineup, state, task).files)
+            emit(1, "intake", phase_text("intake", file_count=files))
+            emit(2, "exec", phase_text("exec", exec_text="準備沙盒…"))
+            channel: queue.SimpleQueue = queue.SimpleQueue()
+            runner._progress[task.id] = channel
+
+            def drain() -> None:
+                while True:
+                    try:
+                        text = channel.get_nowait()
+                    except queue.Empty:
+                        return
+                    emit(2, "exec", phase_text("exec", exec_text=text))
+
+            node_task = asyncio.ensure_future(node(state))
+            try:
+                while True:
+                    done, _ = await asyncio.wait({node_task}, timeout=0.05)
+                    drain()
+                    if done:
+                        break
+            finally:
+                runner._progress.pop(task.id, None)
+                if not node_task.done():
+                    node_task.cancel()
+            update = node_task.result()
+            if update.get("error"):
+                emit(3, "output", phase_text("output", error=update["error"]))
+            else:
+                passed = bool(update.get("run_passed"))
+                target = None if passed else update.get("rework_target")
+                emit(3, "verdict", phase_text("verdict", passed=passed, target_name=runner._display_name(target)),
+                     passed=passed, rework_target=target)
+            return update
+
+        phased.__name__ = seat.id
+        return phased
+
+    def with_phases(self, node, seat: Seat, lineup: Lineup | None = None):
         """Wrap a seat node so it reports three ``agent:phase`` events (plan D16).
 
         intake and thinking before the agent runs; output (make seat, or any error) or verdict
@@ -529,6 +665,8 @@ class PipelineGraphRunner:
         "updates" and the writer does nothing, so ``on_event`` is untouched either way (AC13).
         """
 
+        if seat.kind == "run":
+            return self._with_run_phases(node, seat, lineup or self._lineup)
         runner = self
 
         async def phased(state: PipelineState) -> dict:
@@ -789,9 +927,11 @@ def build_lineup_graph(runner: PipelineGraphRunner, lineup: Lineup) -> StateGrap
     for seat in lineup.seats:
         if seat.builtin:
             node = _bind_lineup(getattr(runner, seat.id), lineup)
+        elif seat.kind == "run":
+            node = runner.make_run_seat(seat, lineup)
         else:
             node = runner.make_custom_seat(seat, lineup)
-        graph.add_node(seat.id, runner.with_phases(node, seat))
+        graph.add_node(seat.id, runner.with_phases(node, seat, lineup))
     graph.add_node("gate_enter", runner.gate_enter)
     graph.add_node("gate_wait", runner.gate_wait)
     graph.add_node("gate_exit", _bind_lineup(runner.gate_exit, lineup))

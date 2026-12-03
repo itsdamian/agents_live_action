@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiRequestError, UNAVAILABLE_TEXT } from "../../net/api";
 import { agent, ready, snapshot } from "../../test/factories";
-import { fakeReplay, renderWith, stubApi } from "../../test/render";
+import { executionOverview, fakeReplay, renderWith, stubApi } from "../../test/render";
 import { AddAgentForm } from "./AddAgentForm";
 
 const state = () => ready();
@@ -149,5 +149,94 @@ describe("AddAgentForm submit (replay)", () => {
     expect(api.createAgent).not.toHaveBeenCalled();
     expect(r.emitted.map((e) => e.event)).toEqual(["agent:joined", "pipeline:updated"]);
     expect(r.emitted[0]).toMatchObject({ data: { agent: { id: "designer", look: "beret" }, position: 1 } });
+  });
+});
+
+describe("AddAgentForm: execution seat (執行)", () => {
+  const runRadio = () => screen.getByRole("radio", { name: /^執行/ });
+
+  async function formWith(overview: ReturnType<typeof executionOverview>, extra: Record<string, unknown> = {}) {
+    const api = stubApi({ execution: vi.fn().mockResolvedValue(overview), ...extra });
+    renderWith(<AddAgentForm />, state(), { api, projectId: "demo" });
+    await screen.findByRole("radio", { name: /^執行/ });
+    await vi.waitFor(() => expect(api.execution).toHaveBeenCalledWith("demo"));
+    return api;
+  }
+
+  it("is disabled, with the reason, when this server has no runner (RUNNER_MODE=off)", async () => {
+    await formWith(executionOverview({ enabled: true, mode: "off" }));
+    await vi.waitFor(() => expect(runRadio()).toBeDisabled());
+    expect(screen.getByText(/RUNNER_MODE=off/)).toBeInTheDocument();
+    expect(runRadio()).toHaveAccessibleDescription(/compose\.runner\.yml/);
+  });
+
+  it("is disabled, with the reason, when the project has not enabled the execution station", async () => {
+    await formWith(executionOverview({ enabled: false, mode: "fake" }));
+    await vi.waitFor(() => expect(runRadio()).toBeDisabled());
+    expect(screen.getByText(/還沒啟用執行站/)).toBeInTheDocument();
+  });
+
+  it("is disabled while the runner is unreachable", async () => {
+    await formWith(executionOverview({ enabled: true, mode: "remote", ok: false }));
+    await vi.waitFor(() => expect(runRadio()).toBeDisabled());
+    expect(screen.getByText(/runner 目前連不上/)).toBeInTheDocument();
+  });
+
+  it("when allowed: hides the prompt and model fields, takes the visor and sends no prompt and no llm", async () => {
+    const api = await formWith(executionOverview({ enabled: true, mode: "fake" }), {
+      createAgent: vi.fn().mockResolvedValue({ agent: {}, effective: "now" }),
+    });
+    await vi.waitFor(() => expect(runRadio()).toBeEnabled());
+    expect(screen.queryByText(/「執行」暫時不能選/)).toBeNull();
+    await userEvent.click(runRadio());
+    expect(screen.queryByLabelText(/^給他的指示/)).toBeNull();
+    expect(screen.queryByLabelText("模型")).toBeNull();
+    expect(label("造型")).toHaveValue("visor");
+    await userEvent.type(label(/^名字/), "Runner");
+    await userEvent.type(label(/^負責什麼/), "跑建置與測試");
+    await userEvent.selectOptions(label("座位"), "坐在 SWE 後面");
+    await submit();
+    expect(api.createAgent).toHaveBeenCalledWith("demo", {
+      display_name: "Runner", duty: "跑建置與測試", kind: "run", look: "visor", llm: null, after: "swe",
+    });
+  });
+
+  it("refuses to seat it first or behind no make seat, in Chinese, before calling the server", async () => {
+    const api = await formWith(executionOverview({ enabled: true, mode: "fake" }));
+    await vi.waitFor(() => expect(runRadio()).toBeEnabled());
+    await userEvent.click(runRadio());
+    await userEvent.type(label(/^名字/), "Runner");
+    await userEvent.type(label(/^負責什麼/), "跑測試");
+    await userEvent.selectOptions(label("座位"), "排最前面");
+    await submit();
+    expect(screen.getByText(/執行站要排在「做事」的同事後面/)).toBeInTheDocument();
+    expect(api.createAgent).not.toHaveBeenCalled();
+  });
+
+  it("choosing 做事 again brings the prompt and model fields (and the beret) back", async () => {
+    await formWith(executionOverview({ enabled: true, mode: "fake" }));
+    await vi.waitFor(() => expect(runRadio()).toBeEnabled());
+    await userEvent.click(runRadio());
+    await userEvent.click(label("做事"));
+    expect(label(/^給他的指示/)).toBeInTheDocument();
+    expect(label("模型")).toBeInTheDocument();
+    expect(label("造型")).toHaveValue("beret");
+  });
+
+  it("replay: allowed (a recording has no server to ask) and the fake seat names the sandbox", async () => {
+    const { emitted, handle } = fakeReplay();
+    const api = stubApi();
+    renderWith(<AddAgentForm />, state(), { api, mode: "replay", replay: handle });
+    expect(runRadio()).toBeEnabled();
+    await userEvent.click(runRadio());
+    await userEvent.type(label(/^名字/), "Runner");
+    await userEvent.type(label(/^負責什麼/), "跑測試");
+    await userEvent.selectOptions(label("座位"), "坐在 SWE 後面");
+    await submit();
+    const joined = emitted.find((e) => e.event === "agent:joined");
+    expect(joined?.event === "agent:joined" && joined.data.agent).toMatchObject({
+      kind: "run", look: "visor", llm: null, effective_llm: { provider: "sandbox", source: "execution" },
+    });
+    expect(api.execution).not.toHaveBeenCalled();
   });
 });

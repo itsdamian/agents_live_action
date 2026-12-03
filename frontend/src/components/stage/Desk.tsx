@@ -31,14 +31,15 @@ function ModelBadge({ view }: { view: DeskView }) {
   const llm = view.agent?.effective_llm;
   if (!llm) return null;
   const badge = modelBadge(llm);
-  const title = badge.hint ? mockHint(badge.hint) : llm.model;
+  const sandbox = llm.provider === "sandbox";
+  const title = badge.hint ? mockHint(badge.hint) : sandbox ? `在沙盒裡執行（映像檔 ${llm.model}）` : llm.model;
   return (
     <span
       className={styles.badge}
       data-model={badge.label}
       data-hint={badge.hint ?? undefined}
       title={title}
-      aria-label={`模型：${badge.label}${badge.hint ? `（${mockHint(badge.hint)}）` : ""}`}
+      aria-label={sandbox ? `執行環境：${badge.label}（${llm.model}）` : `模型：${badge.label}${badge.hint ? `（${mockHint(badge.hint)}）` : ""}`}
     >
       {badge.label}
     </span>

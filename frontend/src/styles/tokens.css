@@ -1,37 +1,82 @@
-/* Design tokens copied from specs/live-action-hud/prototype/agent-live-stage.html.
-   Light by default; dark follows the OS unless data-theme="light" is set,
-   and data-theme="dark" forces dark. */
+/* Design tokens. Light by default; dark follows the OS unless data-theme="light" is set,
+   and data-theme="dark" forces dark.
+   Scales: space 4/8/12/16/24/32, radius 8/12/18/pill, type 12/13/15/17/20/30,
+   elevation = soft (panels) + hard "sticker" offset (buttons, desk cards, toasts). */
 :root {
-  --bg: #EAF0FA;
-  --floor: #DCE5F5;
+  /* surfaces */
+  --bg: #EDF1FA;
+  --bg-dot: rgba(67, 71, 217, .07);
+  --floor: #DFE7F7;
+  --floor-tile: rgba(255, 255, 255, .45);
   --surface: #FFFFFF;
-  --ink: #1E2340;
-  --ink-soft: #5A6185;
-  --line: #C3CEE6;
+  --surface-2: #F5F7FD;
+  /* ink */
+  --ink: #1B2038;
+  --ink-soft: #4E5782;
+  --line: #C6D0E8;
+  --line-strong: #98A5CF;
+  /* brand + status */
   --accent: #4347D9;
   --accent-ink: #FFFFFF;
-  --good: #1F9D6B;
-  --bad: #D8364F;
-  --wait: #B8730A;
-  --paper: #FFF6C9;
-  --paper-ink: #4A3B00;
+  --accent-soft: #E7E8FB;
+  --good: #14805A;
+  --good-soft: #DDF3EA;
+  --bad: #C42A45;
+  --bad-soft: #FBE3E8;
+  --wait: #955700;
+  --wait-soft: #FCEFD3;
+  /* paper note + desk + characters */
+  --paper: #FFF3B8;
+  --paper-edge: #E8D77A;
+  --paper-ink: #45380A;
   --desk: #B88A5B;
-  --char-ink: #1E2340;
+  --char-ink: #1B2038;
+  /* type */
   --font-display: "Baloo 2", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", system-ui, sans-serif;
   --font-body: "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --fs-xs: 12px; --fs-sm: 13px; --fs-md: 15px; --fs-lg: 17px; --fs-xl: 20px; --fs-2xl: 30px;
+  /* space */
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
+  /* radius */
+  --r-sm: 8px; --r-md: 12px; --r-lg: 18px; --r-xl: 24px; --r-pill: 999px;
+  /* elevation */
+  --shadow-1: 0 1px 2px rgba(27, 32, 56, .08), 0 1px 1px rgba(27, 32, 56, .04);
+  --shadow-2: 0 2px 4px rgba(27, 32, 56, .06), 0 8px 24px rgba(27, 32, 56, .08);
+  --shadow-3: 0 4px 8px rgba(27, 32, 56, .08), 0 16px 40px rgba(27, 32, 56, .16);
+  --shadow-hard: 0 3px 0 var(--ink);
+  --shadow-note: 2px 3px 0 rgba(27, 32, 56, .22);
+  --scrim: rgba(20, 23, 43, .55);
+  /* motion */
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --t-fast: .12s;
+  --t-med: .22s;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #14172B; --floor: #1C2040; --surface: #252A52; --ink: #EEF0FF; --ink-soft: #A4ABD4;
-    --line: #3A4079; --accent: #8E93FF; --accent-ink: #14172B; --good: #4FD3A0; --bad: #FF7A8E;
-    --wait: #F2B552; --paper: #FFE98A; --paper-ink: #3A2E00; --desk: #8A6642; --char-ink: #1E2340;
+    --bg: #12152A; --bg-dot: rgba(142, 147, 255, .08); --floor: #1B1F3E; --floor-tile: rgba(255, 255, 255, .035);
+    --surface: #242950; --surface-2: #1D2144; --ink: #EEF0FF; --ink-soft: #AAB1D8; --line: #3A4079; --line-strong: #5A62A6;
+    --accent: #8E93FF; --accent-ink: #12152A; --accent-soft: #30366E;
+    --good: #4FD3A0; --good-soft: #1D4A42; --bad: #FF8196; --bad-soft: #4F2540; --wait: #F2B552; --wait-soft: #4A3A22;
+    --paper: #FFE98A; --paper-edge: #D9C25E; --paper-ink: #3A2E00; --desk: #8A6642; --char-ink: #1B2038;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, .35);
+    --shadow-2: 0 2px 4px rgba(0, 0, 0, .25), 0 8px 24px rgba(0, 0, 0, .3);
+    --shadow-3: 0 4px 8px rgba(0, 0, 0, .3), 0 16px 40px rgba(0, 0, 0, .5);
+    --shadow-note: 2px 3px 0 rgba(0, 0, 0, .35);
+    --scrim: rgba(5, 6, 16, .7);
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --bg: #14172B; --floor: #1C2040; --surface: #252A52; --ink: #EEF0FF; --ink-soft: #A4ABD4;
-  --line: #3A4079; --accent: #8E93FF; --accent-ink: #14172B; --good: #4FD3A0; --bad: #FF7A8E;
-  --wait: #F2B552; --paper: #FFE98A; --paper-ink: #3A2E00; --desk: #8A6642; --char-ink: #1E2340;
+  --bg: #12152A; --bg-dot: rgba(142, 147, 255, .08); --floor: #1B1F3E; --floor-tile: rgba(255, 255, 255, .035);
+  --surface: #242950; --surface-2: #1D2144; --ink: #EEF0FF; --ink-soft: #AAB1D8; --line: #3A4079; --line-strong: #5A62A6;
+  --accent: #8E93FF; --accent-ink: #12152A; --accent-soft: #30366E;
+  --good: #4FD3A0; --good-soft: #1D4A42; --bad: #FF8196; --bad-soft: #4F2540; --wait: #F2B552; --wait-soft: #4A3A22;
+  --paper: #FFE98A; --paper-edge: #D9C25E; --paper-ink: #3A2E00; --desk: #8A6642; --char-ink: #1B2038;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .35);
+  --shadow-2: 0 2px 4px rgba(0, 0, 0, .25), 0 8px 24px rgba(0, 0, 0, .3);
+  --shadow-3: 0 4px 8px rgba(0, 0, 0, .3), 0 16px 40px rgba(0, 0, 0, .5);
+  --shadow-note: 2px 3px 0 rgba(0, 0, 0, .35);
+  --scrim: rgba(5, 6, 16, .7);
   color-scheme: dark;
 }
