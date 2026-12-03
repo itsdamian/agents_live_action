@@ -5,6 +5,7 @@
 
 import type {
   AgentKind,
+  RunnerStatus,
   AgentView,
   Approval,
   HistoryCounts,
@@ -169,6 +170,39 @@ export interface TaskDetailResponse {
   agent_outputs: AgentOutput[];
 }
 
+// ---- execution station -----------------------------------------------------
+
+/** One command of a project's execution settings (`ExecutionCommand`). */
+export interface ExecutionCommandSetting {
+  argv: string[];
+  required: boolean;
+  timeout_s: number;
+  fail_on_output: boolean;
+}
+
+/** `projects.settings.execution` (`ExecutionSettings.model_dump()`). */
+export interface ExecutionSettingsView {
+  enabled: boolean;
+  template: string | null;
+  image: string;
+  env: Record<string, string>;
+  commands: ExecutionCommandSetting[];
+  total_timeout_s: number;
+  exclude: string[];
+  suggest_allow: string[];
+  max_suggested: number;
+}
+
+/** `GET /projects/{p}/execution`; also the body of a successful `PUT`. */
+export interface ExecutionOverview {
+  settings: ExecutionSettingsView;
+  runner: RunnerStatus;
+  /** Images a project may choose (the runner's allowlist as the backend sees it). */
+  images: string[];
+  /** Ids of the run seats in the project's roster. */
+  run_seats: string[];
+}
+
 // ---- agents, pipelines, settings -------------------------------------------
 
 export interface AgentsResponse {
@@ -179,7 +213,8 @@ export interface AgentsResponse {
 export interface NewAgentRequest {
   display_name: string;
   duty: string;
-  prompt: string;
+  /** Omitted for `kind: "run"` (no model is called, so there is nothing to instruct). */
+  prompt?: string;
   kind: AgentKind;
   look: Look;
   llm?: LlmChoice | null;

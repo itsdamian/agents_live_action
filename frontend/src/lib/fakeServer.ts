@@ -3,12 +3,15 @@
 
 import type { FactoryState } from "../state/reducer";
 import type { Effective } from "../types/api";
-import type { AgentKind, AgentView, LlmChoice, Look, ServerEvent } from "../types/events";
+import type { AgentKind, AgentView, EffectiveLlm, LlmChoice, Look, ServerEvent } from "../types/events";
 import { ApiRequestError } from "../net/api";
 import { deriveAgentId, insertSeat } from "./validation";
 import { resolveLlmLocal } from "./llmChoice";
 
 export const MAIN_PIPELINE = "main";
+
+/** What an execution seat shows as its "model" in replay (mirror of the server's `sandbox_effective_llm`). */
+const REPLAY_SANDBOX: EffectiveLlm = { provider: "sandbox", model: "golang:1.27-bookworm", source: "execution", mock_reason: null };
 
 const roster = (state: FactoryState): AgentView[] => Object.values(state.agents);
 
@@ -59,7 +62,8 @@ export function fakeCreateAgent(state: FactoryState, input: NewAgentInput): { ag
     look: input.look,
     builtin: false,
     llm: input.llm,
-    effective_llm: resolveLlmLocal(input.llm, project(state), llmEnv(state)),
+    // An execution seat calls no model: it only names the sandbox it runs in.
+    effective_llm: input.kind === "run" ? REPLAY_SANDBOX : resolveLlmLocal(input.llm, project(state), llmEnv(state)),
   };
   const next = insertSeat(seats, input.after, id);
   return {
@@ -105,7 +109,7 @@ export function fakeDeleteAgent(state: FactoryState, id: string): ServerEvent[] 
 /** `PUT /settings`: every agent's effective model is recomputed; `effective` says when it applies. */
 export function fakeSetProjectLlm(state: FactoryState, choice: LlmChoice, effective: Effective = "now"): ServerEvent[] {
   const env = llmEnv(state);
-  const agents = roster(state).map((a) => ({ ...a, effective_llm: resolveLlmLocal(a.llm, choice, env) }));
+  const agents = roster(state).map((a) => (a.kind === "run" ? a : { ...a, effective_llm: resolveLlmLocal(a.llm, choice, env) }));
   return [{ event: "llm:updated", data: { project_llm: choice, agents, effective } }];
 }
 

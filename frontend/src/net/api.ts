@@ -9,6 +9,7 @@ import type {
   ApiErrorBody,
   ApproveResponse,
   DeleteAgentResponse,
+  ExecutionOverview,
   HealthResponse,
   HistoryQuery,
   HistoryResponse,
@@ -155,6 +156,9 @@ export function createApi(fetchImpl?: ApiFetch) {
     settings: (project: string) => get<SettingsResponse>(`${p(project)}/settings`),
     putSettings: (project: string, req: PutSettingsRequest) =>
       send<PutSettingsResponse>("PUT", `${p(project)}/settings`, req),
+
+    /** The project's execution settings, the runner status and the allowed images. */
+    execution: (project: string) => get<ExecutionOverview>(`${p(project)}/execution`),
 
     /** Replay mode: the recorded note-wall data (public/replay/history.json). */
     replayHistory: () => get<HistoryResponse>(`${import.meta.env.BASE_URL}replay/history.json`),

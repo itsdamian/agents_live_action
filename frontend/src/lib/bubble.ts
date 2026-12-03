@@ -12,10 +12,14 @@ export const STATUS_TEXT = {
   leaving: "再見！",
 } as const;
 
+/** Status line of an execution seat while one of its commands runs. */
+export const EXEC_STATUS_TEXT = "沙盒執行中";
+
 export const PENDING_EXIT_TEXT = "這張做完就離開";
 
 export function statusText(view: DeskView): string {
   if (view.desk.pendingExit && view.desk.state !== "leaving") return PENDING_EXIT_TEXT;
+  if (view.desk.state === "working" && view.desk.phase === "exec") return EXEC_STATUS_TEXT;
   return STATUS_TEXT[view.desk.state];
 }
 

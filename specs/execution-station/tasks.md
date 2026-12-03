@@ -55,7 +55,7 @@ Status: CONFIRMED（2026-11-30 使用者確認；擬定於同日。付費項目 
 
 ## M4 前端
 
-- [ ] 21. 〔FE〕**型別、新增 agent 表單、桌子**：`types/{events,api}.ts`（`AgentKind` 加 `run`、`run:executed`、`exec` phase、`sandbox` provider、`runner` health）；`AddAgentForm` 可選「執行」（專案未啟用或 runner `off` 時停用並說明原因，不顯示 prompt 與模型欄位）；`Desk` 的 `visor` 造型、「沙盒」徽章、`exec` 逐指令進度顯示、verdict 與 check 相同。 — done when: 元件測試涵蓋停用狀態與說明文字、徽章、逐指令進度、通過／退件兩種 verdict；既有前端測試全綠。
+- [x] 21. 〔FE〕**型別、新增 agent 表單、桌子**：`types/{events,api}.ts`（`AgentKind` 加 `run`、`run:executed`、`exec` phase、`sandbox` provider、`runner` health）；`AddAgentForm` 可選「執行」（專案未啟用或 runner `off` 時停用並說明原因，不顯示 prompt 與模型欄位）；`Desk` 的 `visor` 造型、「沙盒」徽章、`exec` 逐指令進度顯示、verdict 與 check 相同。 — done when: 元件測試涵蓋停用狀態與說明文字、徽章、逐指令進度、通過／退件兩種 verdict；既有前端測試全綠。
 - [ ] 22. 〔FE〕**任務詳情「執行報告」分頁與便條牆標示**：`TaskDetail` 新分頁列出每次執行的指令、結束碼、耗時、截斷標示、建議／略過標示，並連到完整報告交付檔；便條卡片的「執行 ✓／✗」小標示。 — done when: 元件測試以 `executions` 固定資料驗證各欄位與連結；重啟後端後重新載入仍顯示（AC12 前端部分）。
 - [ ] 23. 〔FE〕**「執行環境」設定面板**：`ExecutionPanel`（Header 選單）：啟用開關、範本（Go／Java）、映像檔下拉（只列允許清單）、指令清單編輯（argv、必要、逾時）、上限唯讀顯示、runner 狀態；儲存時處理 200／202／422／409 的訊息。 — done when: 元件測試涵蓋範本帶入、驗證錯誤顯示、202「任務結束後生效」提示、runner `off` 時的說明。
 - [ ] 24. 〔FE〕**replay 錄製與 e2e**：用 Task 20 的假 runner 錄 `recorded-exec.jsonl`；`fakeServer` 支援 run 座位；Playwright e2e（AC11）：新增 `run` 座位、派任務、看到逐指令進度與結果、開啟任務詳情的執行報告、失敗退件的流程。 — done when: e2e 在 CI 的假 runner 設定下通過，且不需要 Docker 或金鑰。

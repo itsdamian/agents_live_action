@@ -46,6 +46,14 @@ function LookShape({ look }: { look: Look }) {
           <circle cx="60" cy="14" r="6" fill={K} />
         </>
       );
+    case "visor":
+      return (
+        <>
+          <rect x="32" y="55" width="56" height="18" rx="9" fill={K} />
+          <rect x="38" y="59" width="44" height="4" rx="2" fill="var(--desk)" opacity="0.55" />
+          <path d="M30 62 H24 M96 62 H90" stroke={K} strokeWidth="3" strokeLinecap="round" />
+        </>
+      );
     case "beret":
       return (
         <>

@@ -14,6 +14,7 @@ import {
   validateEventData,
   validateHistoryResponse,
 } from "./guards";
+import { snapshot } from "../test/factories";
 import type { HistoryResponse } from "../types/api";
 import type { EventName } from "../types/events";
 
@@ -187,6 +188,25 @@ describe("guards reject bad data", () => {
     const { passed: _p, ...withoutPassed } = base;
     void _p;
     expect(validateEventData("agent:phase", withoutPassed)).toEqual(["data.passed: missing"]);
+  });
+
+  it("accepts the execution station's additions: exec phase, sandbox model, run:executed, runner status", () => {
+    const phase = { task_id: "t1", station: "runner", step: 2, of: 3, phase: "exec", text: "執行 `go build ./...`（2/4）", passed: null, rework_target: null };
+    expect(ok("agent:phase", phase).ok).toBe(true);
+    const command = { argv: ["go", "build", "./..."], required: true, suggested: false, exit_code: 0, duration_ms: 812, timed_out: false, truncated: false, skipped_reason: null, ok: true };
+    const executed = { task_id: "t1", station: "runner", attempt: 1, passed: true, files: 3, rejected_paths: [], commands: [command], report_path: "deliverables/t1/03_runner_report.md" };
+    expect(ok("run:executed", executed).ok).toBe(true);
+    expect(validateEventData("run:executed", { ...executed, commands: [{ ...command, ok: "yes" }] })).toEqual(["data.commands[0].ok: expected boolean"]);
+    const run = { id: "runner", display_name: "Runner", duty: "跑測試", kind: "run", look: "visor", builtin: false, llm: null,
+      effective_llm: { provider: "sandbox", model: "golang:1.27-bookworm", source: "execution", mock_reason: null } };
+    expect(ok("agent:joined", { agent: run, pipeline_id: "main", position: 1 }).ok).toBe(true);
+  });
+
+  it("a snapshot's runner status is optional (older recordings) but checked when present", () => {
+    const snap = JSON.parse(JSON.stringify(snapshot()));
+    expect(validateEventData("snapshot", snap)).toEqual([]);
+    expect(validateEventData("snapshot", { ...snap, runner: { mode: "fake", ok: true } })).toEqual([]);
+    expect(validateEventData("snapshot", { ...snap, runner: { mode: "docker", ok: true } })).toHaveLength(1);
   });
 
   it("agent:left, llm:updated and agent:joined need their shapes", () => {
