@@ -23,6 +23,8 @@ from tests.integration.conftest import _docker_unavailable_reason
 
 RUNNER_DIR = Path(__file__).resolve().parents[3] / "runner"
 IMAGE = "alpine:3.20"
+# Allowed by the runner but not present anywhere: the "image does not exist" case (AC5).
+MISSING_IMAGE = "ala-missing-image:1"
 
 
 def _tar(files: dict[str, str]) -> bytes:
@@ -56,7 +58,7 @@ def runner_service(tmp_path_factory):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    env = {**os.environ, "RUNNER_TOKEN_FILE": str(token_file), "RUNNER_IMAGE_ALLOWLIST": IMAGE}
+    env = {**os.environ, "RUNNER_TOKEN_FILE": str(token_file), "RUNNER_IMAGE_ALLOWLIST": f"{IMAGE},{MISSING_IMAGE}"}
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app:get_app", "--factory", "--host", "127.0.0.1", "--port", str(port)],
         cwd=RUNNER_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

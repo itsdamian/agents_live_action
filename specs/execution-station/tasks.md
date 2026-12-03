@@ -50,8 +50,8 @@ Status: CONFIRMED（2026-11-30 使用者確認；擬定於同日。付費項目 
 ## M3 API 與整合
 
 - [x] 18. 〔BE〕**REST 與 runtime**：`api/execution.py`（`GET`／`PUT /api/projects/{p}/execution`、`GET /api/execution/templates`；閒置 200、忙碌 202、驗證 422、legacy／檔案模式或 `RUNNER_MODE=off` 啟用時 409）；`api/agents.py` 的 `kind: "run"` 驗證（專案未啟用執行時 422）；`core/runtime.py`：建 `RunAgent`、依編制選 prompt note、設定變更 → 重建 agent＋`request_lineup`；`/api/health` 與 snapshot 新增 `runner: {mode, ok}`；`core/project_scanner.py` 首次掃描匯入 `execution.yaml`。 — done when: API 測試涵蓋各狀態碼與生效時機（比照 25b）；`runner` 欄位在 off／fake／remote 三種模式下正確；`execution.yaml` 只在首次掃描匯入、之後以 DB 為準。
-- [ ] 19. 〔BE〕**端對端整合測試（真的 runner＋Go 映像檔）**：以假 SDK 物件驅動 PM → SWE → 執行站 → QA：AC2（通過、QA prompt 含報告、任務完成）、AC3、AC4、AC5（runner 未啟動／映像檔不在允許清單／映像檔不存在）、AC7（`.env`、`.git/` 不進沙盒；惡意路徑被拒並寫入報告；原專案雜湊不變）、AC8（允許清單內的建議指令被執行、清單外標「未執行：不在允許清單」、建議指令失敗不單獨觸發退件）。 — done when: 上述每個 AC 至少一個測試，在需要 Docker 的 CI job 與本機皆通過。
-- [ ] 20. 〔BE〕**假 runner 模式的完整跑通**：`RUNNER_MODE=fake` 下用 Mock 跑完整流程（含 `FAKE_RUNNER_FAIL_FIRST` 的退件）、`MOCK_STEP_DELAY_MS` 只套用在假 runner；沒有 Docker 的環境可執行。 — done when: 不需要 Docker 的測試涵蓋通過與先失敗後通過兩種流程，事件序列固定，可作為前端 replay 的錄製來源。
+- [x] 19. 〔BE〕**端對端整合測試（真的 runner＋Go 映像檔）**：以假 SDK 物件驅動 PM → SWE → 執行站 → QA：AC2（通過、QA prompt 含報告、任務完成）、AC3、AC4、AC5（runner 未啟動／映像檔不在允許清單／映像檔不存在）、AC7（`.env`、`.git/` 不進沙盒；惡意路徑被拒並寫入報告；原專案雜湊不變）、AC8（允許清單內的建議指令被執行、清單外標「未執行：不在允許清單」、建議指令失敗不單獨觸發退件）。 — done when: 上述每個 AC 至少一個測試，在需要 Docker 的 CI job 與本機皆通過。
+- [x] 20. 〔BE〕**假 runner 模式的完整跑通**：`RUNNER_MODE=fake` 下用 Mock 跑完整流程（含 `FAKE_RUNNER_FAIL_FIRST` 的退件）、`MOCK_STEP_DELAY_MS` 只套用在假 runner；沒有 Docker 的環境可執行。 — done when: 不需要 Docker 的測試涵蓋通過與先失敗後通過兩種流程，事件序列固定，可作為前端 replay 的錄製來源。
 
 ## M4 前端
 
