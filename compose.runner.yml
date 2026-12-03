@@ -12,8 +12,19 @@
 # reason: no LLM code, no .env, no published ports, a shared secret on every call, and
 # its own network that only the backend shares (README, "Execution station").
 services:
+  # Builds the Java sandbox image (JDK 21 + Maven with a pre-filled local repository) and exits;
+  # the runner starts only after it, so the image exists locally.
+  sandbox-java:
+    build: ./runner/images/java
+    image: ala-sandbox-java:21-1
+    command: ["true"]
+    restart: "no"
+
   runner:
     build: ./runner
+    depends_on:
+      sandbox-java:
+        condition: service_completed_successfully
     volumes:
       # The only place in this project that mounts the Docker socket.
       - /var/run/docker.sock:/var/run/docker.sock

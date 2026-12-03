@@ -118,7 +118,11 @@ EXECUTION_REPORT_NOTE = {
 
 
 def file_manifest_note(template: str, lang: str = "en") -> str:
-    return FILE_MANIFEST_NOTE[lang].format(marker=file_manifest_marker(template))
+    from core.execution.templates import TEMPLATE_HINTS
+
+    note = FILE_MANIFEST_NOTE[lang].format(marker=file_manifest_marker(template))
+    hint = TEMPLATE_HINTS.get(template, {}).get(lang)
+    return f"{note} {hint}" if hint else note
 
 
 @dataclass

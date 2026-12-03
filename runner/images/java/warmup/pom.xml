@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Build-time warm-up project: running its lifecycle once (online) fills the image's local Maven
+     repository with the standard plugins and JUnit 5, so sandboxes can build offline (`mvn -o`).
+     No plugin versions are pinned on purpose: Maven's built-in defaults are what a project that
+     pins none will ask for. Projects in the sandbox should use the same JUnit version (README). -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>warm</groupId>
+  <artifactId>warm</artifactId>
+  <version>1</version>
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.10.2</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>

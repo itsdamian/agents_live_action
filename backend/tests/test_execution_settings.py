@@ -192,7 +192,7 @@ def test_disabled_settings_skip_allowlist(monkeypatch):
 
 def test_allowlist_extended_by_env(monkeypatch):
     monkeypatch.setenv("RUNNER_IMAGE_ALLOWLIST", "alpine:3.20, , busybox:1")
-    assert templates.image_allowlist() == [templates.GO_IMAGE, "alpine:3.20", "busybox:1"]
+    assert templates.image_allowlist() == [*templates.template_images(), "alpine:3.20", "busybox:1"]
     assert templates.validate_project_execution(_enabled(image="alpine:3.20")).image == "alpine:3.20"
 
 

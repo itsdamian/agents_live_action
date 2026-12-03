@@ -91,7 +91,7 @@ Status: CONFIRMED（2026-11-26 使用者確認：Go＋Java 範本、Java 只保�
   - `DELETE /v1/workspaces/{id}`。
   - 全部需要 `Authorization: Bearer <token>`，錯了回 401。
 - **密鑰零設定**：runner 第一次啟動時產生隨機 token，寫入具名 volume `runner-secret` 的檔案；backend 以唯讀掛載同一個 volume 讀取。不需要使用者在 `.env` 設定。
-- **沙盒容器參數（寫死，呼叫端不能改）**：`network_mode="none"`、`user="65534:65534"`、`read_only=True`、`tmpfs={"/tmp": "size=256m"}`、匿名 volume 掛在 `/workspace`，`working_dir="/workspace/src"`（volume 根目錄屬 root，檔案放在 65534 擁有的 `src/` 子目錄，見 Risks，Task 1 spike）、`cap_drop=["ALL"]`、`security_opt=["no-new-privileges"]`、`mem_limit="1g"`、`memswap_limit="1g"`、`nano_cpus=1e9`、`pids_limit=256`、`environment` 只有 spec 的 `env`、`labels={"ala.runner": "1"}`、`auto_remove=True`，容器指令為 `["sleep", str(ttl_s)]`（存活時間到了自己結束並被移除，處理後端重啟留下的孤兒，spec R10）。
+- **沙盒容器參數（寫死，呼叫端不能改）**：`network_mode="none"`、`user="65534:65534"`、`read_only=True`、`tmpfs={"/tmp": "size=256m,exec"}`（`exec`：2026-12-03 實測 `go test` 會把測試執行檔放在 `/tmp` 再執行，預設的 noexec 會失敗；Maven 的 jansi 也要在 `/tmp` 載入原生函式庫。使用者已核准）、匿名 volume 掛在 `/workspace`，`working_dir="/workspace/src"`（volume 根目錄屬 root，檔案放在 65534 擁有的 `src/` 子目錄，見 Risks，Task 1 spike）、`cap_drop=["ALL"]`、`security_opt=["no-new-privileges"]`、`mem_limit="1g"`、`memswap_limit="1g"`、`nano_cpus=1e9`、`pids_limit=256`、`environment` 只有 spec 的 `env`、`labels={"ala.runner": "1"}`、`auto_remove=True`，容器指令為 `["sleep", str(ttl_s)]`（存活時間到了自己結束並被移除，處理後端重啟留下的孤兒，spec R10）。
 - 檔案在容器啟動前用 `put_archive` 放進 `/workspace/src`；每個指令用 `exec_run`（argv、不經 shell）在 worker thread 執行；逾時 → kill 整個容器，該指令記為 `timed_out`，後續指令標「因逾時未執行」。
 - 輸出上限：每指令保留開頭 64 KB＋結尾，總計 ≤ 1 MB，超過標 `truncated`。
 - 同時工作區上限 `RUNNER_MAX_WORKSPACES`（預設 2），超過時排隊（`asyncio.Semaphore`）。

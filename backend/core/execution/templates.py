@@ -35,7 +35,46 @@ _GO: dict[str, Any] = {
     "max_suggested": 3,
 }
 
-_TEMPLATES: dict[str, dict[str, Any]] = {"go": _GO}
+# Built by compose.runner.yml from runner/images/java (JDK 21 + Maven, local repository pre-filled,
+# so Maven can build offline). A local tag, not a digest: it is never pulled.
+JAVA_IMAGE = "ala-sandbox-java:21-1"
+JUNIT_VERSION = "5.10.2"  # the version warmed up in runner/images/java/warmup/pom.xml
+
+_JAVA: dict[str, Any] = {
+    "enabled": False,
+    "template": "java",
+    "image": JAVA_IMAGE,
+    "env": {"HOME": "/tmp"},
+    "commands": [
+        {"argv": ["mvn", "-o", "-q", "-B", "compile"], "required": True, "timeout_s": 180},
+        {"argv": ["mvn", "-o", "-q", "-B", "test"], "required": True, "timeout_s": 300},
+    ],
+    "total_timeout_s": 600,
+    "exclude": ["target"],
+    "suggest_allow": ["java", "javac"],
+    "max_suggested": 3,
+}
+
+_TEMPLATES: dict[str, dict[str, Any]] = {"go": _GO, "java": _JAVA}
+
+# Added to the file-manifest note of a real LLM (agents/base_agent.py): what the sandbox has.
+TEMPLATE_HINTS: dict[str, dict[str, str]] = {
+    "go": {
+        "en": "Go module: provide go.mod (go 1.21 or newer) and use only the standard library; no module can be downloaded.",
+        "zh": "Go 模組：請提供 go.mod（go 1.21 以上）並只用標準函式庫，沙盒無法下載任何模組。",
+    },
+    "java": {
+        "en": (
+            "Maven project: provide pom.xml (jar packaging, maven.compiler.release 21) with sources under "
+            f"src/main/java and src/test/java. Offline, only the JDK and org.junit.jupiter:junit-jupiter:{JUNIT_VERSION} "
+            "(test scope) are available: do not pin plugin versions and add no other dependencies."
+        ),
+        "zh": (
+            "Maven 專案：請提供 pom.xml（jar 封裝、maven.compiler.release 21），原始碼放在 src/main/java 與 src/test/java。"
+            f"離線環境只有 JDK 與 org.junit.jupiter:junit-jupiter:{JUNIT_VERSION}（test scope）：不要指定 plugin 版本，也不要加其他相依套件。"
+        ),
+    },
+}
 
 
 def template_names() -> list[str]:
@@ -104,10 +143,64 @@ _GO_TEST = (
 )
 
 
+_JAVA_POM = f"""<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>example</groupId>
+  <artifactId>hello</artifactId>
+  <version>1.0</version>
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>{JUNIT_VERSION}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
+"""
+_JAVA_SRC = (
+    "package hello;\n\n"
+    "public final class Hello {\n"
+    "    private Hello() {}\n\n"
+    "    public static String greet(String name) {\n"
+    '        return "Hello, " + name + "!";\n'
+    "    }\n"
+    "}\n"
+)
+_JAVA_SRC_BROKEN = _JAVA_SRC.replace('"!"', "exclamation")  # cannot find symbol
+_JAVA_TEST = (
+    "package hello;\n\n"
+    "import static org.junit.jupiter.api.Assertions.assertEquals;\n\n"
+    "import org.junit.jupiter.api.Test;\n\n"
+    "class HelloTest {\n"
+    "    @Test\n"
+    "    void greets() {\n"
+    '        assertEquals("Hello, Java!", Hello.greet("Java"));\n'
+    "    }\n"
+    "}\n"
+)
+
+
 def mock_manifest(template: str, broken: bool = False) -> str | None:
     """File manifest of the Mock SWE for ``template`` (``broken``: does not compile); ``None`` if unknown."""
 
-    if template != "go":
+    if template == "go":
+        files = {"go.mod": _GO_MOD, "hello.go": _GO_SRC_BROKEN if broken else _GO_SRC, "hello_test.go": _GO_TEST}
+        lang = "go"
+    elif template == "java":
+        files = {
+            "pom.xml": _JAVA_POM,
+            "src/main/java/hello/Hello.java": _JAVA_SRC_BROKEN if broken else _JAVA_SRC,
+            "src/test/java/hello/HelloTest.java": _JAVA_TEST,
+        }
+        lang = None
+    else:
         return None
-    files = {"go.mod": _GO_MOD, "hello.go": _GO_SRC_BROKEN if broken else _GO_SRC, "hello_test.go": _GO_TEST}
-    return "".join(f"```go path={path}\n{body}```\n" for path, body in files.items())
+    return "".join(
+        f"```{lang or ('xml' if path.endswith('.xml') else 'java')} path={path}\n{body}```\n" for path, body in files.items()
+    )

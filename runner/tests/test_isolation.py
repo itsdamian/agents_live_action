@@ -54,6 +54,16 @@ def test_can_write_workspace_src_and_tmp_only(ws):
     assert sh(client, wid, "cat w.txt /tmp/t.txt")["output"] == "x\ny\n"
 
 
+def test_tmp_allows_exec_but_nothing_else_changed(ws):
+    # go test and Maven run binaries from /tmp, so it must be executable (plan E7).
+    client, wid = ws
+    x = sh(client, wid, "printf '#!/bin/sh\\necho ran\\n' > /tmp/t && chmod +x /tmp/t && /tmp/t")
+    assert x["exit_code"] == 0 and x["output"] == "ran\n"
+    # still no setuid escalation from it and still not writable outside /tmp and the workspace
+    assert sh(client, wid, "echo x > /etc/x")["exit_code"] != 0
+    assert sh(client, wid, "id -u")["output"] == "65534\n"
+
+
 def test_tmp_is_size_limited(ws):
     client, wid = ws
     # /tmp is a 256 MB tmpfs (counts against the memory limit); filling it must fail, not grow

@@ -266,7 +266,7 @@ class SandboxManager:
             network_mode="none",
             user=f"{SANDBOX_UID}:{SANDBOX_UID}",
             read_only=True,
-            tmpfs={"/tmp": "size=256m"},
+            tmpfs={"/tmp": "size=256m,exec"},  # exec: go test / Maven run binaries from /tmp (plan E7)
             mounts=[docker.types.Mount(target=WORKSPACE_ROOT, source=None, type="volume")],
             working_dir=WORKDIR,
             cap_drop=["ALL"],

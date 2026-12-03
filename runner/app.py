@@ -21,6 +21,7 @@ log = logging.getLogger("runner")
 # the two lists in sync. RUNNER_IMAGE_ALLOWLIST only adds to them.
 BUILTIN_IMAGES = [
     "golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
+    "ala-sandbox-java:21-1",  # built locally by compose.runner.yml (runner/images/java)
 ]
 
 
