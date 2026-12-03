@@ -13,7 +13,16 @@ RUN mkdir -p /opt/m2/repository \
 
 COPY warmup /tmp/warmup
 # Online, once, at build time: compile, test (surefire + the JUnit platform provider) and package.
-RUN cd /tmp/warmup && mvn -B -q package && rm -rf /tmp/warmup \
+# Maven Central answers 429 (Too Many Requests) when several builds start from the same address, e.g.
+# parallel CI jobs, so a failed attempt is retried (up to 5 times, waiting longer each time). Artifacts
+# that were already downloaded stay in the local repository, so a retry only fetches what is missing.
+RUN cd /tmp/warmup \
+ && for attempt in 1 2 3 4 5; do \
+      mvn -B -q package && break; \
+      if [ "$attempt" = 5 ]; then echo "mvn failed after $attempt attempts" >&2; exit 1; fi; \
+      echo "mvn attempt $attempt failed; retrying in $((attempt * 15))s" >&2; sleep $((attempt * 15)); \
+    done \
+ && rm -rf /tmp/warmup \
  && chmod -R a+rX /opt/m2
 
 # No ENTRYPOINT/CMD of its own: the runner starts it with "sleep" and execs the commands.

@@ -19,6 +19,7 @@ export function stubApi(over: Record<string, unknown> = {}): Api & Record<string
   };
   for (const n of names) api[n] = vi.fn().mockResolvedValue({});
   // Execution station off unless a test says otherwise.
+  api.replayHistory = vi.fn().mockResolvedValue({ items: [], total: 0, counts: { pending: 0, in_progress: 0, awaiting_approval: 0, done: 0, failed: 0 } });
   api.executionTemplates = vi.fn().mockResolvedValue({ templates: [] });
   api.execution = vi.fn().mockResolvedValue(executionOverview());
   return Object.assign(api, over) as never;

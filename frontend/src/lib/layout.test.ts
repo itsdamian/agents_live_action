@@ -25,8 +25,8 @@ describe("deskMetrics", () => {
     }
   });
 
-  it("375 px, 3 seats: 150 px desks, two per row, not compact", () => {
-    expect(deskMetrics(375, 3)).toMatchObject({ compact: false, deskWidth: 150, trayWidth: 78, perRow: 2 });
+  it("375 px, 3 seats: 146 px desks, two per row, not compact", () => {
+    expect(deskMetrics(375, 3)).toMatchObject({ compact: false, deskWidth: 146, trayWidth: 78, perRow: 2 });
   });
 
   it("375 px, 8 and 24 seats: 112 px compact desks", () => {
@@ -36,13 +36,13 @@ describe("deskMetrics", () => {
   });
 
   it("falls back to compact when a normal desk would leave fewer than two per row", () => {
-    // 340 px wide: available 280 → 150 px desks give a single column
+    // 340 px wide: available 274 → 150 px desks give a single column
     expect(perRow(availableWidth(340), 150)).toBe(1);
     expect(deskMetrics(340, 3).compact).toBe(true);
   });
 
   it("breakpoint is at 520 px", () => {
-    expect(deskMetrics(520, 3).deskWidth).toBe(150);
+    expect(deskMetrics(520, 3).deskWidth).toBe(146);
     expect(deskMetrics(521, 3).deskWidth).toBe(166);
   });
 

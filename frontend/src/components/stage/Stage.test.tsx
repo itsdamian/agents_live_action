@@ -105,7 +105,7 @@ describe("Stage", () => {
       window.innerWidth = 375;
       const { container } = renderStage(lineup(["pm", "swe", "qa"]));
       const floor = () => container.querySelector("[data-floor]") as HTMLElement;
-      expect(floor().style.getPropertyValue("--desk-w")).toBe("150px");
+      expect(floor().style.getPropertyValue("--desk-w")).toBe("146px");
       act(() => {
         window.innerWidth = 1280;
         window.dispatchEvent(new Event("resize"));

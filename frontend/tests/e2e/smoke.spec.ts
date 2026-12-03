@@ -526,6 +526,38 @@ test("recorded-exec (fake runner) plays to the end: sandbox badge, per-command p
   expect(problems).toEqual([]);
 });
 
+test("recorded-exec: the finished task opens from the note wall with its two execution passes", async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto("/?replay=recorded-exec&speed=8");
+  await expect(page.getByTestId("stat-completed")).toHaveText("1", { timeout: 15_000 });
+  await page.getByRole("button", { name: /^完成：/ }).click();
+  const card = page.locator("[data-task]", { hasText: "加上問候函式" }).first();
+  await expect(card.locator("[data-passed]")).toHaveAttribute("data-passed", "true");
+  await card.click();
+  await page.getByRole("tab", { name: "執行報告" }).click();
+  const panel = page.getByRole("tabpanel");
+  await expect(panel.getByRole("region", { name: /第 \d 次執行/ })).toHaveCount(2);
+  await expect(panel.getByRole("region", { name: /第 1 次執行/ })).toContainText("沒通過");
+  await expect(panel.getByRole("region", { name: /第 2 次執行/ })).toContainText("通過");
+});
+
+test("phone width: the trays share the first row and the desks sit two to a row below", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await open(page, "default-run");
+  const box = async (sel: string) => (await page.locator(sel).first().boundingBox())!;
+  const inbox = await box('[data-kind="inbox"]');
+  const outbox = await box('[data-kind="outbox"]');
+  const pm = await box('[data-desk="pm"]');
+  const swe = await box('[data-desk="swe"]');
+  const qa = await box('[data-desk="qa"]');
+  expect(Math.abs(inbox.y - outbox.y)).toBeLessThan(2);
+  expect(inbox.x).toBeLessThan(outbox.x);
+  expect(pm.y).toBeGreaterThan(inbox.y + inbox.height - 1); // the desks start below the trays
+  expect(Math.abs(pm.y - swe.y)).toBeLessThan(2); // two desks share a row
+  expect(qa.y).toBeGreaterThan(pm.y + 50); // the third wraps
+  expect(await overflow(page)).toBeLessThanOrEqual(0);
+});
+
 test("the harness keeps /api and /ws away from any real backend", async ({ browser }) => {
   // `vite preview` proxies /api and /ws to localhost:8001; a backend running there must not answer.
   const context = await browser.newContext();

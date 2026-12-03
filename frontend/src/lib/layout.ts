@@ -1,12 +1,14 @@
 // Desk sizing (plan §11.5). Pure: the Floor applies the result as CSS custom properties.
 //
 //   > 520 px:  desk 166 / tray 92        (compact: desk 120, avatar 96, bubble 2 lines)
-//   ≤ 520 px:  desk 150 / tray 78        (compact: desk 112, avatar 96, bubble 2 lines)
+//   ≤ 520 px:  desk 146 / tray 78        (compact: desk 112, avatar 96, bubble 2 lines)
 // Compact applies to a line of more than 6 seats, or when a normal desk would leave fewer than
 // two per row.
 
 export const PAGE_GUTTER = 16;
-export const STAGE_PADDING = 14;
+// The stage's own padding (16, `--sp-4`) plus its 1 px border: the room a floor really has is the
+// viewport minus the page gutter and this on each side.
+export const STAGE_PADDING = 17;
 export const DESK_GAP = 10;
 
 export interface DeskMetrics {
@@ -33,7 +35,7 @@ export function perRow(available: number, deskWidth: number): number {
 export function deskMetrics(viewportWidth: number, seatCount: number): DeskMetrics {
   const small = viewportWidth <= 520;
   const available = availableWidth(viewportWidth);
-  const normalWidth = small ? 150 : 166;
+  const normalWidth = small ? 146 : 166;
   const compact = seatCount > 6 || perRow(available, normalWidth) < 2;
   const deskWidth = compact ? (small ? 112 : 120) : normalWidth;
   return {

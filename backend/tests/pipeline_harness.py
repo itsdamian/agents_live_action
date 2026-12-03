@@ -195,6 +195,31 @@ def signatures(events: list[tuple[str, dict]]) -> list[tuple]:
     return [event_signature(event, data) for event, data in events]
 
 
+def signatures_by_channel(events: list[tuple[str, dict]]) -> dict[str, list[tuple]]:
+    """Event signatures split into the ordinary channel and the live channel (``agent:phase``).
+
+    The two channels are delivered separately, so how they interleave is not fixed (it changes with
+    machine load); each channel's own order is. Tests that compare two runs compare channel by channel
+    (see ``assert_same_channels``)."""
+
+    return {
+        "events": [event_signature(e, d) for e, d in events if e != "agent:phase"],
+        "live": [event_signature(e, d) for e, d in events if e == "agent:phase"],
+    }
+
+
+def assert_same_channels(actual: dict[str, list[tuple]], expected: dict[str, list[tuple]]) -> None:
+    """The ordinary events equal, in order. The live phases of ``actual`` are all among ``expected``'s
+    (a phase sent before the cut can arrive after it in one run and not in the other)."""
+
+    from collections import Counter
+
+    assert actual["events"] == expected["events"]
+    extra = Counter(actual["live"]) - Counter(expected["live"])
+    assert not extra, f"live phases that the other run does not have: {dict(extra)}"
+    assert actual["live"], "no live phase at all"
+
+
 def install_status_recorder(monkeypatch) -> list[str]:
     """Record every status written to tasks.yaml, still calling the original."""
 
