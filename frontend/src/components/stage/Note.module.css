@@ -3,7 +3,7 @@
   position: absolute; left: 0; top: 0; width: 46px; height: 38px; margin: -19px 0 0 -23px; z-index: 5;
   background: var(--paper); color: var(--paper-ink); border-radius: 4px 4px 12px 4px; border: 2px solid var(--char-ink);
   font-family: var(--font-display); font-weight: 700; font-size: 15px; display: flex; align-items: center; justify-content: center;
-  box-shadow: 2px 3px 0 rgba(30,35,64,.25); pointer-events: none;
+  box-shadow: var(--shadow-note); pointer-events: none;
 }
 .note[hidden] { display: none; }
 .note[data-tone="bad"] { background: var(--bad); color: var(--accent-ink); }

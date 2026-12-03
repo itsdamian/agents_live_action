@@ -1,7 +1,7 @@
 /* From the prototype's `.bubble` / `.bubble-text`. The border colour per state is set by Desk. */
 .bubble {
-  width: 100%; height: var(--bubble-h, 76px); background: var(--surface); border: 2px solid var(--ink); border-radius: 14px;
-  padding: 6px 9px; font-size: 13px; line-height: 1.4; position: relative; overflow: hidden;
+  width: 100%; height: var(--bubble-h, 76px); background: var(--surface); border: 2px solid var(--ink); border-radius: var(--r-md);
+  padding: 6px 10px; box-shadow: var(--shadow-1); font-size: 13px; line-height: 1.4; position: relative; overflow: hidden;
   display: flex; align-items: center; box-sizing: border-box;
 }
 /* Border colour per desk state, as in the prototype. */
