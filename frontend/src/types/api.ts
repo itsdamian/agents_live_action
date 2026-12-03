@@ -219,6 +219,16 @@ export interface ExecutionOverview {
   run_seats: string[];
 }
 
+/** `PUT /projects/{p}/execution` → 200 (`now`) or 202 (`next_task`): the new overview. */
+export interface ExecutionPutResponse extends ExecutionOverview {
+  effective: Effective;
+}
+
+/** `GET /execution/templates` item: a template's settings under its name. */
+export interface ExecutionTemplate extends ExecutionSettingsView {
+  name: string;
+}
+
 // ---- agents, pipelines, settings -------------------------------------------
 
 export interface AgentsResponse {

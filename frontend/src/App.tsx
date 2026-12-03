@@ -1,6 +1,7 @@
 import { Bench } from "./components/roster/Bench";
 import { AddAgentForm } from "./components/roster/AddAgentForm";
 import { ConnectionBanner } from "./components/panels/ConnectionBanner";
+import { ExecutionPanel } from "./components/panels/ExecutionPanel";
 import { DevOpsButton, DevOpsDrawer } from "./components/panels/DevOpsDrawer";
 import { Header } from "./components/panels/Header";
 import { NoteWall } from "./components/panels/NoteWall";
@@ -58,6 +59,12 @@ function PanelHost() {
           <DevOpsDrawer />
         </Sheet>
       );
+    case "execution":
+      return (
+        <Sheet key={key} title="執行環境" onClose={close}>
+          <ExecutionPanel />
+        </Sheet>
+      );
     default:
       return null;
   }
@@ -81,6 +88,9 @@ function AppBody() {
         </button>
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "add-agent"} onClick={() => panels.toggle({ kind: "add-agent" })}>
           新增 agent
+        </button>
+        <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "execution"} onClick={() => panels.toggle({ kind: "execution" })}>
+          執行環境
         </button>
         <DevOpsButton />
       </div>

@@ -12,13 +12,14 @@ import type { ReplayHandle } from "../net/replay";
 /** An API whose methods are all vi.fn(); override the ones a test cares about. */
 export function stubApi(over: Record<string, unknown> = {}): Api & Record<string, ReturnType<typeof vi.fn>> {
   const names = ["health", "projects", "tasks", "createTask", "taskDetail", "approve", "reject", "rerun", "agents", "createAgent",
-    "agent", "updateAgent", "deleteAgent", "importAgents", "pipelines", "putPipeline", "settings", "putSettings", "history"];
+    "agent", "updateAgent", "deleteAgent", "importAgents", "pipelines", "putPipeline", "settings", "putSettings", "history", "putExecution"];
   const api: Record<string, unknown> = {
     exportAgentsUrl: (p: string) => `/api/projects/${p}/agents/export`,
     tasksExportUrl: (p: string) => `/api/projects/${p}/tasks/export`,
   };
   for (const n of names) api[n] = vi.fn().mockResolvedValue({});
   // Execution station off unless a test says otherwise.
+  api.executionTemplates = vi.fn().mockResolvedValue({ templates: [] });
   api.execution = vi.fn().mockResolvedValue(executionOverview());
   return Object.assign(api, over) as never;
 }

@@ -10,6 +10,9 @@ import type {
   ApproveResponse,
   DeleteAgentResponse,
   ExecutionOverview,
+  ExecutionSettingsView,
+  ExecutionPutResponse,
+  ExecutionTemplate,
   HealthResponse,
   HistoryQuery,
   HistoryResponse,
@@ -159,6 +162,11 @@ export function createApi(fetchImpl?: ApiFetch) {
 
     /** The project's execution settings, the runner status and the allowed images. */
     execution: (project: string) => get<ExecutionOverview>(`${p(project)}/execution`),
+
+    /** Replace the project's execution settings (the whole object). */
+    putExecution: (project: string, settings: ExecutionSettingsView) =>
+      send<ExecutionPutResponse>("PUT", `${p(project)}/execution`, settings),
+    executionTemplates: () => get<{ templates: ExecutionTemplate[] }>("/api/execution/templates"),
 
     /** Replay mode: the recorded note-wall data (public/replay/history.json). */
     replayHistory: () => get<HistoryResponse>(`${import.meta.env.BASE_URL}replay/history.json`),

@@ -1,0 +1,12 @@
+.runner { margin: 0; padding: 8px 12px; border: 2px solid var(--line); border-radius: 12px; font-size: 14px; }
+.runner[data-tone="ok"] { border-color: var(--good); }
+.runner[data-tone="bad"] { border-color: var(--bad); color: var(--bad); }
+.check { display: flex; gap: 8px; align-items: center; min-height: 44px; }
+.cmds { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 8px; }
+.cmd { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.cmd > input:first-child { flex: 1 1 220px; min-width: 0; }
+.small { display: inline-flex; gap: 4px; align-items: center; font-size: 13px; }
+.num { width: 5.5em; }
+.limits { font-size: 13px; }
+.limits h3 { margin: 0 0 4px; font-size: 14px; }
+.limits ul { margin: 0; padding-left: 20px; }
