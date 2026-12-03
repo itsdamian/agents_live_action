@@ -2,3 +2,13 @@
 .floor {
   display: flex; flex-wrap: wrap; gap: 14px 10px; align-items: flex-end; justify-content: center;
 }
+
+/* Phone width: the two trays share the first row (待辦 left, 完成 right) and the desks sit two to a row
+   below. Left in the one flowing row, a tray used up the room of a whole desk and every desk got its
+   own line. DOM order is untouched (notes and tests find the trays by data attributes). */
+@media (max-width: 520px) {
+  .floor > [data-kind="inbox"] { order: -2; margin-right: auto; }
+  .floor > [data-kind="outbox"] { order: -1; margin-left: auto; }
+  /* A zero-height full-width item closes the tray row, so a desk never slips in beside the trays. */
+  .floor::after { content: ""; order: -1; flex: 0 0 100%; height: 0; }
+}

@@ -286,3 +286,26 @@ describe("執行 ✓/✗ tag", () => {
     expect(within(card(2)).queryByText(/^執行/)).toBeNull();
   });
 });
+
+describe("replay: tasks the replay finished itself", () => {
+  it("are listed first on the note wall, with the 執行 tag from their last pass", async () => {
+    let s = apply(ready(), "task:created", { task: { id: "task-100", title: "這一輪跑完的", priority: "high", status: "in_progress", rework_count: 1 }, queue_size: 0 });
+    s = apply(s, "run:executed", {
+      task_id: "task-100", station: "runner", attempt: 1, passed: false, files: 3, rejected_paths: [],
+      commands: [], report_path: null,
+    });
+    s = apply(s, "run:executed", {
+      task_id: "task-100", station: "runner", attempt: 2, passed: true, files: 3, rejected_paths: [],
+      commands: [], report_path: null,
+    });
+    s = apply(s, "task:completed", { task: { id: "task-100", title: "這一輪跑完的", priority: "high", status: "done", rework_count: 1 }, done_count: 1, deliverables: [] });
+    const api = stubApi({ replayHistory: vi.fn().mockResolvedValue(fixture) });
+    mount(api, "outbox", s, { mode: "replay" });
+    const card = await screen.findByText("這一輪跑完的");
+    const li = card.closest("[data-task]") as HTMLElement;
+    expect(li.dataset.task).toBe("task-100");
+    expect(within(li).getByText(/^執行/, { selector: "[data-passed]" })).toHaveAttribute("data-passed", "true");
+    expect(document.querySelectorAll("[data-task]")[0]).toBe(li); // before the recorded notes
+    expect(screen.getByText(/已載入 \d+ \/ 共/)).toHaveTextContent(`共 ${fixture.items.filter((i) => ["done", "failed"].includes(i.status)).length + 1} 張`);
+  });
+});

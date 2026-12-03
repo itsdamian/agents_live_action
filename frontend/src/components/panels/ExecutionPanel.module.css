@@ -23,9 +23,12 @@
   font: 700 12px/24px var(--font-display); text-align: center;
 }
 .cmd > input:first-child { flex: 1 1 220px; min-width: 0; font-family: var(--font-mono); font-size: 13.5px; background: var(--surface); }
-.small { display: inline-flex; gap: 6px; align-items: center; font-size: var(--fs-sm); min-height: 44px; cursor: pointer; }
+.small { display: inline-flex; gap: 6px; align-items: center; font-size: var(--fs-sm); min-height: 44px; cursor: pointer; white-space: nowrap; }
 .num { width: 5.5em; }
 .limits { font-size: var(--fs-sm); background: var(--surface-2); border: 1px dashed var(--line-strong); border-radius: var(--r-md); padding: var(--sp-3) var(--sp-4); }
 .limits h3 { margin: 0 0 6px; font-size: var(--fs-md); font-family: var(--font-display); }
 .limits ul { margin: 0; padding-left: 20px; color: var(--ink-soft); line-height: 1.7; }
 .limits li::marker { color: var(--accent); }
+
+.dirty { margin: 0; font-size: var(--fs-sm); font-weight: 700; color: var(--wait); display: inline-flex; align-items: center; gap: 6px; }
+.dirty::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }

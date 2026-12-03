@@ -6,7 +6,7 @@ import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } f
 import { approvalLabel, priorityLabel, STATUS_LABELS } from "../../lib/approval";
 import { commandLine, commandStatus, commandVerdict, durationText } from "../../lib/execution";
 import { formatBytes, formatCost, formatTime } from "../../lib/format";
-import { logAgentName, synthesizeTaskDetail } from "../../lib/taskDetail";
+import { logAgentName, synthesizeFromHistory, synthesizeTaskDetail } from "../../lib/taskDetail";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
@@ -50,7 +50,8 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
     setError(null);
     try {
       if (replay) {
-        setDetail(synthesizeTaskDetail(state, taskId));
+        // The replay's own events first; a note that only the recorded note wall knows gets its summary.
+        setDetail(synthesizeTaskDetail(state, taskId) ?? synthesizeFromHistory(await env.api.replayHistory(), taskId));
       } else if (project) {
         setDetail(await env.api.taskDetail(project, taskId));
       }

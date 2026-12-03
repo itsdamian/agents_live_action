@@ -34,6 +34,13 @@ export function runnerText(r: RunnerStatus | null): { text: string; tone: "ok" |
   return r.ok ? { text: "runner 正常。", tone: "ok" } : { text: "runner 目前連不上或 Docker 不可用。", tone: "bad" };
 }
 
+/** Same settings, whatever the key order (the server's dump and the form build their objects differently). */
+export function sameSettings(a: ExecutionSettingsView, b: ExecutionSettingsView): boolean {
+  const norm = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(norm) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([x], [y]) => (x < y ? -1 : 1)).map(([k, x]) => [k, norm(x)])) : v;
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
+
 const EMPTY: ExecutionSettingsView = {
   enabled: false, template: null, image: "", env: {}, commands: [], total_timeout_s: 300, exclude: [], suggest_allow: [], max_suggested: 3,
 };
@@ -100,6 +107,8 @@ export function ExecutionPanel() {
     setRows((rs) => rs.map((r, k) => (k === i ? { ...r, ...patch } : r)));
     setSaved(null);
   };
+  // Edits not yet saved: what the form would send differs from what the server holds.
+  const dirty = !sameSettings(collect(), overview.settings);
   const images = draft.image && !overview.images.includes(draft.image) ? [draft.image, ...overview.images] : overview.images;
 
   function pickTemplate(name: string) {
@@ -232,6 +241,7 @@ export function ExecutionPanel() {
 
       <div className={`${ui.actions} ${ui.wide}`}>
         <button type="submit" className={`${ui.btn} ${ui.primary}`} disabled={saving}>儲存</button>
+        {dirty && saved === null && <p className={styles.dirty} data-testid="unsaved" role="status">有尚未儲存的變更</p>}
         {saved === "now" && <p role="status">已儲存，立即生效。</p>}
         {saved === "next_task" && <p role="status" data-testid="effective-next-task">已儲存，目前這張任務結束後生效。</p>}
         {error && (

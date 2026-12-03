@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PAGE_SIZE, queryHistory } from "../lib/historyFilter";
+import { withLiveTasks } from "../lib/taskDetail";
 import { ApiRequestError } from "../net/api";
 import { useFactoryDispatch, useFactoryEnv, useFactoryState } from "../state/FactoryProvider";
 import type { HistoryItem, HistoryResponse } from "../types/api";
@@ -45,6 +46,8 @@ export function useHistory(statuses: TaskStatus[], pipeline: string | null): His
   const [error, setError] = useState<string | null>(null);
   const request = useRef(0);
   const recorded = useRef<HistoryResponse | null>(null);
+  const latest = useRef(state); // replay mixes the tasks it finished itself into the recorded notes
+  latest.current = state;
   const key = `${statuses.join(",")}|${pipeline ?? ""}`;
   // A finished or created task changes what the wall should list.
   const refreshKey = state.counters.completed + state.counters.failed + state.counters.created;
@@ -56,7 +59,7 @@ export function useHistory(statuses: TaskStatus[], pipeline: string | null): His
       let page: HistoryResponse;
       if (env.mode === "replay") {
         recorded.current ??= await env.api.replayHistory();
-        page = queryHistory(recorded.current, q);
+        page = queryHistory(withLiveTasks(recorded.current, latest.current), q);
       } else {
         if (!project) throw new ApiRequestError(0, "還沒有連上專案。");
         page = await env.api.history(project, q);

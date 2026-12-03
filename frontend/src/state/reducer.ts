@@ -7,6 +7,7 @@
 // pipeline channel have no ordering guarantee between them (E4), so every case tolerates
 // arriving early or late.
 
+import type { RunExecution } from "../types/api";
 import type {
   AgentView,
   DevOpsAlertData,
@@ -114,6 +115,8 @@ export interface FactoryState {
   alertSeq: number;
   /** Last actions of each desk, newest first (plan §11.7 desk card). */
   recent: RecentByDesk;
+  /** Passes of execution seats seen since the snapshot, by task id (replay has no task detail to ask). */
+  executions: Record<string, RunExecution[]>;
 }
 
 const MAX_ALERTS = 50;
@@ -155,6 +158,7 @@ export function initialState(projectId: string | null = null): FactoryState {
     alertsSeen: 0,
     alertSeq: 0,
     recent: {},
+    executions: {},
   };
 }
 
@@ -534,10 +538,16 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       return setDesk(state, d.station, { type: "phase", taskId: d.task_id, phase: d.phase, text: d.text, last: d.step >= d.of }, now);
     }
 
-    case "run:executed":
-      // The pass's outcome reaches the views through the verdict phase and the history; nothing
-      // to keep here (the execution report is read from the task detail).
-      return state;
+    case "run:executed": {
+      // Live mode reads the report from the task detail; replay has no server, so the passes are kept
+      // here for the synthesized detail and note wall. (They are never shown to the desks.)
+      const d = action.data;
+      const entry: RunExecution = {
+        station: d.station, seq: d.attempt, passed: d.passed, commands: d.commands, report_path: d.report_path, report_url: null, at: "",
+      };
+      const list = (state.executions[d.task_id] ?? []).filter((e) => !(e.station === d.station && e.seq === d.attempt));
+      return { ...state, executions: { ...state.executions, [d.task_id]: [...list, entry] } };
+    }
 
     case "agent:token":
       // Stage 2: tokens go to the liveText store, not the reducer.

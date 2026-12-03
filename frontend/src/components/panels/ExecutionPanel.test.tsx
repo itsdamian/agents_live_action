@@ -5,7 +5,7 @@ import { ApiRequestError } from "../../net/api";
 import type { ExecutionTemplate } from "../../types/api";
 import { ready } from "../../test/factories";
 import { executionOverview, renderWith, stubApi } from "../../test/render";
-import { argvText, ExecutionPanel, parseArgv, runnerText } from "./ExecutionPanel";
+import { argvText, ExecutionPanel, parseArgv, runnerText, sameSettings } from "./ExecutionPanel";
 
 const cmd = (argv: string[], over = {}) => ({ argv, required: true, timeout_s: 120, fail_on_output: false, ...over });
 const GO: ExecutionTemplate = {
@@ -33,6 +33,47 @@ const save = () => userEvent.click(screen.getByRole("button", { name: "儲存" }
 const commandInputs = () => screen.getAllByLabelText(/^第 \d+ 個指令$/) as HTMLInputElement[];
 const last = (api: ReturnType<typeof stubApi>) => (api.putExecution as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1];
 const ok = (effective: "now" | "next_task", over = {}) => ({ ...executionOverview({ enabled: true, mode: "fake", ...over }), effective });
+
+describe("尚未儲存的提示", () => {
+  it("sameSettings ignores key order but sees a changed command", () => {
+    const a = { ...GO } as never;
+    const reordered = JSON.parse(JSON.stringify({ commands: GO.commands, image: GO.image, enabled: GO.enabled, template: GO.template, env: GO.env, total_timeout_s: GO.total_timeout_s, exclude: GO.exclude, suggest_allow: GO.suggest_allow, max_suggested: GO.max_suggested }));
+    const { name: _n, ...plain } = a as { name: string };
+    expect(sameSettings(plain as never, reordered)).toBe(true);
+    expect(sameSettings(plain as never, { ...reordered, commands: [...reordered.commands.slice(1)] })).toBe(false);
+  });
+
+  it("appears when the form differs from what the server holds, and goes away after a save", async () => {
+    const api = mount({ enabled: false, mode: "fake" }, { putExecution: vi.fn().mockResolvedValue(ok("now")) });
+    await screen.findByTestId("runner-status");
+    expect(screen.queryByTestId("unsaved")).toBeNull(); // nothing edited yet
+    await userEvent.selectOptions(label("範本"), "go");
+    expect(screen.getByTestId("unsaved")).toHaveTextContent("有尚未儲存的變更");
+    await userEvent.click(label(/^啟用執行站/));
+    await save();
+    expect(await screen.findByText("已儲存，立即生效。")).toBeInTheDocument();
+    expect(screen.queryByTestId("unsaved")).toBeNull();
+    expect(api.putExecution).toHaveBeenCalled();
+  });
+
+  it("goes away again when an edit is undone", async () => {
+    mount({ enabled: false, mode: "fake" });
+    await screen.findByTestId("runner-status");
+    await userEvent.click(label(/^啟用執行站/));
+    expect(screen.getByTestId("unsaved")).toBeInTheDocument();
+    await userEvent.click(label(/^啟用執行站/));
+    expect(screen.queryByTestId("unsaved")).toBeNull();
+  });
+
+  it("a command added and then deleted leaves nothing to save", async () => {
+    mount({ enabled: false, mode: "fake" });
+    await screen.findByTestId("runner-status");
+    await userEvent.click(screen.getByRole("button", { name: "新增指令" }));
+    expect(screen.getByTestId("unsaved")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "刪除第 1 個指令" }));
+    expect(screen.queryByTestId("unsaved")).toBeNull();
+  });
+});
 
 describe("helpers", () => {
   it("argv <-> one line", () => {

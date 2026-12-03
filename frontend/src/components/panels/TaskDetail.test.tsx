@@ -242,6 +242,50 @@ describe("TaskDetail (replay)", () => {
   });
 });
 
+describe("TaskDetail (replay): notes and execution passes", () => {
+  const cmd = (argv: string[], ok = true) => ({
+    argv, required: true, suggested: false, exit_code: ok ? 0 : 1, duration_ms: 500, timed_out: false, truncated: false, skipped_reason: null, ok,
+  });
+  const executed = (s: ReturnType<typeof ready>, attempt: number, passed: boolean) =>
+    apply(s, "run:executed", {
+      task_id: "task-004", station: "runner", attempt, passed, files: 3, rejected_paths: [],
+      commands: [cmd(["go", "build", "./..."], passed), cmd(["go", "test", "./..."], passed)], report_path: null,
+    });
+
+  it("a note only the recorded note wall knows shows its summary instead of 'not found'", async () => {
+    const history = { items: [{
+      task_id: "task-009", title: "舊的任務", priority: "low", status: "done", pipeline_id: "main", outcome: "done", reason: null, rework_count: 2,
+      path: ["pm"], cost_usd: null, started_at: null, finished_at: null, deliverable_count: 0, runs: 1, stale: false, seats: [],
+    }], total: 1, counts: { pending: 0, in_progress: 0, awaiting_approval: 0, done: 1, failed: 0 } };
+    renderWith(<TaskDetail taskId="task-009" />, ready(), { api: stubApi({ replayHistory: vi.fn().mockResolvedValue(history) }), mode: "replay" });
+    expect(await screen.findByRole("heading", { name: "舊的任務" })).toBeInTheDocument();
+    expect(screen.getByTestId("detail-status")).toHaveTextContent("完成");
+    expect(screen.getByText("回放模式沒有後端，這裡只顯示摘要。")).toBeInTheDocument();
+  });
+
+  it("the passes of an execution seat seen in the replay show in 執行報告 (no report file in replay)", async () => {
+    let s = apply(ready(), "station:update", { station: "pm", status: "working", task: summary("task-004") });
+    s = executed(s, 1, false);
+    s = executed(s, 2, true);
+    renderWith(<TaskDetail taskId="task-004" />, s, { api: stubApi(), mode: "replay" });
+    await screen.findByRole("heading", { name: "加登入頁" });
+    await userEvent.click(screen.getByRole("tab", { name: "執行報告" }));
+    const panel = screen.getByRole("tabpanel");
+    expect(within(panel).getAllByRole("region", { name: /第 \d 次執行/ })).toHaveLength(2);
+    expect(within(panel).getByRole("region", { name: /第 1 次執行/ })).toHaveTextContent("沒通過");
+    expect(within(panel).getByRole("region", { name: /第 2 次執行/ })).toHaveTextContent("通過");
+    expect(within(panel).getAllByText("沒有報告檔")).toHaveLength(2);
+  });
+
+  it("a task that never reached an execution seat still says so", async () => {
+    const s = apply(ready(), "station:update", { station: "pm", status: "working", task: summary("task-004") });
+    renderWith(<TaskDetail taskId="task-004" />, s, { api: stubApi(), mode: "replay" });
+    await screen.findByRole("heading", { name: "加登入頁" });
+    await userEvent.click(screen.getByRole("tab", { name: "執行報告" }));
+    expect(screen.getByText("這張任務沒有經過執行站。")).toBeInTheDocument();
+  });
+});
+
 describe("TaskDetail 執行報告", () => {
   const cmd = (argv: string[], over: Record<string, unknown> = {}) => ({
     argv, required: true, suggested: false, exit_code: 0, duration_ms: 812, timed_out: false, truncated: false, skipped_reason: null, ok: true, ...over,
