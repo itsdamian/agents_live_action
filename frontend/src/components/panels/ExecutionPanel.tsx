@@ -109,7 +109,9 @@ export function ExecutionPanel() {
       return;
     }
     // A template brings its image, commands and limits; the switch stays as it is.
-    setDraft((d) => ({ ...t, enabled: d.enabled }));
+    // (`name` is the template's key in the list, not a setting: the server refuses extra fields.)
+    const { name: _name, ...settings } = t;
+    setDraft((d) => ({ ...settings, enabled: d.enabled }));
     setRows(toRows(t.commands));
     setSaved(null);
   }

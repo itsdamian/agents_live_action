@@ -1,6 +1,7 @@
 import defaultRun from "../../public/replay/default-run.jsonl?raw";
 import customLineup from "../../public/replay/custom-lineup.jsonl?raw";
 import recordedMvp from "../../public/replay/recorded-mvp.jsonl?raw";
+import recordedExec from "../../public/replay/recorded-exec.jsonl?raw";
 import { parseReplayText } from "../net/guards";
 import { agent, apply, mockEff, ready, record, snapshot, summary } from "../test/factories";
 import { CHEER_MS, HELLO_MS, LEAVE_MS } from "./deskMachine";
@@ -463,6 +464,35 @@ describe("replay fixtures", () => {
       pm: "idle", swe: "idle", qa: "idle", security: "idle",
     });
     expect(settled.notes["task-002"]).toMatchObject({ at: "outbox", tone: "ok", reworks: 2 });
+  });
+
+  it("recorded-exec (fake runner) ends with the task done after one rework, the run seat idle, the runner known", () => {
+    const { state, lastT } = feed(recordedExec);
+    const settled = factoryReducer(state, { type: "tick", now: lastT + CHEER_MS });
+    expect(settled.runner).toEqual({ mode: "fake", ok: true });
+    expect(settled.pipelines[0]!.seats).toEqual(["pm", "swe", "runner", "qa"]);
+    expect(settled.agents["runner"]).toMatchObject({ kind: "run", look: "visor" });
+    expect(settled.tasks["task-001"]).toMatchObject({ status: "done", rework_count: 1 });
+    expect(settled.counters).toMatchObject({ completed: 1, failed: 0, reworks: 1 });
+    expect(Object.fromEntries(Object.entries(settled.desks).map(([id, d]) => [id, d.state]))).toEqual({
+      pm: "idle", swe: "idle", runner: "idle", qa: "idle",
+    });
+  });
+
+  it("recorded-exec: while the runner works its desk shows the command in progress, and the rework puts SWE in reject", () => {
+    const lines = parseReplayText(recordedExec).lines;
+    let state = initialState("demo");
+    const seen: string[] = [];
+    let swe = "";
+    for (const l of lines) {
+      state = factoryReducer(state, { ...l, now: l.t } as never);
+      const d = state.desks["runner"];
+      if (d?.state === "working" && d.text?.startsWith("執行 `")) seen.push(d.text);
+      if (l.event === "station:update" && l.data.station === "swe" && l.data.status === "rework") swe = state.desks["swe"]!.state;
+    }
+    expect(seen).toContain("執行 `go build ./...`（2/4）");
+    expect(seen).toContain("執行 `go test ./...`（4/4）");
+    expect(swe).toBe("reject");
   });
 
   it("recorded-mvp: the security gate puts its desk in waiting, reject sends SWE to reject", () => {

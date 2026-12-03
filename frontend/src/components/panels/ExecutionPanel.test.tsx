@@ -108,6 +108,9 @@ describe("ExecutionPanel", () => {
     expect(api.putExecution).toHaveBeenCalledWith("demo", expect.objectContaining({
       enabled: true, template: "go", image: GO.image, total_timeout_s: 300, suggest_allow: ["go", "gofmt"],
     }));
+    expect(Object.keys(last(api)).sort()).toEqual(
+      ["commands", "enabled", "env", "exclude", "image", "max_suggested", "suggest_allow", "template", "total_timeout_s"],
+    ); // exactly the server's fields: no template `name`
     expect(last(api).commands).toEqual([
       cmd(["go", "build", "./..."]),
       cmd(["go", "test", "./..."], { timeout_s: 180 }),
