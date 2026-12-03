@@ -286,6 +286,58 @@ describe("TaskDetail (replay): notes and execution passes", () => {
   });
 });
 
+describe("TaskDetail: start a held task (AUTO_START_TASKS=off)", () => {
+  const pending = (over: Partial<TaskDetailResponse> = {}) =>
+    detail({ task: { ...record("task-004", "pending"), title: "加登入頁" }, runs: [], ...over });
+  const open = (d: TaskDetailResponse, extra: Record<string, unknown> = {}) => {
+    const api = stubApi({ taskDetail: vi.fn().mockResolvedValue(d), ...extra });
+    renderWith(<TaskDetail taskId="task-004" />, ready(), { api, projectId: "demo" });
+    return api;
+  };
+
+  it("shows the explanation and the button when the server says the task is startable", async () => {
+    open(pending({ startable: true }));
+    const box = await screen.findByLabelText("尚未開始");
+    expect(box).toHaveTextContent("AUTO_START_TASKS=false");
+    expect(within(box).getByRole("button", { name: "開始這張任務" })).toBeEnabled();
+  });
+
+  it("pressing it calls POST start for the project and task, says so, and reloads the detail", async () => {
+    const api = open(pending({ startable: true }), { start: vi.fn().mockResolvedValue({ task: {} }) });
+    await userEvent.click(await screen.findByRole("button", { name: "開始這張任務" }));
+    expect(api.start).toHaveBeenCalledWith("demo", "task-004");
+    expect(await screen.findByText("已開始這張任務。")).toBeInTheDocument();
+    expect(api.taskDetail).toHaveBeenCalledTimes(2);
+  });
+
+  it("a 409 is shown next to the button and the button stays", async () => {
+    open(pending({ startable: true }), { start: vi.fn().mockRejectedValue(new ApiRequestError(409, "任務 task-004 不是等待開始的待辦（已排入佇列、執行中或已結束）")) });
+    await userEvent.click(await screen.findByRole("button", { name: "開始這張任務" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("不是等待開始的待辦");
+    expect(screen.getByRole("button", { name: "開始這張任務" })).toBeEnabled();
+  });
+
+  it("is not offered for a normal pending task, a running one, or older servers", async () => {
+    open(pending({ startable: false }));
+    await screen.findByRole("heading", { name: "加登入頁" });
+    expect(screen.queryByLabelText("尚未開始")).toBeNull();
+  });
+
+  it("older servers (no `startable`) show nothing", async () => {
+    open(pending());
+    await screen.findByRole("heading", { name: "加登入頁" });
+    expect(screen.queryByLabelText("尚未開始")).toBeNull();
+  });
+
+  it("not in replay (no server to start anything)", async () => {
+    const api = stubApi();
+    const s = apply(ready(), "task:created", { task: summary("task-004", "pending"), queue_size: 0 });
+    renderWith(<TaskDetail taskId="task-004" />, s, { api, mode: "replay" });
+    await screen.findByRole("heading", { name: "加登入頁" });
+    expect(screen.queryByLabelText("尚未開始")).toBeNull();
+  });
+});
+
 describe("TaskDetail 執行報告", () => {
   const cmd = (argv: string[], over: Record<string, unknown> = {}) => ({
     argv, required: true, suggested: false, exit_code: 0, duration_ms: 812, timed_out: false, truncated: false, skipped_reason: null, ok: true, ...over,

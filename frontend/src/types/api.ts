@@ -184,6 +184,8 @@ export interface TaskDetailResponse {
   usage: UsageSummary;
   runs: TaskRun[];
   agent_outputs: AgentOutput[];
+  /** True while the server (AUTO_START_TASKS=off) keeps this pending task waiting for `POST .../start`. Absent in older data. */
+  startable?: boolean;
 }
 
 // ---- execution station -----------------------------------------------------
@@ -315,6 +317,11 @@ export interface PutSettingsRequest {
 
 export interface PutSettingsResponse extends SettingsResponse {
   effective: Effective;
+}
+
+/** `POST /tasks/{tid}/start` → 202; 409 when the task is not waiting to be started. */
+export interface StartResponse {
+  task: TaskRecord;
 }
 
 /** `POST /tasks/{tid}/rerun` → 202; 409 when the task is not done/failed. */

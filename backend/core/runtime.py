@@ -268,6 +268,9 @@ class FactoryRuntime:
         # The execution station (plan E1): per-project settings from ``projects.settings.execution``
         # and the one runner all projects share (None while RUNNER_MODE=off).
         self._executions: dict[str, ExecutionSettings] = {}
+        # Pending tasks that were found on disk but deliberately not enqueued (AUTO_START_TASKS=off),
+        # by project. ``start_task`` takes a task out of here and enqueues it.
+        self._held: dict[str, set[str]] = {}
         self.runner: Runner | None = runner if runner is not None else self._make_runner()
         self._runner_mode = config.get_runner_mode() if runner is None else (
             "fake" if isinstance(runner, FakeRunner) else "remote")
@@ -738,11 +741,7 @@ class FactoryRuntime:
         if self._lineup_in_db():
             await self._settle_leaving(project_id, orchestrator)
         pending = await self.task_repo.list_pending(project_id)
-        for task in pending:
-            orchestrator.enqueue(task)
-        if pending:
-            logger.info("Enqueued %d pending task(s) from the database for project %s",
-                        len(pending), project_id)
+        self._enqueue_found(project_id, orchestrator, pending)
         orchestrator.start()
         await asyncio.to_thread(watcher.prime)
         watcher.start()
@@ -1434,6 +1433,46 @@ class FactoryRuntime:
         if not future.cancelled() and future.exception() is not None:
             logger.error("Importing a changed task file failed", exc_info=future.exception())
 
+    def _enqueue_found(self, project_id: str, orchestrator, tasks) -> None:
+        """Queue pending tasks found in the database or in a changed task file, or hold them back."""
+
+        if not tasks:
+            return
+        if config.is_auto_start_tasks():
+            for task in tasks:
+                orchestrator.enqueue(task)
+            logger.info("Enqueued %d pending task(s) for project %s", len(tasks), project_id)
+            return
+        self._held.setdefault(project_id, set()).update(t.id for t in tasks)
+        logger.info("AUTO_START_TASKS is off: %d pending task(s) of project %s wait to be started",
+                    len(tasks), project_id)
+
+    def is_startable(self, project_id: str, task_id: str) -> bool:
+        """True for a pending task that is being held back (see ``start_task``)."""
+
+        return task_id in self._held.get(project_id, ())
+
+    async def start_task(self, project_id: str, task_id: str) -> Task:
+        """DB mode: enqueue a pending task that ``AUTO_START_TASKS=off`` held back.
+
+        Raises ``KeyError`` for an unknown task, ``ValueError`` when it is not being held (already
+        queued, running or finished: starting it again would run it twice) and
+        ``ProjectInitFailedError`` when the project's startup failed.
+        """
+
+        await self.wait_ready(project_id)
+        self._raise_if_init_failed(project_id)
+        async with self._lock_for(project_id):
+            task = await self.task_repo.get(project_id, task_id)
+            if task is None:
+                raise KeyError(task_id)
+            if task_id not in self._held.get(project_id, ()) or task.status is not Status.PENDING:
+                raise ValueError(f"Task {task_id} is not waiting to be started")
+            self._held[project_id].discard(task_id)
+            self.orchestrators[project_id].enqueue(task)
+            await self._refresh_task_cache(project_id)
+        return task
+
     async def _import_changed(self, project_id: str, path: Path) -> None:
         """Import one changed file and enqueue whatever is newly pending (on the event loop)."""
 
@@ -1442,8 +1481,7 @@ class FactoryRuntime:
             return
         async with self._lock_for(project_id):
             result = await TaskImporter(self.task_repo, project_id).import_file(path)
-            for task in result.to_enqueue:
-                orchestrator.enqueue(task)
+            self._enqueue_found(project_id, orchestrator, result.to_enqueue)
             await self._refresh_task_cache(project_id)
 
     async def _refresh_task_cache(self, project_id: str) -> None:

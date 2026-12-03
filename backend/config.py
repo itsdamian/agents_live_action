@@ -75,6 +75,21 @@ def is_force_mock() -> bool:
     return (os.environ.get(FORCE_MOCK_ENV) or "").strip().lower() in _TRUTHY
 
 
+AUTO_START_TASKS_ENV = "AUTO_START_TASKS"
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def is_auto_start_tasks() -> bool:
+    """``AUTO_START_TASKS`` (default on): pending tasks found in a project's ``tasks.yaml`` run at once.
+
+    Off (``0``/``false``/``no``/``off``, any case): they wait in the to-do tray until someone starts them
+    (``POST /tasks/{id}/start``), so a project can get its model, lineup and execution settings first.
+    Only the ``TASK_STORE=db`` mode honours it; tasks created from the UI or API always start at once.
+    """
+
+    return (os.environ.get(AUTO_START_TASKS_ENV) or "").strip().lower() not in _FALSY
+
+
 MOCK_CHECK_FAIL_FIRST_ENV = "MOCK_CHECK_FAIL_FIRST"
 
 
