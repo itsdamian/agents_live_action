@@ -38,13 +38,13 @@
 
 **使用者簽收（2026-12-03）**，合併到 `dev`。
 
-### AC13（選做、付費）
+### AC13 真實驗證（2026-12-03，使用者同意；專案為 `/Users/damian/personal_workplace/payment-guardian`）
 
-尚未執行。依使用者 2026-12-03 指示，要用 `/Users/damian/personal_workplace/` 底下**目前實際的專案**執行；開始前先與使用者確認專案、任務與預算（上限 2 美元）。
+**通過。** 實際花費 **0.055 美元**（6 次呼叫、輸入 10,032／輸出 6,328 tokens，預算上限 2 美元）。
 
-## 後續待辦（不在本規格範圍，2026-12-03 使用者同意列入）
-
-- **自動偵測專案語言並預選範本**：目前執行站完全手動（選範本、開開關、新增「執行」座位），沒有任何程式會看專案內容。想法：專案根目錄有 `go.mod` → 預選 Go 範本，有 `pom.xml` → 預選 Java 範本，仍由使用者在「執行環境」面板確認。
-  相關限制：沙盒沒有網路；Go 只能用標準函式庫；Java 只有 JDK 與 JUnit 5.10.2；沙盒內只有 SWE 這次輸出的檔案，不含專案原有程式碼。
-- 「執行環境」面板的指令以空白切開、不支援引號；需要時改成每個參數一個欄位。
-- 「執行環境」入口目前在操作列，原規格寫「Header 選單」。
+- 環境：獨立 compose 專案 `ala-real`（`compose.runner.yml`、真 runner、真 Docker 沙盒），`FORCE_MOCK=false`，專案模型 `claude-sonnet-5-5`，`DAILY_BUDGET_USD`／`PROJECT_BUDGET_USD` 以暫時的 override 檔鎖在 2（`.env` 裡是 5／20，不會自動套用）。
+- 專案：把 payment-guardian **複製**到 `projects/payment-guardian/`（原專案未動；副本列在本機 `.git/info/exclude`）。任務為 `specs/payment-notification-tracker/tasks.md` 第 3 項（domain 資料模型），在描述補上欄位與檔案位置（`core/go.mod`、`core/domain/record.go`、測試）。
+- 編制：PM → SWE → 執行 → QA（皆 Sonnet 5.5）；執行站用 Go 範本，指令改為 `gofmt -l core`、`go -C core build／vet／test ./...`（專案的 Go 模組在 `core/`）。
+- 結果：SWE 第一次輸出就在沙盒通過 4 個指令（`go test`：`ok paymentguardian/core/domain 0.001s`，總耗時 9.6 秒）；QA 在報告的「Toolchain verification」逐項引用執行報告，判定 **PASS**，沒有重做、沒有因缺執行證據退件。與 11-24 的試跑（QA 因缺執行證據退件 3 次後任務失敗、9 次呼叫 0.30 美元）對照，原問題已消失。
+- 這次真實執行沒有走到「失敗退件」；該路徑由 AC3／AC4 的整合測試與 Task 28 的手動驗收涵蓋。
+- 踩到的設定細節（已寫進 README 的方向，不需改程式）：新專案放進專案區後，預設編制與 Mock 模型會**立刻自己跑一次任務**（0 美元）；要用真實模型，須先設好模型、啟用執行站並加入執行座位，再用 rerun 重跑。

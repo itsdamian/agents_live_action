@@ -69,4 +69,4 @@ Status: CONFIRMED（2026-11-30 使用者確認；擬定於同日。付費項目 
 
 ## 選做（需要使用者同意，會產生費用）
 
-- [ ] 29. 〔使用者〕**AC13 真實驗證**：重跑 `payment-guardian` tasks.md 第 3 項（Sonnet 5.5，預算上限 2 美元），編制含執行站。 — done when: 執行站跑出真實的 `go build`／`go test` 結果、QA 依此判斷、不再因缺執行證據退件；實際花費記錄在 `progress.md`。
+- [x] 29. 〔使用者〕**AC13 真實驗證**：重跑 `payment-guardian` tasks.md 第 3 項（Sonnet 5.5，預算上限 2 美元），編制含執行站。 — done when: 執行站跑出真實的 `go build`／`go test` 結果、QA 依此判斷、不再因缺執行證據退件；實際花費記錄在 `progress.md`。
