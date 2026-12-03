@@ -172,8 +172,9 @@ docker compose -f docker-compose.yml -f compose.runner.yml up --build
 
 沒有 runner（`RUNNER_MODE=off`，預設）時，「執行」選項是停用的並說明原因，也無法啟用執行站。
 
-**不會自動偵測專案語言**：範本、映像檔都由你選。沙盒裡只有 SWE 這次輸出的檔案，**不含專案原有的程式碼**，
-也不含 `.env`、`.git/`、`agents/`。
+**不會自動偵測專案語言**：範本、映像檔都由你選。沙盒裡放的是**專案資料夾的副本，再疊上 SWE 這次輸出的檔案**
+（同路徑以 SWE 的為準），所以專案原有的程式碼、`go.mod`、`pom.xml` 都在；排除的有 `.env*`、`.git/`、`agents/`、
+`deliverables/`、`logs/`、`node_modules/`、符號連結，整體上限 20 MB（可用「執行環境」的排除清單再排除）。副本只存在記憶體與沙盒裡，不會寫回專案資料夾。
 
 ### 風險：runner 掛了 Docker socket
 
