@@ -177,6 +177,34 @@ async def rerun_task(project_id: str, task_id: str, request: Request) -> dict:
     return {"task": task.model_dump(mode="json")}
 
 
+@router.post("/projects/{project_id}/tasks/{task_id}/start", status_code=202)
+async def start_task(project_id: str, task_id: str, request: Request) -> dict:
+    """DB mode: start a pending task that ``AUTO_START_TASKS=off`` kept in the to-do tray.
+
+    ``409`` unless the task is one of those (already queued, running or finished), or when not in DB mode.
+    """
+
+    runtime = get_runtime(request)
+    if await asyncio.to_thread(runtime.ensure_project, project_id) is None:
+        raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
+    if runtime.task_store != "db":
+        raise HTTPException(status_code=409, detail="手動開始任務需要 TASK_STORE=db")
+    try:
+        task = await runtime.start_task(project_id, task_id)
+    except ProjectInitFailedError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"專案 {project_id} 在資料庫初始化失敗，無法執行任務；請查看伺服器 log 後重新啟動伺服器再試",
+        ) from exc
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"找不到任務：{task_id}") from None
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409, detail=f"任務 {task_id} 不是等待開始的待辦（已排入佇列、執行中或已結束）"
+        ) from exc
+    return {"task": task.model_dump(mode="json")}
+
+
 @router.post("/projects/{project_id}/tasks/{task_id}/approve")
 def approve_task(project_id: str, task_id: str, request: Request) -> dict:
     """Approve a task paused at a human approval gate, resuming it (task 17).
@@ -325,6 +353,8 @@ def get_task_detail(project_id: str, task_id: str, request: Request) -> dict:
         "deliverables": deliverables,
         # Accumulated LLM spend for this task (task 16).
         "usage": runtime.usage_tracker.task_usage(project_id, task_id).to_dict(),
+        # True while AUTO_START_TASKS=off keeps this pending task waiting for POST .../start.
+        "startable": runtime.is_startable(project_id, task_id),
         # Its history runs, newest first ([] in file mode), and each station's latest output in
         # the seat order of the newest run (plan §7.1a).
         "runs": runs,

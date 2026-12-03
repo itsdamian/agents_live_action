@@ -13,6 +13,7 @@ import ui from "../../styles/ui.module.css";
 import type { TaskDetailResponse, TaskRun } from "../../types/api";
 import type { AgentView } from "../../types/events";
 import { GateControls } from "../stage/GateControls";
+import { useToasts } from "./Toasts";
 import styles from "./TaskDetail.module.css";
 
 export const TABS = [
@@ -39,6 +40,9 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const toasts = useToasts();
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
   const uid = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const project = env.projectId ?? state.projectId;
@@ -66,6 +70,22 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
   useEffect(() => {
     void load();
   }, [load, status]);
+
+  /** `POST .../start`: a pending task that AUTO_START_TASKS=off kept in the to-do tray joins the queue. */
+  async function start() {
+    if (!project) return;
+    setStarting(true);
+    setStartError(null);
+    try {
+      await env.api.start(project, taskId);
+      toasts.push({ kind: "success", text: "已開始這張任務。" });
+      await load();
+    } catch (err) {
+      setStartError(err instanceof ApiRequestError ? err.detail : "開始失敗，請再試一次。");
+    } finally {
+      setStarting(false);
+    }
+  }
 
   function onTabKey(e: KeyboardEvent, index: number) {
     const next = e.key === "ArrowRight" ? index + 1 : e.key === "ArrowLeft" ? index - 1 : e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : null;
@@ -113,7 +133,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
           <p className={ui.hint}>找不到這張任務。</p>
         ) : (
           <>
-            {tab === "overview" && <Overview detail={detail} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} />}
+            {tab === "overview" && <Overview detail={detail} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} />}
             {tab === "logs" && <Logs detail={detail} agents={state.agents} />}
             {tab === "files" && <Files detail={detail} />}
             {tab === "execution" && <ExecutionReport runs={detail.runs} />}
@@ -126,7 +146,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
   );
 }
 
-function Overview({ detail, replay, gate, liveStatus }: { detail: TaskDetailResponse; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined }) {
+function Overview({ detail, replay, gate, liveStatus, onStart, starting, startError }: { detail: TaskDetailResponse; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null }) {
   const t = detail.task;
   const status = liveStatus ?? t.status;
   return (
@@ -142,6 +162,13 @@ function Overview({ detail, replay, gate, liveStatus }: { detail: TaskDetailResp
       </dl>
       {t.description !== "" && <p className={styles.desc}>{t.description}</p>}
       {replay && <p className={ui.hint}>回放模式沒有後端，這裡只顯示摘要。</p>}
+      {!replay && detail.startable && status === "pending" && (
+        <div className={styles.gate} aria-label="尚未開始">
+          <p>這張任務還在待辦匣，伺服器設定了不自動開始（<code>AUTO_START_TASKS=false</code>）。設好模型、編制和執行環境之後再開始。</p>
+          <button type="button" className={`${ui.btn} ${ui.primary}`} disabled={starting} onClick={onStart}>開始這張任務</button>
+          {startError && <p className={ui.err} role="alert">{startError}</p>}
+        </div>
+      )}
       {gate && (
         <div className={styles.gate} aria-label="核准">
           <p>這張在等你點頭：</p>

@@ -44,6 +44,9 @@ services:
       # Each mock LLM call waits this long (ms) so the HUD shows the ticket moving station
       # by station; 0 turns it off. Real LLM calls never wait.
       - MOCK_STEP_DELAY_MS=${MOCK_STEP_DELAY_MS:-1500}
+      # AUTO_START_TASKS=false: pending tasks found in a project's tasks.yaml wait in the to-do tray
+      # until you press 開始 (default true: they run at once, as the quickstart demo relies on).
+      - AUTO_START_TASKS=${AUTO_START_TASKS:-true}
     volumes:
       # Two-way sync: projects placed on the host appear inside the container
       - ./projects:/app/projects

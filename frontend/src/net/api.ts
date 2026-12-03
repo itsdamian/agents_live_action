@@ -29,6 +29,7 @@ import type {
   PutSettingsResponse,
   RejectResponse,
   RerunResponse,
+  StartResponse,
   SettingsResponse,
   TaskDetailResponse,
   TasksResponse,
@@ -138,6 +139,7 @@ export function createApi(fetchImpl?: ApiFetch) {
     approve: (project: string, taskId: string) => send<ApproveResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/approve`),
     reject: (project: string, taskId: string, note = "") =>
       send<RejectResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/reject`, { note }),
+    start: (project: string, taskId: string) => send<StartResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/start`),
     rerun: (project: string, taskId: string) => send<RerunResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/rerun`),
     /** Absolute-path helpers for links (logs, deliverables come with their own URLs in the detail). */
     tasksExportUrl: (project: string) => `${p(project)}/tasks/export`,

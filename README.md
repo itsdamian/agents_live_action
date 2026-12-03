@@ -237,6 +237,11 @@ projects/
 想新增自己的專案，只要在 `projects/` 底下建立一個資料夾並放入 `tasks.yaml` 即可，
 系統會自動識別並補齊缺少的 `agents/` 預設配置。
 
+**放進去的待辦任務會立刻開跑**（預設編制 PM → SWE → QA、專案預設模型，沒有金鑰時是 Mock）。想先設定好模型、編制、
+執行環境再跑，設 `AUTO_START_TASKS=false`（`.env` 或 `AUTO_START_TASKS=false docker compose up`）：從 `tasks.yaml`
+找到的待辦任務會留在待辦匣，到任務詳情按「開始這張任務」才排入佇列（只適用 `TASK_STORE=db`，也就是 Docker 預設；
+在畫面上新增的任務一律立刻開始；重啟後仍未開始的任務會再次等待）。
+
 ### tasks.yaml 格式
 
 ```yaml
