@@ -56,6 +56,9 @@ services:
       - RUNNER_MODE=remote
       - RUNNER_URL=http://runner:8000
       - RUNNER_TOKEN_FILE=/run/runner-secret/token
+      # Demo of a rework: the Mock SWE's first file manifest does not compile, so the first run in the
+      # sandbox fails for real and goes back to SWE (only with the Mock LLM; default off).
+      - MOCK_RUN_FAIL_FIRST=${MOCK_RUN_FAIL_FIRST:-false}
     volumes:
       - runner-secret:/run/runner-secret:ro
     networks:
