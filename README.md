@@ -149,6 +149,76 @@ python scripts/anthropic_smoke.py --model claude-haiku-5-5
 
 會印出回覆的前 200 字、`stop_reason`、回應的模型、token 用量與估計花費；沒有金鑰時會說明如何設定並以狀態碼 2 結束。
 
+## 執行站（Execution station，選用）
+
+預設**關閉**，上面的 Quickstart 完全不受影響。打開後，編制裡可以多一個「執行」座位（不呼叫 LLM）：它把前面
+SWE 寫出的檔案放進**隔離的 Docker 沙盒**，真的跑建置與測試（Go：`gofmt`／`go build`／`go vet`／`go test`；
+Java：`mvn compile`／`mvn test`），把真實輸出交給 QA 判斷；沒通過就退回 SWE 重做（上限同 QA，3 次）。
+設計文件：[`specs/execution-station/`](specs/execution-station/)。
+
+### 啟用
+
+```bash
+# 加上 compose.runner.yml：多一個 runner 服務，並建置 Java 沙盒映像檔 ala-sandbox-java:21-1（第一次要幾分鐘）
+docker compose -f docker-compose.yml -f compose.runner.yml up --build
+# 或在 .env 設 COMPOSE_FILE=docker-compose.yml:compose.runner.yml
+```
+
+然後在畫面上：
+
+1. 按「**執行環境**」→ 選範本（Go 或 Java）→ 打開「啟用執行站」→ 儲存。
+2. 按「**新增 agent**」→ 工作方式選「**執行**」→ 座位排在 SWE 後面（前面至少要有一位「做事」的同事）。
+3. 派任務。桌上會看到逐指令的進度；任務詳情的「執行報告」分頁列出每個指令的結果、耗時，並連到完整報告。
+
+沒有 runner（`RUNNER_MODE=off`，預設）時，「執行」選項是停用的並說明原因，也無法啟用執行站。
+
+**不會自動偵測專案語言**：範本、映像檔都由你選。沙盒裡只有 SWE 這次輸出的檔案，**不含專案原有的程式碼**，
+也不含 `.env`、`.git/`、`agents/`。
+
+### 風險：runner 掛了 Docker socket
+
+runner 是整個專案裡**唯一**掛載 `/var/run/docker.sock` 的服務，能操作它的人就等於控制宿主機的 Docker。
+所以它刻意做得很小：沒有 LLM 程式碼、不讀 `.env`、不對外開埠、只在自己的網路（只有 backend 一起加入）、每個
+呼叫都要帶共用密鑰（首次啟動時隨機產生，放在 volume）。沙盒的參數寫死在 runner 裡，不能由專案或 agent 改：
+無網路、非 root（uid 65534）、唯讀根目錄（只有工作區與 `/tmp` 可寫，`/tmp` 可執行但上限 256 MB）、丟掉所有
+capabilities、`no-new-privileges`、記憶體 1 GB、程序數 256、工作區 20 MB；映像檔必須在允許清單內（字串完全相符）。
+**只在自己的機器使用，不要把服務暴露在公開網路。** 這是對 live-action-hud 規格「匯入的程式碼不會被執行」的
+例外：被執行的是 agent 產生的檔案，且只在上述沙盒裡。
+
+### 沒有網路時的相依套件
+
+沙盒不能下載任何東西，所以：
+
+- **Go**：只能用標準函式庫（`go.mod` 要 go 1.21 以上，`GOPROXY=off`）。
+- **Java**：只有 JDK 21、Maven 與預先放進映像檔的 `org.junit.jupiter:junit-jupiter:5.10.2`（test scope）；
+  不要指定 plugin 版本，也不要加其他相依套件。要支援更多套件，在 `runner/images/java/warmup/pom.xml` 加進暖機清單、
+  重建映像檔（改 tag）。
+- **其他語言／自備映像檔**：自己建好映像檔，把它加進 `RUNNER_IMAGE_ALLOWLIST`（逗號分隔），重啟 runner，
+  在「執行環境」選「自訂」並填指令。Go 與 Java 的映像檔已內建在允許清單。
+
+### 假 runner 模式（不需要 Docker）
+
+`RUNNER_MODE=fake` 用一個不會真的執行指令的假 runner，搭配 Mock LLM，拿來看畫面、錄 replay 和跑瀏覽器測試：
+
+```bash
+FORCE_MOCK=true RUNNER_MODE=fake FAKE_RUNNER_FAIL_FIRST=1 MOCK_RUN_FAIL_FIRST=1 MOCK_STEP_DELAY_MS=400 ...
+```
+
+- `FAKE_RUNNER_FAIL_FIRST`：假 runner 讓每張任務的第一次執行失敗一次；`MOCK_RUN_FAIL_FIRST`：Mock SWE 的第一份檔案清單是壞的，兩者一起就會看到一次退件重做。
+- `MOCK_STEP_DELAY_MS` 對假 runner 是每個指令之間的等待（讓進度看得到）；對真 runner 沒有作用。
+- `cd frontend && npm run e2e:exec`：起一個記憶體版的後端（`backend/scripts/serve_fake_exec.py`）加 Vite，用瀏覽器走完整流程（需要 `EXEC_E2E_PYTHON` 指向裝好後端依賴的 Python）。
+- replay：`?replay=recorded-exec`；重錄用 `python backend/scripts/record_exec_replay.py --out frontend/public/replay/recorded-exec.jsonl`。
+
+### 環境變數
+
+| 變數 | 預設 | 說明 |
+| --- | --- | --- |
+| `RUNNER_MODE` | `off` | `off`、`remote`（連 runner 服務；`compose.runner.yml` 已設好）、`fake` |
+| `RUNNER_URL`、`RUNNER_TOKEN_FILE` | 由 compose 設定 | `remote` 時 backend 連線的位址與密鑰檔 |
+| `RUNNER_IMAGE_ALLOWLIST` | 空 | 在內建映像檔之外額外允許的映像檔（逗號分隔） |
+| `RUNNER_MAX_WORKSPACES` | `2` | runner 同時存在的沙盒數上限 |
+| `FAKE_RUNNER_FAIL_FIRST`、`MOCK_RUN_FAIL_FIRST`、`MOCK_STEP_DELAY_MS` | 關／關／0 | 見上，只用於示範與測試 |
+
 ## 專案結構
 
 `./projects/` 以 volume mount 掛載進容器，主機與容器雙向同步。每個子資料夾即是一個
@@ -263,8 +333,8 @@ docker compose -p hud-live down -v
 - **後端**：Python 3.11 / FastAPI / Pydantic v2 / watchdog / WebSocket；流程控制用 LangGraph（`StateGraph`、`interrupt`／`Command`）；真實模型用官方 `anthropic` SDK
 - **前端**：`frontend/` 為 React＋Vite＋TypeScript；Docker 裡由 nginx-unprivileged（8080）提供 build 後的靜態檔，並反向代理 `/api`、`/ws`
 - **部署**：Docker Compose（postgres、backend、frontend 三個 service）
-- **測試**：全部離線、不呼叫真實 LLM。後端 pytest 約 1,490 個單元測試＋124 個 integration 測試（需要 Docker）；
-  前端 Vitest 502 個、Playwright 煙霧測試 50 個（`npm run e2e`，replay）＋12 個（`npm run e2e:live`，真後端）
+- **測試**：全部離線、不呼叫真實 LLM。後端 pytest 約 1,960 個測試（含 integration，需要 Docker 的部分在沒有 Docker 時跳過）＋runner 服務自己的 97 個測試；
+  前端 Vitest 547 個、Playwright 煙霧測試 51 個（`npm run e2e`，replay）＋12 個（`npm run e2e:live`，真後端）＋7 個（`npm run e2e:exec`，執行站、假 runner）
 
 ## 目前狀態與路線圖
 
@@ -293,6 +363,7 @@ docker compose -p hud-live down -v
 | 計畫 | 狀態 | 內容 |
 | --- | --- | --- |
 | [`specs/langgraph-pipeline/`](specs/langgraph-pipeline/) | 完成 | 把流程控制改寫成 LangGraph；含逐關卡的 QA 紀錄（`progress.md`） |
+| [`specs/execution-station/`](specs/execution-station/) | 實作中（`feat/execution-station`） | 在隔離 Docker 沙盒跑建置與測試的執行站（runner 服務、Go／Java 範本） |
 | [`specs/anthropic-provider/`](specs/anthropic-provider/spec.md) | 完成 | 接上 Claude API |
 | [`specs/live-action-hud/`](specs/live-action-hud/) | MVP 待驗收（`feat/live-action-hud`）；後續階段未開始 | 工廠現場畫面（React）、PostgreSQL、動態編制、模型選擇；之後是串流、匯入、多條 pipeline |
 
@@ -303,7 +374,7 @@ docker compose -p hud-live down -v
 再由 Developer 與 QA 兩個 agent 工作階段分關卡實作與覆核（定義在 `.claude/agents/`）。
 
 CI（`.github/workflows/ci.yml`，GitHub Actions）依變更路徑跑：後端兩種引擎的單元測試＋integration、前端
-typecheck／Vitest／build／離線 e2e、Docker 映像檔建置與 `docker compose config`、gitleaks、actionlint；
+typecheck／Vitest／build／離線 e2e、執行站的 `runner` job（真 Docker 沙盒）與假 runner 瀏覽器測試、Docker 映像檔建置與 `docker compose config`、gitleaks、actionlint；
 全程 `FORCE_MOCK=true`，不使用任何 API 金鑰。
 
 ## 安全注意事項
