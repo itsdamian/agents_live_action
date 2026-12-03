@@ -58,6 +58,21 @@ def docker_client():
     return c
 
 
+def remove_sandboxes(client) -> None:
+    """Remove every sandbox. They remove themselves too (auto_remove), so one may vanish between the
+    listing and the removal: that is fine, anything else Docker says is not."""
+    import docker
+
+    for c in client.containers.list(all=True, filters={"label": "ala.runner=1"}):
+        try:
+            c.remove(force=True, v=True)
+        except docker.errors.NotFound:
+            pass
+        except docker.errors.APIError as exc:
+            if "already in progress" not in str(exc):
+                raise
+
+
 @pytest.fixture
 def real_app(tmp_path, docker_client):
     app = create_app(token_path=str(tmp_path / "token"), image_allowlist=[IMAGE])
@@ -65,8 +80,7 @@ def real_app(tmp_path, docker_client):
         client.headers["Authorization"] = f"Bearer {app.state.token}"
         yield app, client
     # safety net: never leave sandboxes behind
-    for c in docker_client.containers.list(all=True, filters={"label": "ala.runner=1"}):
-        c.remove(force=True, v=True)
+    remove_sandboxes(docker_client)
 
 
 def create_ws(client, tar=None, image=IMAGE, env=None, ttl_s=60):

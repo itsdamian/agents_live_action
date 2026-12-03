@@ -87,7 +87,10 @@ def runner_service(tmp_path_factory):
         except subprocess.TimeoutExpired:
             proc.kill()
         for c in client.containers.list(all=True, filters={"label": "ala.runner=1"}):
-            c.remove(force=True, v=True)
+            try:  # sandboxes remove themselves (auto_remove): it may be gone already
+                c.remove(force=True, v=True)
+            except docker.errors.NotFound:
+                pass
 
 
 def test_create_exec_delete_roundtrip(runner_service):

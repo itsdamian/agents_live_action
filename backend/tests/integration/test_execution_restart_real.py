@@ -55,6 +55,20 @@ def _sandboxes() -> list:
     return _docker().containers.list(all=True, filters={"label": "ala.runner=1"})
 
 
+def _remove_sandboxes() -> None:
+    """Sandboxes remove themselves (auto_remove): one may be gone between listing and removal."""
+    import docker
+
+    for c in _sandboxes():
+        try:
+            c.remove(force=True, v=True)
+        except docker.errors.NotFound:
+            pass
+        except docker.errors.APIError as exc:
+            if "already in progress" not in str(exc):
+                raise
+
+
 def _running() -> list:
     """Running sandboxes. (Sandboxes remove themselves, so never ask a listed container for more:
     it may be gone by then.)"""
@@ -147,8 +161,7 @@ class World:
     def stop_all(self) -> None:
         for p in self.procs:
             p.kill()
-        for c in _sandboxes():
-            c.remove(force=True, v=True)
+        _remove_sandboxes()
 
     # -- API ---------------------------------------------------------------
 
@@ -192,8 +205,7 @@ def world(tmp_path, migrated_db_sqlalchemy_url):
         client.images.get(IMAGE)
     except Exception:  # noqa: BLE001
         client.images.pull(IMAGE)
-    for c in _sandboxes():  # someone else's leftovers would make the checks below meaningless
-        c.remove(force=True, v=True)
+    _remove_sandboxes()  # someone else's leftovers would make the checks below meaningless
     w = World(tmp_path, migrated_db_sqlalchemy_url)
     try:
         w.start_runner()
