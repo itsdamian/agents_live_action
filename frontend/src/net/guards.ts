@@ -334,6 +334,7 @@ const historyItem = obj({
   deliverable_count: int,
   runs: int,
   stale: bool,
+  run_passed: optional(nullable(bool)),
   seats: arr(seatSnapshot),
 });
 

@@ -5,6 +5,7 @@
 
 import type {
   AgentKind,
+  RunCommandSummary,
   RunnerStatus,
   AgentView,
   Approval,
@@ -150,6 +151,21 @@ export interface TaskRun {
   imported: boolean;
   seats: SeatSnapshot[];
   steps: TaskRunStep[];
+  /** One entry per pass of an execution seat, oldest first; absent in older data (execution station). */
+  executions?: RunExecution[];
+}
+
+/** `GET /tasks/{tid}` → `runs[].executions[]`: the commands of one pass, never their output. */
+export interface RunExecution {
+  station: string;
+  /** 1, 2, … within the run (a rework runs the station again). */
+  seq: number;
+  passed: boolean;
+  commands: RunCommandSummary[];
+  /** Name of the report deliverable, or null when none was written. */
+  report_path: string | null;
+  report_url?: string | null;
+  at: string;
 }
 
 /** One entry per station, ordered by the newest run's seats; `content` is capped at 20,000 chars. */
@@ -322,6 +338,8 @@ export interface HistoryItem {
   deliverable_count: number;
   runs: number;
   stale: boolean;
+  /** Whether the last execution pass of the newest run passed; null/absent when it had none. */
+  run_passed?: boolean | null;
   /** Newest run's seat snapshot (current lineup when no run yet; built-in three in file mode). */
   seats: SeatSnapshot[];
 }

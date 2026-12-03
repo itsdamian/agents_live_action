@@ -29,5 +29,8 @@
 .miniName { font-size: 10px; line-height: 1.2; text-align: center; overflow-wrap: anywhere; }
 .meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; opacity: .85; }
 .rework { font-weight: 700; }
+.exec { font-weight: 700; }
+.exec[data-passed="true"] { color: var(--good); }
+.exec[data-passed="false"] { color: var(--bad); }
 .stale { font-weight: 700; }
 .reason { font-size: 12px; overflow-wrap: anywhere; }
