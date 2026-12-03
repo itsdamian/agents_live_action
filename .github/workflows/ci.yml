@@ -6,6 +6,12 @@
 #                 the integration tests (Testcontainers starts Postgres on the runner's Docker;
 #                 CI=true turns "no Docker" into a failure instead of a skip, see
 #                 backend/tests/integration/conftest.py)
+#   runner     -> the runner service's own tests (isolation of the sandbox containers, the spike
+#                 re-run on Linux/cgroup v2) and the backend's execution tests against the real
+#                 runner, the pinned Go image and the Java sandbox image; runs only when runner/,
+#                 backend/core/execution/ or the like changed (needs Docker, no secrets)
+#   exec-e2e   -> the HUD in a real browser against the real backend with RUNNER_MODE=fake
+#                 (npm run e2e:exec); no Docker
 #   frontend   -> npm ci, typecheck, Vitest, build, offline Playwright smoke tests (replays served
 #                 by vite preview; e2e:live needs a real backend and is not run here)
 #   images     -> build the backend and frontend images (never pushed), `docker compose config`
@@ -42,6 +48,7 @@ jobs:
       backend: ${{ steps.diff.outputs.backend }}
       frontend: ${{ steps.diff.outputs.frontend }}
       infra: ${{ steps.diff.outputs.infra }}
+      runner: ${{ steps.diff.outputs.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +63,7 @@ jobs:
         run: |
           # Pushes to main/dev and manual runs have no reliable base: run everything.
           if [[ "$EVENT" != pull_request ]]; then
-            { echo "backend=true"; echo "frontend=true"; echo "infra=true"; } >> "$GITHUB_OUTPUT"
+            { echo "backend=true"; echo "frontend=true"; echo "infra=true"; echo "runner=true"; } >> "$GITHUB_OUTPUT"
             echo "$EVENT: run everything"; exit 0
           fi
           files="$(git diff --name-only "$PR_BASE...$PR_HEAD")"
@@ -65,6 +72,9 @@ jobs:
           # infra: compose files, Dockerfiles, nginx config, workflows, gitleaks config.
           infra=$(has '^(docker-compose\.yml|compose\.[^/]*\.ya?ml|\.github/|\.gitleaks\.toml$)|(^|/)Dockerfile$|^frontend/nginx\.conf$')
           frontend=$(has '^frontend/')
+          # runner: the runner service, the execution package and what drives it, the compose file
+          # that adds it, and the workflow itself.
+          runner=$(has '^(runner/|backend/core/execution/|backend/agents/run_agent\.py|backend/api/execution\.py|backend/tests/integration/test_(runner_client|execution_e2e|java_template)_real\.py|compose\.runner\.yml|\.github/)')
           # backend: everything else that is not docs or specs (the backend tests also read
           # projects/, .gitignore, .env.example and the compose files).
           backend=$(grep -vE '^(frontend/|specs/)|\.md$' <<<"$files" | grep -c . || true)
@@ -72,6 +82,7 @@ jobs:
             echo "backend=$([[ "$backend" -gt 0 ]] && echo true || echo false)"
             echo "frontend=$([[ "$frontend" -gt 0 ]] && echo true || echo false)"
             echo "infra=$([[ "$infra" -gt 0 ]] && echo true || echo false)"
+            echo "runner=$([[ "$runner" -gt 0 ]] && echo true || echo false)"
           } | tee -a "$GITHUB_OUTPUT"
 
   backend:
@@ -101,8 +112,45 @@ jobs:
         env:
           PIPELINE_ENGINE: legacy
         run: pytest -m "not integration" -q
+      # The execution tests (real runner + sandbox containers) run in the runner job.
       - name: Integration tests (Testcontainers Postgres)
-        run: pytest -m integration -q
+        run: pytest -m "integration and not execution" -q
+
+  runner:
+    name: runner
+    needs: changes
+    if: needs.changes.outputs.runner == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            runner/requirements-dev.txt
+            backend/requirements.txt
+      - run: pip install -r runner/requirements-dev.txt -r backend/requirements.txt
+      # The runner's own suite: API, auth, and the isolation of real sandbox containers (network
+      # none, uid 65534, read-only root, caps dropped, limits, cleanup). CI=true (set by GitHub)
+      # turns "no Docker" into a failure. This is also the Linux / cgroup v2 run that the macOS
+      # development machine cannot give.
+      - name: Runner tests
+        working-directory: runner
+        run: pytest -q
+      - name: Docker spike re-run (plan E7 assumptions on Linux)
+        working-directory: runner/spike
+        run: python spike_docker.py
+      # Real runner subprocess + real sandboxes: alpine for the client, the pinned golang image
+      # (pulled by the test) and the Java image (built by the test from runner/images/java).
+      - name: Execution tests against the real runner (Go and Java)
+        working-directory: backend
+        run: pytest -m "integration and execution" -q
+      - name: No sandbox container is left behind
+        run: test -z "$(docker ps -a -q --filter label=ala.runner=1)"
 
   frontend:
     name: frontend
@@ -141,10 +189,51 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  exec-e2e:
+    name: exec-e2e
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.runner == 'true' || needs.changes.outputs.backend == 'true' || needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r backend/requirements.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      # backend/scripts/serve_fake_exec.py (in-memory, RUNNER_MODE=fake, Mock LLM) + the Vite dev
+      # server: no Docker, no database, no API key.
+      - name: Browser test of the execution station (fake runner)
+        working-directory: frontend
+        env:
+          EXEC_E2E_PYTHON: python
+        run: npm run e2e:exec
+      - name: Keep the Playwright traces of failed tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-exec-test-results
+          path: frontend/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
   images:
     name: images
     needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true' || needs.changes.outputs.infra == 'true'
+    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true' || needs.changes.outputs.infra == 'true' || needs.changes.outputs.runner == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -155,10 +244,15 @@ jobs:
         run: |
           docker compose config --quiet
           docker compose -f docker-compose.yml -f compose.expose-backend.yml config --quiet
+          docker compose -f docker-compose.yml -f compose.runner.yml config --quiet
       - name: Build the backend image (not pushed)
         run: docker build -t ala-backend:ci backend
       - name: Build the frontend image (not pushed)
         run: docker build -t ala-frontend:ci frontend
+      - name: Build the runner image (not pushed)
+        run: docker build -t ala-runner:ci runner
+      - name: Build the Java sandbox image (not pushed; tag as in compose.runner.yml)
+        run: docker build -t ala-sandbox-java:21-1 runner/images/java
 
   secrets:
     name: secrets
@@ -190,7 +284,7 @@ jobs:
   # `changes` filter skips never report a status. Skipped is fine; failure or cancelled is not.
   ci-ok:
     name: ci-ok
-    needs: [changes, backend, frontend, images, secrets, actionlint]
+    needs: [changes, backend, runner, exec-e2e, frontend, images, secrets, actionlint]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
