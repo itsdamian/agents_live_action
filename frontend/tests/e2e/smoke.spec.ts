@@ -505,6 +505,27 @@ test("recorded-mvp (real backend) plays to the end: clean console, both tasks do
   expect(problems).toEqual([]);
 });
 
+test("recorded-exec (fake runner) plays to the end: sandbox badge, per-command progress, one rework, clean console", async ({ page }) => {
+  const problems: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error" || m.type() === "warning") problems.push(`${m.type()}: ${m.text()}`);
+  });
+  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+  await page.setViewportSize(DESKTOP);
+  await page.goto("/?replay=recorded-exec&speed=2"); // 21 s recorded → about 10 s
+  const runner = page.locator('[data-desk="runner"]');
+  await expect(runner).toBeVisible();
+  await expect(runner.locator("[data-model]")).toHaveText("沙盒");
+  await expect(runner.locator("svg[data-look='visor']")).toBeVisible();
+  // The bubble types its text out, so the status line (instant) is what a poll can rely on; the
+  // command texts themselves are checked in reducer.test.ts and in tests/exec.
+  await expect(runner).toHaveAttribute("aria-label", "執行：沙盒執行中", { timeout: 15_000 });
+  await expect(page.getByTestId("stat-reworks")).toHaveText("1", { timeout: 15_000 });
+  await expect(page.getByTestId("stat-completed")).toHaveText("1", { timeout: 15_000 });
+  await expect(page.locator('[data-desk][data-state="idle"]')).toHaveCount(4, { timeout: 5_000 });
+  expect(problems).toEqual([]);
+});
+
 test("the harness keeps /api and /ws away from any real backend", async ({ browser }) => {
   // `vite preview` proxies /api and /ws to localhost:8001; a backend running there must not answer.
   const context = await browser.newContext();

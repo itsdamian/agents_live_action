@@ -1,0 +1,7 @@
+tests/
+spike/
+images/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env*

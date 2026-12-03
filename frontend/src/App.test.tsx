@@ -35,6 +35,16 @@ describe("App", () => {
     expect(screen.queryByRole("form", { name: "新同事報到" })).toBeNull();
   });
 
+  it("執行環境 toggles the execution panel", async () => {
+    renderWith(<App />, ready(), { api: stubApi(), projectId: "demo" });
+    const button = screen.getByRole("button", { name: "執行環境" });
+    await userEvent.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByRole("form", { name: "執行環境" })).toBeInTheDocument();
+    await userEvent.click(button);
+    expect(screen.queryByRole("form", { name: "執行環境" })).toBeNull();
+  });
+
   it("the × on a desk sends the lineup without that agent (PUT /pipelines/main)", async () => {
     const api = stubApi({ putPipeline: vi.fn().mockResolvedValue({ pipeline: {}, effective: "now" }) });
     renderWith(<App />, ready(), { api, projectId: "demo" });

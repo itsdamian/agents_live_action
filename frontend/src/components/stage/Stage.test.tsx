@@ -161,8 +161,73 @@ describe("model badge (D21)", () => {
   });
 });
 
+describe("execution desk (kind run)", () => {
+  const sandbox = agent("runner", {
+    display_name: "Runner", duty: "跑建置與測試", kind: "run", look: "visor", builtin: false,
+    effective_llm: { provider: "sandbox", model: "golang:1.27-bookworm", source: "execution", mock_reason: null },
+  });
+  const phase = (state: FactoryState, text: string, ph: "intake" | "exec" | "verdict" = "exec", passed: boolean | null = null, step = 2, now = 5) =>
+    apply(state, "agent:phase", { task_id: "t1", station: "runner", step, of: 3, phase: ph, text, passed, rework_target: null }, now);
+  const start = () =>
+    apply(lineup(["pm", "swe", "runner", "qa"], [sandbox]), "station:update", { station: "runner", status: "working", task: summary() }, 1);
+
+  it("wears a 沙盒 badge with the image in its title instead of a model name", () => {
+    const { container } = renderStage(lineup(["pm", "swe", "runner", "qa"], [sandbox]));
+    const badge = deskEl(container, "runner").querySelector<HTMLElement>("[data-model]")!;
+    expect(badge).toHaveTextContent("沙盒");
+    expect(badge).toHaveAttribute("title", "在沙盒裡執行（映像檔 golang:1.27-bookworm）");
+    expect(badge).toHaveAccessibleName("執行環境：沙盒（golang:1.27-bookworm）");
+    expect(badge).not.toHaveAttribute("data-hint");
+    expect(deskEl(container, "runner").querySelector("svg")).toHaveAttribute("data-look", "visor");
+  });
+
+  it("shows each command's progress in the bubble and 沙盒執行中 on the status line", () => {
+    let s = start();
+    s = phase(s, "收到 3 個檔案", "intake", null, 1, 2);
+    s = phase(s, "準備沙盒…", "exec", null, 2, 3);
+    s = phase(s, "執行 `gofmt -l .`（1/4）", "exec", null, 2, 4);
+    const { container, rerender } = renderStage(s);
+    const d = deskEl(container, "runner");
+    expect(within(d).getByText("執行 `gofmt -l .`（1/4）")).toBeInTheDocument();
+    expect(within(d).getByText("沙盒執行中")).toBeInTheDocument();
+    expect(d).toHaveAccessibleName("Runner：沙盒執行中");
+    s = phase(s, "執行 `go test ./...`（4/4）", "exec", null, 2, 6);
+    rerender(<StaticFactoryProvider state={s}><Stage /></StaticFactoryProvider>);
+    expect(within(deskEl(container, "runner")).getByText("執行 `go test ./...`（4/4）")).toBeInTheDocument();
+  });
+
+  it("goes back to 工作中 once the command loop is over (the verdict is not an exec phase)", () => {
+    let s = phase(start(), "執行 `go test ./...`（4/4）", "exec", null, 2, 3);
+    s = phase(s, "檢查通過", "verdict", true, 3, 4);
+    const { container } = renderStage(s);
+    const d = deskEl(container, "runner");
+    expect(within(d).queryByText("沙盒執行中")).toBeNull();
+    expect(within(d).getByText("檢查通過")).toBeInTheDocument();
+  });
+
+  it("verdict 通過: the desk finishes and cheers when the task completes, like a check seat", () => {
+    let s = phase(start(), "檢查通過", "verdict", true, 3, 3);
+    s = apply(s, "station:update", { station: "runner", status: "done", task: summary(), success: true, error: null, execution_time: 1 }, 4);
+    const { container } = renderStage(s);
+    expect(deskEl(container, "runner").dataset.state).toBe("idle");
+    s = apply(s, "task:completed", { task: summary("t1", "done"), done_count: 1, deliverables: [] }, 5);
+    const { container: after } = renderStage(s);
+    expect(deskEl(after, "runner").dataset.state).toBe("cheer");
+  });
+
+  it("verdict 退件: the maker that is sent back sits in 被退件了 and the runner shows the target", () => {
+    let s = phase(start(), "退件 → SWE", "verdict", false, 3, 3);
+    s = apply(s, "station:update", { station: "runner", status: "done", task: summary(), success: true, error: null, execution_time: 1 }, 4);
+    s = apply(s, "station:update", { station: "swe", status: "rework", task: summary("t1", "in_progress", 1) }, 5);
+    const { container } = renderStage(s);
+    expect(deskEl(container, "swe").dataset.state).toBe("reject");
+    expect(within(deskEl(container, "swe")).getByText("被退件了")).toBeInTheDocument();
+    expect(deskEl(container, "runner").dataset.state).not.toBe("cheer");
+  });
+});
+
 describe("Avatar", () => {
-  it("renders six distinct looks", () => {
+  it("renders seven distinct looks", () => {
     const html = LOOKS.map((look: Look) => {
       const { container, unmount } = render(<Avatar look={look} color="#FFC83D" state="idle" />);
       const svg = container.querySelector("svg")!;
@@ -172,8 +237,8 @@ describe("Avatar", () => {
       unmount();
       return out;
     });
-    expect(LOOKS).toHaveLength(6);
-    expect(new Set(html).size).toBe(6);
+    expect(LOOKS).toHaveLength(7);
+    expect(new Set(html).size).toBe(7);
   });
 
   it("uses the agent colour for the body, screen and arms", () => {

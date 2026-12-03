@@ -88,3 +88,16 @@ describe("insertSeat / deriveAgentId", () => {
     expect(deriveAgentId("x", [])).toBe("agent-01"); // one character is too short
   });
 });
+
+describe("execution seat (kind run)", () => {
+  it("needs no prompt, but must sit behind a make seat", () => {
+    expect(errorsOf({ kind: "run", prompt: "", after: "swe" })).toEqual({});
+    expect(errorsOf({ kind: "run", prompt: "", after: "" }).after).toContain("做事");
+    expect(errorsOf({ kind: "run", prompt: "", after: "" }).prompt).toBeUndefined();
+  });
+  it("a lineup may not put the run seat before every make seat", () => {
+    const roster = Object.fromEntries([...agents, agent("sandbox", { kind: "run", look: "visor", builtin: false })].map((a) => [a.id, a]));
+    expect(validateSeats(["pm", "sandbox", "qa"], roster)).toBeNull();
+    expect(validateSeats(["sandbox", "pm", "qa"], roster)).toContain("執行站前面");
+  });
+});

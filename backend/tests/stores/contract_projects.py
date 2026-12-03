@@ -174,6 +174,24 @@ class ProjectRepositoryContract:
 
         self.run(scenario())
 
+    def test_set_execution_changes_only_the_execution_setting(self, repos):
+        projects, _, _ = repos
+        execution = {"enabled": True, "image": "img", "commands": [{"argv": ["go", "test"]}]}
+
+        async def scenario():
+            assert await projects.set_execution("p", execution) is False  # no project row
+            assert await projects.get_settings("p") is None
+            await projects.create_from_migration("p", settings={"llm": "mock", "migration_notes": [{"a": 1}]}, tasks=[])
+            assert await projects.set_execution("p", execution) is True
+            settings = await projects.get_settings("p")
+            assert settings == {"llm": "mock", "migration_notes": [{"a": 1}], "execution": execution}
+            execution["image"] = "changed outside"  # the store keeps its own copy
+            assert (await projects.get_settings("p"))["execution"]["image"] == "img"
+            await projects.set_llm("p", "mock")  # the other writer keeps the execution key
+            assert "execution" in await projects.get_settings("p")
+
+        self.run(scenario())
+
     def test_an_empty_project_is_still_marked_as_migrated(self, repos):
         projects, tasks, _ = repos
 

@@ -28,11 +28,18 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from config import _is_set, get_mock_step_delay_ms, is_force_mock, is_mock_check_fail_first
+from config import (
+    _is_set,
+    get_mock_step_delay_ms,
+    is_force_mock,
+    is_mock_check_fail_first,
+    is_mock_run_fail_first,
+)
 from core.usage_tracker import estimate_tokens
 from models.agent import AgentConfig
 
@@ -43,6 +50,8 @@ logger = logging.getLogger(__name__)
 MOCK_MODE_MARKER = "[MOCK MODE]"
 # The section a custom agent's prompt has once its work was sent back (agents/custom_agent.py).
 MOCK_REWORK_MARKER = "[退件意見]"
+# Appears in a make/SWE system prompt when the lineup has a run seat (agents/base_agent.py).
+FILE_MANIFEST_MARKER_PREFIX = "[[FILE_MANIFEST template="
 
 
 @dataclass(frozen=True)
@@ -167,7 +176,9 @@ class MockLLMClient(LLMClient):
         return True
 
     def call(self, prompt: str, system_prompt: str | None = None) -> str:
-        body = self._render_body(prompt)
+        body = self._manifest_body(prompt, system_prompt)
+        if body is None:
+            body = self._render_body(prompt)
         response = f"{MOCK_MODE_MARKER} {body}"
         # Estimate token usage so cost tracking works end-to-end in mock mode
         # (mock pricing is $0, but token counts remain meaningful for the UI).
@@ -183,6 +194,29 @@ class MockLLMClient(LLMClient):
         if delay_ms:
             time.sleep(delay_ms / 1000)
         return response
+
+    def _manifest_body(self, prompt: str, system_prompt: str | None) -> str | None:
+        """The file manifest a Mock make/SWE hands to the sandbox (execution-station plan E9).
+
+        Only when the system prompt carries the manifest marker, i.e. the lineup has a run seat;
+        every other prompt is answered exactly as before. With ``MOCK_RUN_FAIL_FIRST`` the first
+        manifest (a prompt without rework feedback) does not compile.
+        """
+
+        if not system_prompt or FILE_MANIFEST_MARKER_PREFIX not in system_prompt:
+            return None
+        if self._role_key() not in ("swe", "make"):
+            return None
+        match = re.search(re.escape(FILE_MANIFEST_MARKER_PREFIX) + r"(\w+)\]\]", system_prompt)
+        if match is None:
+            return None
+        from core.execution.templates import mock_manifest
+
+        first_try = "REWORK" not in prompt and MOCK_REWORK_MARKER not in prompt
+        manifest = mock_manifest(match.group(1), broken=is_mock_run_fail_first() and first_try)
+        if manifest is None:
+            return None
+        return "SWE implementation (file manifest)\n" + manifest
 
     def _role_key(self) -> str:
         """Normalize role/name into one of the known pipeline role keys."""

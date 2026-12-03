@@ -1,7 +1,7 @@
 """SQLAlchemy 2 declarative models for the HUD's database (plan section 4.1, FROZEN).
 
 Tables of phase 1a: projects, tasks, task_runs, task_run_steps, usage_records, agents,
-pipelines. Later phases add imports, staffing_proposals and gate_decisions through new
+pipelines. The execution station adds task_run_executions (revision 0002). Later phases add imports, staffing_proposals and gate_decisions through new
 Alembic revisions. LangGraph's checkpointer creates and migrates its own tables
 (``AsyncPostgresSaver.setup()``); they are not modelled here and Alembic ignores them
 (see ``db.migration_filters``).
@@ -15,7 +15,7 @@ Conventions
   PostgreSQL enum type).
 * There are deliberately no foreign keys to ``projects``: a project row marks "this
   project has been migrated/imported" (plan D3 (3)), so inserting a task must never
-  create it implicitly. ``task_run_steps.run_id`` does have one.
+  create it implicitly. ``task_run_steps.run_id`` and ``task_run_executions.run_id`` do have one.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ APPROVALS = ("none", "after_swe", "after_qa")
 TASK_SOURCES = ("yaml", "todo", "api")
 RUN_OUTCOMES = ("done", "failed")
 STEP_KINDS = ("station", "rework", "gate")
-AGENT_KINDS = ("make", "check")
+AGENT_KINDS = ("make", "check", "run")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -149,6 +149,29 @@ class TaskRunStep(Base):
     station: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str | None] = mapped_column(Text, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TaskRunExecution(Base):
+    """One pass of an execution station ("run" seat) in a task run (execution-station plan E10).
+
+    ``seq`` counts the passes of that station within the run (1, 2, ... after each rework);
+    ``commands`` holds one entry per command (argv, exit code, duration, flags) but never the
+    output, which lives in the report deliverable named by ``report_path``.
+    """
+
+    __tablename__ = "task_run_executions"
+    __table_args__ = (UniqueConstraint("run_id", "station", "seq"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("task_runs.id", ondelete="CASCADE")
+    )
+    seq: Mapped[int] = mapped_column(Integer)
+    station: Mapped[str] = mapped_column(Text)
+    passed: Mapped[bool] = mapped_column(Boolean)
+    commands: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
+    report_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     at: Mapped[datetime] = mapped_column(DateTime)
 
 

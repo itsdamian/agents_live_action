@@ -1,0 +1,77 @@
+# Turns on the execution station: adds the runner service, the only component that can
+# control Docker, and points the backend at it.
+#
+#   docker compose -f docker-compose.yml -f compose.runner.yml up --build
+#
+# or put COMPOSE_FILE=docker-compose.yml:compose.runner.yml in .env.
+# Deliberately NOT named docker-compose.override.yml: that name is loaded automatically,
+# which would hand a service the Docker socket by default.
+#
+# WARNING: the runner mounts the host's Docker socket, so anyone who can make the runner
+# misbehave has control of your Docker daemon. It is kept small and separate for that
+# reason: no LLM code, no .env, no published ports, a shared secret on every call, and
+# its own network that only the backend shares (README, "Execution station").
+services:
+  # Builds the Java sandbox image (JDK 21 + Maven with a pre-filled local repository) and exits;
+  # the runner starts only after it, so the image exists locally.
+  sandbox-java:
+    build: ./runner/images/java
+    image: ala-sandbox-java:21-1
+    command: ["true"]
+    restart: "no"
+
+  runner:
+    build: ./runner
+    depends_on:
+      sandbox-java:
+        condition: service_completed_successfully
+    volumes:
+      # The only place in this project that mounts the Docker socket.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The runner writes a random token here on first start; the backend reads it.
+      - runner-secret:/run/runner-secret
+    environment:
+      # Comma-separated sandbox images the runner may start (default: filled in by the
+      # execution templates).
+      - RUNNER_IMAGE_ALLOWLIST=${RUNNER_IMAGE_ALLOWLIST:-}
+      - RUNNER_MAX_WORKSPACES=${RUNNER_MAX_WORKSPACES:-2}
+    # No "ports": the API is reachable from the compose network only.
+    networks:
+      - runner-net
+    healthcheck:
+      # Needs the token and a reachable Docker daemon.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request as u;t=open('/run/runner-secret/token').read().strip();r=u.urlopen(u.Request('http://127.0.0.1:8000/health',headers={'Authorization':'Bearer '+t}),timeout=3);assert json.load(r)['docker']"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
+  backend:
+    environment:
+      - RUNNER_MODE=remote
+      - RUNNER_URL=http://runner:8000
+      - RUNNER_TOKEN_FILE=/run/runner-secret/token
+      # Demo of a rework: the Mock SWE's first file manifest does not compile, so the first run in the
+      # sandbox fails for real and goes back to SWE (only with the Mock LLM; default off).
+      - MOCK_RUN_FAIL_FIRST=${MOCK_RUN_FAIL_FIRST:-false}
+    volumes:
+      - runner-secret:/run/runner-secret:ro
+    networks:
+      - default
+      - runner-net
+    depends_on:
+      runner:
+        condition: service_healthy
+
+volumes:
+  runner-secret:
+
+networks:
+  # Shared by the backend and the runner only, so a compromised runner cannot reach
+  # Postgres or the frontend.
+  runner-net:

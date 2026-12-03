@@ -20,8 +20,11 @@ from dataclasses import dataclass
 
 from core.llm_client import ANTHROPIC_MODELS
 
-KINDS = ("make", "check")
-LOOKS = ("cap", "glasses", "headset", "bow", "antenna", "beret")
+# make: writes something; check: judges what is upstream; run: no LLM, runs the project's
+# build/test commands in a sandbox (execution-station spec, R1) and reports what happened.
+KINDS = ("make", "check", "run")
+LOOKS = ("cap", "glasses", "headset", "bow", "antenna", "beret", "visor")
+KIND_HINT = "kind 只能是 make、check 或 run"
 
 # Lower-case letter first, then 1-23 of [a-z0-9-]. ``\Z`` (not ``$``): no trailing newline.
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,23}\Z")
@@ -47,7 +50,7 @@ DEFAULT_PIPELINE_NAME = "主線"
 @dataclass(frozen=True)
 class Seat:
     id: str
-    kind: str  # "make" | "check"
+    kind: str  # "make" | "check" | "run"
     builtin: bool
     display_name: str
     duty: str
@@ -166,9 +169,14 @@ def validate_agent_fields(
         name_errors = [_error("display_name", "名字不能含控制字元或格式字元")]
     errors += name_errors
     errors += _text_errors("duty", "職責", duty, DUTY_MAX)
-    errors += _text_errors("prompt", "prompt ", prompt, PROMPT_MAX)
+    if kind == "run":
+        # The execution station never calls an LLM, so there is no prompt to write.
+        if isinstance(prompt, str) and prompt.strip() or (prompt is not None and not isinstance(prompt, str)):
+            errors.append(_error("prompt", "執行站（run）不呼叫 LLM，不需要 prompt"))
+    else:
+        errors += _text_errors("prompt", "prompt ", prompt, PROMPT_MAX)
     if kind not in KINDS:
-        errors.append(_error("kind", "kind 只能是 make 或 check"))
+        errors.append(_error("kind", KIND_HINT))
     if look not in LOOKS:
         errors.append(_error("look", f"造型只能是 {'、'.join(LOOKS)} 其中之一"))
     return errors
@@ -209,6 +217,14 @@ def validate_lineup(seat_ids: Sequence[str], roster: Mapping[str, object]) -> li
         errors.append(_error("seats", "至少要有一個 make 型的座位"))
     if seat_ids and seat_ids[0] in roster and _kind_of(roster[seat_ids[0]]) == "check":
         errors.append(_error("seats", "第一席不能是 check 型（它沒有東西可以檢查）"))
+    # An execution station runs what a make seat wrote, so one has to come before it.
+    seen_make = False
+    for seat_id in seat_ids:
+        kind = _kind_of(roster[seat_id]) if seat_id in roster else None
+        if kind == "make":
+            seen_make = True
+        elif kind == "run" and not seen_make:
+            errors.append(_error("seats", f"「{seat_id}」是執行站（run），前方至少要有一個 make 型的座位"))
     return errors
 
 
@@ -233,9 +249,31 @@ def lineup_errors(lineup: Lineup) -> list[dict]:
             continue
         errors += validate_agent_id(seat.id)
         if seat.kind not in KINDS:
-            errors.append(_error("kind", "kind 只能是 make 或 check"))
+            errors.append(_error("kind", KIND_HINT))
     errors += validate_lineup(lineup.ids, {seat.id: seat for seat in lineup.seats})
     return errors
+
+
+def validate_llm_for_kind(kind: str, llm) -> list[dict]:
+    """An execution station (``run``) calls no LLM, so its ``llm`` has to stay empty."""
+
+    if kind == "run" and llm is not None:
+        return [_error("llm", "執行站（run）不呼叫 LLM，llm 必須是空的")]
+    return []
+
+
+def short_image_name(image: str | None) -> str:
+    """``ghcr.io/x/golang:1.27-bookworm@sha256:...`` -> ``golang:1.27-bookworm`` (for badges)."""
+
+    if not image:
+        return "(未設定)"
+    return image.split("@", 1)[0].rsplit("/", 1)[-1]
+
+
+def sandbox_effective_llm(image: str | None) -> dict:
+    """``AgentView.effective_llm`` of an execution seat (plan E1): the sandbox, not a model."""
+
+    return {"provider": "sandbox", "model": short_image_name(image), "source": "execution", "mock_reason": None}
 
 
 def validate_llm_choice(value, *, allow_null: bool = True) -> list[dict]:
@@ -265,3 +303,22 @@ def validate_llm_choice(value, *, allow_null: bool = True) -> list[dict]:
     if value.get("model") not in ANTHROPIC_MODELS:
         return [_error("llm", f"model 只能是 {'、'.join(ANTHROPIC_MODELS)} 其中之一")]
     return []
+
+
+def execution_mode_for(lineup: Lineup, seat_id: str, template: str | None) -> tuple[str, str] | None:
+    """The prompt mode of a seat in a lineup with a run seat (execution-station plan E6).
+
+    ``("manifest", template)`` for a make seat with a run seat after it, ``("report", template)``
+    for a check seat with a run seat in front of it, else ``None`` (the text-only note stays).
+    """
+
+    kinds = [seat.kind for seat in lineup.seats]
+    if "run" not in kinds or template is None:
+        return None
+    index = lineup.index(seat_id)
+    kind = kinds[index]
+    if kind == "make" and "run" in kinds[index + 1:]:
+        return ("manifest", template)
+    if kind == "check" and "run" in kinds[:index]:
+        return ("report", template)
+    return None

@@ -23,7 +23,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 import config
-from api import agents, history, projects, tasks, websocket
+from api import agents, execution, history, projects, tasks, websocket
 from core.runtime import FactoryRuntime
 
 logging.basicConfig(
@@ -73,6 +73,7 @@ def create_app(projects_dir: str | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(history.router)
     app.include_router(agents.router)
+    app.include_router(execution.router)
     app.include_router(websocket.router)
 
     @app.get("/api/health")
@@ -84,6 +85,7 @@ def create_app(projects_dir: str | None = None) -> FastAPI:
             "mock_mode": config.is_mock_mode(),
             "force_mock": config.is_force_mock(),
             "providers": [p.name for p in config.get_configured_providers()],
+            "runner": app.state.runtime.runner_status(),
         }
 
     return app

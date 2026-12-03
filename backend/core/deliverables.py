@@ -322,6 +322,8 @@ def read_agent_outputs(
     outputs: list[dict] = []
     for seat in seats:
         found = latest.get(builtin.get(seat["id"], seat["id"]))
+        if found is None and seat.get("kind") == "run":
+            found = latest.get(f"{seat['id']}_report")  # an execution seat's report (NN_<seat>_report.md)
         if found is None:
             continue
         content = found[1].read_text(encoding="utf-8")

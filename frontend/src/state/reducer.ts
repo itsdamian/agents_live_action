@@ -13,6 +13,7 @@ import type {
   HistoryCounts,
   LlmChoice,
   LlmInfo,
+  RunnerStatus,
   PipelineView,
   ServerEvent,
   Snapshot,
@@ -94,6 +95,8 @@ export interface FactoryState {
   engine: string | null;
   taskStore: "file" | "db" | null;
   llm: LlmInfo | null;
+  /** Whether this server can run execution seats; null for a recording that predates them. */
+  runner: RunnerStatus | null;
   agents: Record<string, AgentView>;
   pipelines: PipelineView[];
   pendingPipelines: Record<string, PendingPipeline>;
@@ -129,6 +132,7 @@ export function initialState(projectId: string | null = null): FactoryState {
     engine: null,
     taskStore: null,
     llm: null,
+    runner: null,
     agents: {},
     pipelines: [],
     pendingPipelines: {},
@@ -277,6 +281,7 @@ function applySnapshot(prev: FactoryState, snap: Snapshot, now: number): Factory
     engine: snap.engine,
     taskStore: snap.task_store,
     llm: snap.llm,
+    runner: snap.runner ?? null,
     agents: mergeAgents({}, snap.agents),
     pipelines: snap.pipelines.map((p) => ({ ...p })),
     queueSize: snap.pipeline.queue_size,
@@ -528,6 +533,11 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       const d = action.data;
       return setDesk(state, d.station, { type: "phase", taskId: d.task_id, phase: d.phase, text: d.text, last: d.step >= d.of }, now);
     }
+
+    case "run:executed":
+      // The pass's outcome reaches the views through the verdict phase and the history; nothing
+      // to keep here (the execution report is read from the task detail).
+      return state;
 
     case "agent:token":
       // Stage 2: tokens go to the liveText store, not the reducer.

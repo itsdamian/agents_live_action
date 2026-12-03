@@ -1,7 +1,10 @@
-.bench { padding-bottom: 12px; }
-.list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-.name { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-display); }
-.badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--floor); color: var(--ink-soft); border: 1px solid var(--line); }
-.duty { color: var(--ink-soft); font-size: 13px; flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }
-.buttons { display: inline-flex; gap: 8px; flex-wrap: wrap; }
+.bench { padding-bottom: var(--sp-4); }
+.list { list-style: none; margin: var(--sp-3) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.item {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--sp-3); padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md);
+}
+.name { display: inline-flex; align-items: center; gap: 8px; font-family: var(--font-display); font-weight: 700; font-size: var(--fs-md); }
+.badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--floor); color: var(--ink-soft); border: 1px solid var(--line); }
+.duty { color: var(--ink-soft); font-size: var(--fs-sm); flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }
+.buttons { display: inline-flex; gap: var(--sp-2); flex-wrap: wrap; }

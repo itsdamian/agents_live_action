@@ -262,3 +262,27 @@ describe("errors, refresh, replay", () => {
     expect(screen.getAllByText("資安把關（已離開）").length).toBeGreaterThan(0);
   });
 });
+
+describe("執行 ✓/✗ tag", () => {
+  const cards = async (items: HistoryItem[]) => {
+    mount(stubApi({ history: vi.fn().mockResolvedValue(respond(items)) }));
+    await screen.findByText("任務 1");
+  };
+  const card = (n: number) => document.querySelector<HTMLElement>(`[data-task="task-00${n}"]`)!;
+
+  it("marks a note whose last execution passed, and one whose last execution did not", async () => {
+    await cards([item(1, { run_passed: true }), item(2, { run_passed: false, status: "failed", outcome: "failed" })]);
+    const ok = within(card(1)).getByText(/^執行/);
+    expect(ok).toHaveAttribute("data-passed", "true");
+    expect(ok).toHaveTextContent("執行 ✓通過");
+    const bad = within(card(2)).getByText(/^執行/);
+    expect(bad).toHaveAttribute("data-passed", "false");
+    expect(bad).toHaveTextContent("執行 ✗沒通過");
+  });
+
+  it("shows nothing for a note that never ran (null, or absent in older data)", async () => {
+    await cards([item(1, { run_passed: null }), item(2)]);
+    expect(within(card(1)).queryByText(/^執行/)).toBeNull();
+    expect(within(card(2)).queryByText(/^執行/)).toBeNull();
+  });
+});

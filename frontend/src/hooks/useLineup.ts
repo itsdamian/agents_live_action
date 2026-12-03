@@ -107,10 +107,11 @@ export function useLineup() {
           const res = await env.api.createAgent(project, {
             display_name: input.displayName,
             duty: input.duty,
-            prompt: input.prompt,
+            // An execution seat has no prompt (the server refuses one).
+            ...(input.kind === "run" ? {} : { prompt: input.prompt }),
             kind: input.kind,
             look: input.look,
-            llm: input.llm,
+            llm: input.kind === "run" ? null : input.llm,
             after: input.after,
           });
           result = { ok: true, effective: res.effective };

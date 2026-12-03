@@ -132,6 +132,12 @@ function NoteCard({ item, onOpen }: { item: HistoryItem; onOpen: () => void }) {
         </span>
       )}
       <span className={styles.meta}>
+        {item.run_passed != null && (
+          <span className={styles.exec} data-passed={item.run_passed} title={item.run_passed ? "最後一次執行：通過" : "最後一次執行：沒通過"}>
+            執行 <span aria-hidden="true">{item.run_passed ? "✓" : "✗"}</span>
+            <span className={ui.srOnly}>{item.run_passed ? "通過" : "沒通過"}</span>
+          </span>
+        )}
         {item.rework_count > 0 && <span className={styles.rework}>重做 {item.rework_count}</span>}
         {item.cost_usd !== null && item.cost_usd > 0 && <span>{formatCost(item.cost_usd)}</span>}
         {item.finished_at && <span>{formatTime(item.finished_at)}</span>}

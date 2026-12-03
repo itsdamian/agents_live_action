@@ -156,6 +156,11 @@ async def _item(task, status, stale, run, runs, *, run_repo, project_path, curre
                 if s.kind == "station" and s.status in _PATH_STEP_STATUSES]
     else:
         path = []
+    # The verdict of the run's latest execution pass; null when it had none (no run seat, file mode).
+    run_passed = None
+    if run_repo is not None and run is not None:
+        executions = await run_repo.list_executions(run.id)
+        run_passed = executions[-1].passed if executions else None
     seated = {s["id"] for s in seats}
     deliverable_count = len(await asyncio.to_thread(list_deliverables, project_path, task.id))
     # A finished run has the final count; while a run is open the task's own count is current.
@@ -177,6 +182,7 @@ async def _item(task, status, stale, run, runs, *, run_repo, project_path, curre
         "runs": runs,
         "stale": stale,
         "seats": seats,
+        "run_passed": run_passed,
     }
 
 
@@ -200,6 +206,7 @@ async def task_runs_view(run_repo: RunRepository | None, project_id: str, task_i
     view = []
     for run in await run_repo.list_runs(project_id, task_id):
         steps = await run_repo.list_steps(run.id)
+        executions = await run_repo.list_executions(run.id)
         view.append(
             {
                 "run_no": run.run_no,
@@ -218,6 +225,11 @@ async def task_runs_view(run_repo: RunRepository | None, project_id: str, task_i
                     {"seq": s.seq, "kind": s.kind, "station": s.station, "status": s.status, "note": s.note,
                      "at": _iso(s.at)}
                     for s in steps
+                ],
+                "executions": [
+                    {"station": e.station, "seq": e.seq, "passed": e.passed, "commands": e.commands,
+                     "report_path": e.report_path, "at": _iso(e.at)}
+                    for e in executions
                 ],
             }
         )

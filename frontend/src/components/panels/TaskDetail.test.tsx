@@ -52,10 +52,10 @@ describe("TaskDetail tabs", () => {
     expect(api.taskDetail).toHaveBeenCalledWith("demo", "task-004");
   });
 
-  it("has the five tabs, the first selected", async () => {
+  it("has the six tabs, the first selected", async () => {
     live().mount();
     await screen.findByRole("heading", { name: "加登入頁" });
-    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["概況", "日誌", "交付檔", "各 agent 產出", "執行紀錄"]);
+    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["概況", "日誌", "交付檔", "執行報告", "各 agent 產出", "執行紀錄"]);
     expect(tab("概況")).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tabpanel")).toHaveAccessibleName("概況");
   });
@@ -239,5 +239,86 @@ describe("TaskDetail (replay)", () => {
   it("an unknown task says so", async () => {
     renderWith(<TaskDetail taskId="nope" />, ready(), { api: stubApi(), mode: "replay" });
     expect(await screen.findByText("找不到這張任務。")).toBeInTheDocument();
+  });
+});
+
+describe("TaskDetail 執行報告", () => {
+  const cmd = (argv: string[], over: Record<string, unknown> = {}) => ({
+    argv, required: true, suggested: false, exit_code: 0, duration_ms: 812, timed_out: false, truncated: false, skipped_reason: null, ok: true, ...over,
+  });
+  const runSeats = [...seats, { id: "runner", display_name: "Runner", look: "visor" as const, kind: "run" as const }];
+  const withExecutions = () => {
+    const d = detail();
+    d.runs = [{
+      ...d.runs[0]!, seats: runSeats,
+      executions: [
+        {
+          station: "runner", seq: 1, passed: false, at: "2026-11-17T09:01:00", report_path: "03_runner_report.md",
+          report_url: "/api/projects/demo/tasks/task-004/deliverables/03_runner_report.md",
+          commands: [
+            cmd(["gofmt", "-l", "."]),
+            cmd(["go", "build", "./..."], { exit_code: 2, ok: false, duration_ms: 1530, truncated: true }),
+            cmd(["go", "vet", "./..."], { exit_code: null, ok: false, skipped_reason: "前面的必要指令失敗" }),
+            cmd(["go", "test", "./..."], { exit_code: null, ok: false, timed_out: true, duration_ms: 120000, required: false }),
+            cmd(["make", "lint"], { suggested: true, skipped_reason: "不在允許清單" }),
+          ],
+        },
+        {
+          station: "runner", seq: 2, passed: true, at: "2026-11-17T09:03:00", report_path: null, report_url: null,
+          commands: [cmd(["go", "test", "./..."], { duration_ms: 42, suggested: true })],
+        },
+      ],
+    }, d.runs[1]!];
+    return d;
+  };
+
+  it("lists every pass with its commands, results, durations and flags", async () => {
+    live(withExecutions()).mount();
+    await screen.findByRole("heading", { name: "加登入頁" });
+    await userEvent.click(tab("執行報告"));
+    const panel = screen.getByRole("tabpanel");
+    const first = within(panel).getByRole("region", { name: "Runner 第 1 次執行" });
+    expect(first).toHaveTextContent("沒通過");
+    const rows = within(first).getAllByRole("row").slice(1).map((r) => [...r.querySelectorAll("td")].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ["gofmt -l .", "通過", "0.8 秒", ""],
+      ["go build ./...", "失敗（結束碼 2）", "1.5 秒", "輸出已截斷"],
+      ["go vet ./...", "未執行（前面的必要指令失敗）", "—", ""],
+      ["go test ./...", "逾時", "120.0 秒", "非必要"],
+      ["make lint", "未執行（不在允許清單）", "—", "SWE 建議的"],
+    ]);
+    const second = within(panel).getByRole("region", { name: "Runner 第 2 次執行" });
+    expect(second).toHaveTextContent("通過");
+    expect(within(second).getByText("42 毫秒")).toBeInTheDocument();
+    expect(within(second).getByText("SWE 建議的")).toBeInTheDocument();
+  });
+
+  it("links to the full report deliverable, or says there is none", async () => {
+    live(withExecutions()).mount();
+    await screen.findByRole("heading", { name: "加登入頁" });
+    await userEvent.click(tab("執行報告"));
+    const links = screen.getAllByRole("link", { name: "完整報告" });
+    expect(links).toHaveLength(1);
+    expect(links[0]).toHaveAttribute("href", "/api/projects/demo/tasks/task-004/deliverables/03_runner_report.md");
+    expect(links[0]).toHaveAttribute("rel", "noopener noreferrer");
+    expect(screen.getByText("沒有報告檔")).toBeInTheDocument();
+  });
+
+  it("says so when the task never reached an execution seat (also for older data without `executions`)", async () => {
+    live().mount();
+    await screen.findByRole("heading", { name: "加登入頁" });
+    await userEvent.click(tab("執行報告"));
+    expect(screen.getByText("這張任務沒有經過執行站。")).toBeInTheDocument();
+  });
+
+  it("shows the same passes after a reload (the data comes from the server, not from live events)", async () => {
+    const { mount } = live(withExecutions());
+    const first = mount();
+    await screen.findByRole("heading", { name: "加登入頁" });
+    first.unmount();
+    live(withExecutions()).mount();
+    await screen.findByRole("heading", { name: "加登入頁" });
+    await userEvent.click(tab("執行報告"));
+    expect(screen.getAllByRole("region", { name: /Runner 第 \d 次執行/ })).toHaveLength(2);
   });
 });

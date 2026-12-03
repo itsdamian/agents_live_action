@@ -91,8 +91,8 @@ const priority = literal(...PRIORITIES);
 const taskStatus = literal(...TASK_STATUSES);
 const approval = literal("none", "after_swe", "after_qa");
 const look = literal(...LOOKS);
-const kind = literal("make", "check");
-const livePhase = literal("intake", "thinking", "output", "verdict");
+const kind = literal("make", "check", "run");
+const livePhase = literal("intake", "thinking", "exec", "output", "verdict");
 
 const taskSummary = obj({
   id: str,
@@ -136,9 +136,9 @@ const llmChoice: Check = (v, p, e) => {
 };
 
 const effectiveLlm = obj({
-  provider: literal("mock", "anthropic"),
+  provider: literal("mock", "anthropic", "sandbox"),
   model: str,
-  source: literal("agent", "project"),
+  source: literal("agent", "project", "execution"),
   mock_reason: nullable(literal("force_mock", "missing_key", "configured_mock")),
 });
 
@@ -183,6 +183,20 @@ const llmInfo = obj({
   models: arr(obj({ id: str, label: str })),
 });
 
+const runnerStatus = obj({ mode: literal("off", "fake", "remote"), ok: bool });
+
+const runCommand = obj({
+  argv: arr(str),
+  required: bool,
+  suggested: bool,
+  exit_code: nullable(int),
+  duration_ms: num,
+  timed_out: bool,
+  truncated: bool,
+  skipped_reason: nullable(str),
+  ok: bool,
+});
+
 const snapshot = obj({
   pipeline: obj({
     project_id: str,
@@ -219,6 +233,7 @@ const snapshot = obj({
   pipelines: arr(pipelineView),
   live: record(obj({ task_id: str, phase: livePhase, text: str })),
   history_counts: historyCounts,
+  runner: optional(runnerStatus),
 });
 
 // `station:update` has three shapes keyed by `status`.
@@ -271,6 +286,16 @@ const EVENT_CHECKS: Record<EventName, Check> = {
     passed: nullable(bool),
     rework_target: nullable(str),
   }),
+  "run:executed": obj({
+    task_id: str,
+    station: str,
+    attempt: int,
+    passed: bool,
+    files: int,
+    rejected_paths: arr(str),
+    commands: arr(runCommand),
+    report_path: nullable(str),
+  }),
   "agent:token": obj({
     task_id: str,
     station: str,
@@ -309,6 +334,7 @@ const historyItem = obj({
   deliverable_count: int,
   runs: int,
   stale: bool,
+  run_passed: optional(nullable(bool)),
   seats: arr(seatSnapshot),
 });
 
