@@ -123,6 +123,30 @@ class LineupRepositoryContract:
 
         self.run(scenario())
 
+    def test_a_run_agent_keeps_its_own_execution_settings_and_null_means_follow_the_project(self, repos):
+        lineup, _ = repos
+        own = {"template": "java", "image": "ala-sandbox-java:21-1", "env": {"HOME": "/tmp"},
+               "commands": [{"argv": ["mvn", "-o", "test"], "required": True, "timeout_s": 300, "fail_on_output": False}],
+               "total_timeout_s": 600, "exclude": ["target"], "suggest_allow": [], "max_suggested": 3}
+        go_runner = custom("go-runner", kind="run", system_prompt="", look="visor")
+        java_runner = custom("java-runner", kind="run", system_prompt="", look="visor", execution=own)
+
+        async def scenario():
+            await lineup.import_initial(self.PROJECT, [*BUILTINS, go_runner, java_runner], [MAIN])
+            assert (await lineup.get_agent(self.PROJECT, "go-runner")).execution is None
+            got = await lineup.get_agent(self.PROJECT, "java-runner")
+            assert got.execution == own and got.without_times() == java_runner.without_times()
+            # set, change, and back to null (follow the project)
+            assert await lineup.update_agent(self.PROJECT, "go-runner", execution={**own, "template": "go"})
+            assert (await lineup.get_agent(self.PROJECT, "go-runner")).execution["template"] == "go"
+            assert await lineup.update_agent(self.PROJECT, "java-runner", execution=None)
+            assert (await lineup.get_agent(self.PROJECT, "java-runner")).execution is None
+            # a copy is stored: changing the caller's dict afterwards changes nothing
+            own["image"] = "mutated"
+            assert (await lineup.get_agent(self.PROJECT, "go-runner")).execution["image"] == "ala-sandbox-java:21-1"
+
+        self.run(scenario())
+
     def test_builtins_come_first_in_pm_swe_qa_order_then_customs_by_creation(self, repos):
         lineup, _ = repos
 

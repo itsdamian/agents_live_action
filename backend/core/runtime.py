@@ -452,6 +452,77 @@ class FactoryRuntime:
 
         return self._executions.get(project_id) or parse_execution_settings(None)
 
+    def run_agent_settings(self, project_id: str, record: AgentRecord) -> ExecutionSettings:
+        """The settings a run agent executes with (live-action-hud plan 10.2a E-c).
+
+        Its own (``agents.execution``) when it has them, else the project's; the project's
+        ``enabled`` is the master switch either way. Stored settings that no longer validate (an
+        image taken off the allowlist, say) fall back to the project's with a warning.
+        """
+
+        project = self.execution_settings(project_id)
+        if record.execution is None:
+            return project
+        try:
+            own = parse_execution_settings(record.execution)
+        except ExecutionSettingsError as exc:
+            logger.warning("Run agent %s of project %s: its own execution settings are invalid (%s); "
+                           "using the project's", record.id, project_id, exc)
+            return project
+        return own.model_copy(update={"enabled": project.enabled})
+
+    def _run_record(self, project_id: str, agent_id: str) -> AgentRecord:
+        record = next((r for r in self._rosters.get(project_id, []) if r.id == agent_id), None)
+        if record is None:
+            raise LineupRequestError(404, f"找不到 agent：{agent_id}")
+        if record.kind != "run":
+            raise LineupRequestError(422, f"「{record.display_name}」不是執行站（run），沒有執行設定",
+                                     [{"field": "agent_id", "message": "只有 kind=run 的 agent 有執行設定"}])
+        return record
+
+    def agent_execution_view(self, project_id: str, agent_id: str) -> dict:
+        """``GET /agents/{id}/execution``: own settings (or ``None``) and what it really runs with."""
+
+        record = self._run_record(project_id, agent_id)
+        own = None
+        if record.execution is not None:
+            own = {k: v for k, v in record.execution.items() if k != "enabled"}
+        effective = self.run_agent_settings(project_id, record).model_dump()
+        return {"agent_id": agent_id, "follows_default": record.execution is None, "settings": own,
+                "effective_settings": effective}
+
+    async def agent_execution(self, project_id: str, agent_id: str) -> dict:
+        await self._ready_for_reads(project_id)
+        return self.agent_execution_view(project_id, agent_id)
+
+    async def update_agent_execution(self, project_id: str, agent_id: str, payload) -> tuple[dict, str]:
+        """``PUT /agents/{id}/execution``: a run agent's own settings, or ``null`` to follow the
+        project's again. Validated like the project's (image allowlist, a required command); the
+        project switch stays the master. Applies like any lineup change (now / next task)."""
+
+        orchestrator = await self._writable(project_id)
+        if payload is not None and not isinstance(payload, dict):
+            raise LineupRequestError(422, "請求內容必須是 JSON 物件，或 null（回到跟專案預設）")
+        stored = None
+        if payload is not None:
+            try:
+                settings = exec_templates.validate_project_execution({**payload, "enabled": True})
+            except ExecutionSettingsError as exc:
+                raise LineupRequestError(422, "執行設定的內容不合格", exc.errors) from None
+            stored = {k: v for k, v in settings.model_dump().items() if k != "enabled"}
+        async with self._lock_for(project_id):
+            record = self._run_record(project_id, agent_id)
+            before = record.execution
+            await self.lineup_repo.update_agent(project_id, agent_id, execution=stored)
+            try:
+                await self._refresh_roster(project_id)
+                effective = await self._request_lineup(project_id, orchestrator, self._base_seats(orchestrator))
+            except BaseException:
+                await self.lineup_repo.update_agent(project_id, agent_id, execution=before)
+                await self._refresh_roster(project_id)
+                raise
+        return self.agent_execution_view(project_id, agent_id), effective
+
     async def _load_execution(self, project_id: str) -> None:
         settings = await self.project_repo.get_settings(project_id) if self.project_repo is not None else None
         try:
@@ -470,6 +541,11 @@ class FactoryRuntime:
             "runner": self.runner_status(),
             "images": exec_templates.image_allowlist(),
             "run_seats": [r.id for r in self._rosters.get(project_id, []) if r.kind == "run"],
+            # Each run agent and whether it follows these settings or has its own (plan 10.2a E-c4).
+            "run_agents": [
+                {"id": r.id, "display_name": r.display_name, "follows_default": r.execution is None}
+                for r in self._rosters.get(project_id, []) if r.kind == "run"
+            ],
         }
 
     async def update_execution(self, project_id: str, payload) -> tuple[dict, str]:
@@ -886,7 +962,7 @@ class FactoryRuntime:
         for record in records:
             if record.kind == "run":
                 # No LLM: the station runs the project's commands in a sandbox (plan E1, E9).
-                settings = self.execution_settings(project_id)
+                settings = self.run_agent_settings(project_id, record)
                 agents[record.id] = RunAgent(record.id, settings, self.runner, projects_dir=self.projects_dir)
                 effective[record.id] = sandbox_effective_llm(settings.image)
                 continue

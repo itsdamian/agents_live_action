@@ -409,7 +409,8 @@ class InMemoryLineupRepository:
 
     def _stamped(self, record: AgentRecord) -> AgentRecord:
         now = self._clock()
-        return replace(record, llm=deepcopy(record.llm), created_at=record.created_at or now, updated_at=now)
+        return replace(record, llm=deepcopy(record.llm), execution=deepcopy(record.execution),
+                       created_at=record.created_at or now, updated_at=now)
 
     async def has_agents(self, project_id: str) -> bool:
         return bool(self._agents.get(project_id))

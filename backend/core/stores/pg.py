@@ -605,7 +605,7 @@ def _agent_from_row(row: AgentRow) -> AgentRecord:
     return AgentRecord(
         id=row.id, builtin=row.builtin, kind=row.kind, display_name=row.display_name, duty=row.duty,
         look=row.look, system_prompt=row.system_prompt, llm=deepcopy(row.llm), max_retries=row.max_retries,
-        created_at=row.created_at, updated_at=row.updated_at,
+        execution=deepcopy(row.execution), created_at=row.created_at, updated_at=row.updated_at,
     )
 
 
@@ -646,6 +646,7 @@ class PgLineupRepository:
             system_prompt=record.system_prompt, max_retries=record.max_retries,
             # SQL NULL (not the JSON value null) means "follow the project default".
             llm=null() if record.llm is None else deepcopy(record.llm),
+            execution=null() if record.execution is None else deepcopy(record.execution),
             created_at=record.created_at or now, updated_at=now,
         )
 
@@ -664,8 +665,9 @@ class PgLineupRepository:
         if unknown:
             raise ValueError(f"agent fields can not be updated: {sorted(unknown)}")
         values = {k: deepcopy(v) for k, v in fields.items()}
-        if "llm" in values and values["llm"] is None:
-            values["llm"] = null()  # SQL NULL, not the JSON value null
+        for key in ("llm", "execution"):
+            if key in values and values[key] is None:
+                values[key] = null()  # SQL NULL, not the JSON value null
         stmt = (
             update(AgentRow)
             .where(AgentRow.project_id == project_id, AgentRow.id == agent_id)

@@ -1,7 +1,8 @@
 """SQLAlchemy 2 declarative models for the HUD's database (plan section 4.1, FROZEN).
 
 Tables of phase 1a: projects, tasks, task_runs, task_run_steps, usage_records, agents,
-pipelines. The execution station adds task_run_executions (revision 0002). Later phases add imports, staffing_proposals and gate_decisions through new
+pipelines. The execution station adds task_run_executions (revision 0002) and
+agents.execution (revision 0003, per-run-agent settings). Later phases add imports, staffing_proposals and gate_decisions through new
 Alembic revisions. LangGraph's checkpointer creates and migrates its own tables
 (``AsyncPostgresSaver.setup()``); they are not modelled here and Alembic ignores them
 (see ``db.migration_filters``).
@@ -207,6 +208,8 @@ class AgentRow(Base):
     # null = follow the project default; "mock" or {"provider", "model"} (plan D21). No api_key_env.
     llm: Mapped[dict | str | None] = mapped_column(JSONB, nullable=True)
     max_retries: Mapped[int] = mapped_column(Integer, server_default="3")
+    # Run agents only: own execution settings; null = follow the project's (revision 0003).
+    execution: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 

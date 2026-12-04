@@ -51,7 +51,7 @@ def test_upgrade_head_creates_all_the_tables(empty_db_url):
 
     assert _tables(empty_db_url) == OUR_TABLES | {"alembic_version"}
     with psycopg.connect(empty_db_url) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0002",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0003",)
 
 
 def test_downgrade_base_then_upgrade_again(empty_db_url):
@@ -251,3 +251,43 @@ def test_downgrade_0002_drops_run_agents_their_seats_and_the_table(empty_db_url)
 
     command.upgrade(cfg, "head")  # and the way up works again
     assert "task_run_executions" in _tables(empty_db_url)
+
+
+# -- revision 0003: per-run-agent execution settings ------------------------------------------------
+
+
+def _agent_columns(url) -> set[str]:
+    with psycopg.connect(url) as conn:
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'agents'"
+        ).fetchall()
+    return {r[0] for r in rows}
+
+
+def test_0003_adds_agents_execution_as_null_for_existing_agents(empty_db_url):
+    cfg = alembic_config(to_sqlalchemy_url(empty_db_url))
+    command.upgrade(cfg, "0002")
+    with psycopg.connect(empty_db_url, autocommit=True) as conn:
+        conn.execute(AGENT, ("p", "runner", "run"))
+        conn.execute(AGENT, ("p", "pm", "make"))
+    assert "execution" not in _agent_columns(empty_db_url)
+
+    command.upgrade(cfg, "0003")
+    assert "execution" in _agent_columns(empty_db_url)
+    with psycopg.connect(empty_db_url, autocommit=True) as conn:
+        # existing agents follow the project (null), exactly the behaviour before the upgrade
+        assert conn.execute("SELECT id, execution FROM agents ORDER BY id").fetchall() == [("pm", None), ("runner", None)]
+        conn.execute("""UPDATE agents SET execution = '{"image": "ala-sandbox-java:21-1"}'::jsonb WHERE id = 'runner'""")
+        assert conn.execute("SELECT execution->>'image' FROM agents WHERE id = 'runner'").fetchone() == ("ala-sandbox-java:21-1",)
+
+
+def test_downgrade_0003_drops_the_column_and_keeps_the_agents(empty_db_url):
+    cfg = alembic_config(to_sqlalchemy_url(empty_db_url))
+    command.upgrade(cfg, "0003")
+    with psycopg.connect(empty_db_url, autocommit=True) as conn:
+        conn.execute(AGENT, ("p", "runner", "run"))
+        conn.execute("""UPDATE agents SET execution = '{"template": "java"}'::jsonb""")
+    command.downgrade(cfg, "0002")
+    assert "execution" not in _agent_columns(empty_db_url)
+    with psycopg.connect(empty_db_url) as conn:
+        assert conn.execute("SELECT id, kind FROM agents").fetchall() == [("runner", "run")]

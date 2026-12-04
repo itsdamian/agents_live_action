@@ -343,7 +343,7 @@ class RunRepository(Protocol):
 
 # Columns of an agent that ``update_agent`` may change (never ``id``, never a key setting).
 AGENT_UPDATABLE_FIELDS = frozenset(
-    {"kind", "display_name", "duty", "look", "system_prompt", "llm", "max_retries"}
+    {"kind", "display_name", "duty", "look", "system_prompt", "llm", "max_retries", "execution"}
 )
 AGENT_KINDS = ("make", "check", "run")
 # Built-ins are listed first, in station order.
@@ -363,6 +363,9 @@ class AgentRecord:
     system_prompt: str
     llm: str | dict | None = None  # None = follow the project default
     max_retries: int = 3
+    # Run agents only: their own execution settings (template, image, commands, ...); None = follow
+    # the project's (live-action-hud plan 10.2a E-c, the same rule as ``llm``).
+    execution: dict | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
