@@ -207,13 +207,16 @@ class MockLLMClient(LLMClient):
             return None
         if self._role_key() not in ("swe", "make"):
             return None
-        match = re.search(re.escape(FILE_MANIFEST_MARKER_PREFIX) + r"(\w+)\]\]", system_prompt)
+        match = re.search(re.escape(FILE_MANIFEST_MARKER_PREFIX) + r"([\w,]+)\]\]", system_prompt)
         if match is None:
             return None
         from core.execution.templates import mock_manifest
 
         first_try = "REWORK" not in prompt and MOCK_REWORK_MARKER not in prompt
-        manifest = mock_manifest(match.group(1), broken=is_mock_run_fail_first() and first_try)
+        broken = is_mock_run_fail_first() and first_try
+        # Several run seats (``template=go,java``): one manifest holding every template's files.
+        parts = [mock_manifest(t, broken=broken) for t in match.group(1).split(",")]
+        manifest = "".join(p for p in parts if p) or None
         if manifest is None:
             return None
         return "SWE implementation (file manifest)\n" + manifest

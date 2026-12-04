@@ -118,11 +118,14 @@ EXECUTION_REPORT_NOTE = {
 
 
 def file_manifest_note(template: str, lang: str = "en") -> str:
+    """The manifest note for ``template``, or for several joined with commas (``"go,java"``: the
+    lineup has more than one run seat after this seat). One template gives exactly the old text."""
+
     from core.execution.templates import TEMPLATE_HINTS
 
     note = FILE_MANIFEST_NOTE[lang].format(marker=file_manifest_marker(template))
-    hint = TEMPLATE_HINTS.get(template, {}).get(lang)
-    return f"{note} {hint}" if hint else note
+    hints = [h for t in template.split(",") if (h := TEMPLATE_HINTS.get(t, {}).get(lang))]
+    return " ".join([note, *hints])
 
 
 @dataclass

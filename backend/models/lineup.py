@@ -305,20 +305,34 @@ def validate_llm_choice(value, *, allow_null: bool = True) -> list[dict]:
     return []
 
 
-def execution_mode_for(lineup: Lineup, seat_id: str, template: str | None) -> tuple[str, str] | None:
-    """The prompt mode of a seat in a lineup with a run seat (execution-station plan E6).
+def execution_mode_for(lineup: Lineup, seat_id: str, templates) -> tuple[str, str] | None:
+    """The prompt mode of a seat in a lineup with run seats (execution-station plan E6, and
+    live-action-hud plan 10.2a E-c3 for several run seats).
 
-    ``("manifest", template)`` for a make seat with a run seat after it, ``("report", template)``
-    for a check seat with a run seat in front of it, else ``None`` (the text-only note stays).
+    ``templates`` maps each run seat's id to its template (a plain string is taken as the template of
+    every run seat, the single-seat form). ``("manifest", "go")`` for a make seat with run seats after
+    it, ``("report", "go")`` for a check seat with run seats in front of it, else ``None`` (the
+    text-only note stays). Several different templates are joined with commas in seat order
+    (``"go,java"``), each once.
     """
 
-    kinds = [seat.kind for seat in lineup.seats]
-    if "run" not in kinds or template is None:
+    seats = lineup.seats
+    if not any(seat.kind == "run" for seat in seats) or templates is None:
         return None
+    if isinstance(templates, str):
+        templates = {seat.id: templates for seat in seats if seat.kind == "run"}
     index = lineup.index(seat_id)
-    kind = kinds[index]
-    if kind == "make" and "run" in kinds[index + 1:]:
-        return ("manifest", template)
-    if kind == "check" and "run" in kinds[:index]:
-        return ("report", template)
+    kind = seats[index].kind
+
+    def joined(run_seats) -> str | None:
+        names = [templates.get(s.id) for s in run_seats if s.kind == "run"]
+        unique = list(dict.fromkeys(n for n in names if n))
+        return ",".join(unique) or None
+
+    if kind == "make":
+        after = joined(seats[index + 1:])
+        return ("manifest", after) if after else None
+    if kind == "check":
+        before = joined(seats[:index])
+        return ("report", before) if before else None
     return None

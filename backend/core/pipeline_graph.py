@@ -443,10 +443,18 @@ class PipelineGraphRunner:
         task = self._task(state)
         context = {"swe_output": task.swe_output, "pm_output": task.pm_output}
         context.update(self._custom_upstream(state, lineup, STATION_QA))
-        # The real execution result of a run seat in front of QA (plan E6); absent on the default lineup.
-        for seat in lineup.seats[: lineup.index(STATION_QA)]:
-            if seat.kind == "run" and (state.get("outputs") or {}).get(seat.id) is not None:
-                context["execution_report"] = state["outputs"][seat.id]
+        # The real execution results of the run seats in front of QA (plan E6); absent on the default
+        # lineup. One run seat: its report as it is. Several (live-action-hud plan 10.2a E-c3): each
+        # report under a heading naming its station, in seat order.
+        outputs = state.get("outputs") or {}
+        reports = [(seat, outputs[seat.id]) for seat in lineup.seats[: lineup.index(STATION_QA)]
+                   if seat.kind == "run" and outputs.get(seat.id) is not None]
+        if len(reports) == 1:
+            context["execution_report"] = reports[0][1]
+        elif reports:
+            context["execution_report"] = "\n\n".join(
+                f"## 執行站「{seat.display_name}」（{seat.id}）\n\n{report}" for seat, report in reports
+            )
         result = await self._orch._run_station(STATION_QA, task, context)
         if not result.success:
             return {"error": result.error or "QA agent failed"}

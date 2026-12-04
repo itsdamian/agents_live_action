@@ -260,13 +260,15 @@ class PipelineOrchestrator:
         ``None``: the text-only note, exactly as before the execution station.
         """
 
-        run_agent = next((self._agents.get(s.id) for s in lineup.seats if s.kind == "run"), None)
-        settings = getattr(run_agent, "settings", None)
-        template = (getattr(settings, "template", None) or "custom") if run_agent is not None else None
+        templates: dict[str, str] = {}
+        for seat in lineup.seats:
+            if seat.kind == "run" and (run_agent := self._agents.get(seat.id)) is not None:
+                settings = getattr(run_agent, "settings", None)
+                templates[seat.id] = getattr(settings, "template", None) or "custom"
         for seat in lineup.seats:
             agent = self._agents.get(seat.id)
             if agent is not None and hasattr(agent, "llm_client"):
-                agent.execution_mode = execution_mode_for(lineup, seat.id, template)
+                agent.execution_mode = execution_mode_for(lineup, seat.id, templates)
 
     def adopt_lineup(self, lineup: Lineup, agents: Mapping[str, BaseAgent]) -> None:
         """Start from ``lineup`` (restored at startup): no events, nothing written to the repository.
