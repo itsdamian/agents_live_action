@@ -825,6 +825,12 @@ class PipelineGraphRunner:
         snapshot = await self._graph.aget_state(self._config(task))
         return lines.get((snapshot.values or {}).get("pipeline_id") or default)
 
+    async def gate_pipeline_id(self, task: Task) -> str | None:
+        """The line kept in ``task``'s checkpoint, or ``None`` (none, or a checkpoint from before lines)."""
+
+        snapshot = await self._graph.aget_state(self._config(task))
+        return (snapshot.values or {}).get("pipeline_id")
+
     async def restore_gate(self, task: Task, lineup: Lineup | None = None) -> str | None:
         """Restart recovery: if ``task`` waits at its gate, put its outputs back on it.
 
@@ -857,8 +863,8 @@ class PipelineGraphRunner:
             return await self._resume_at_gate(task, config, graph, lineup)
         await self._checkpointer.adelete_thread(thread_id)
         state = initial_state(task)
-        if lineup is not None:
-            state["pipeline_id"] = lineup.pipeline_id  # read back by gate_line after a restart
+        # The task's line, read back by gate_line after a restart (plan 10.1, 10.2).
+        state["pipeline_id"] = (lineup or self._lineup).pipeline_id
         return await self._drive(task, config, state, graph)
 
     async def _resume_at_gate(self, task: Task, config: dict, graph=None, lineup: Lineup | None = None) -> Task:

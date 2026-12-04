@@ -48,7 +48,8 @@ from core.execution.settings_yaml import import_execution_file
 from core.llm_client import LLMClient, get_llm_client
 from core.llm_selection import key_present, model_options, resolve_llm
 from core.lineup_yaml import LineupImportError, export_yaml, import_from_agent_files, parse_import
-from core.pipeline import EVENT_AGENT_LEFT, EVENT_AGENT_PHASE, PipelineOrchestrator
+from core.pipeline import EVENT_AGENT_LEFT, EVENT_AGENT_PHASE, EVENT_PIPELINE_REMOVED, PipelineOrchestrator
+from core.project_pipelines import ProjectPipelines
 from core.project_scanner import (
     DEFAULT_PROJECTS_DIR,
     detect_structure,
@@ -343,6 +344,7 @@ class FactoryRuntime:
                     usage=self.usage_repo or TrackerUsage(self.usage_tracker),
                     seats=self.current_seats,
                     pipeline=self.current_pipeline_id,
+                    line_seats=self.line_seats,
                 )
 
         providers = config.get_configured_providers()
@@ -628,18 +630,24 @@ class FactoryRuntime:
             logger.info("Created default agent configs for project %s", project_id)
 
         agents = self._build_pipeline_agents(load_agent_configs(path))
-        orchestrator = PipelineOrchestrator(
-            project_id=project_id,
-            project_path=path,
-            pm_agent=agents["PM_agent"],
-            swe_agent=agents["SWE_agent"],
-            qa_agent=agents["QA_agent"],
-            on_event=self._make_event_forwarder(project_id),
-            usage_tracker=self.usage_tracker,
-            task_repo=self.task_repo if self.task_store == "db" else None,
-            lineup_repo=self.lineup_repo if self._lineup_in_db() else None,
-            on_live_event=self._make_live_forwarder(project_id),
-        )
+
+        def line_orchestrator(pipeline_id: str) -> PipelineOrchestrator:
+            # One orchestrator per line (plan 10.2); its events are forwarded naming its line.
+            return PipelineOrchestrator(
+                project_id=project_id,
+                project_path=path,
+                pm_agent=agents["PM_agent"],
+                swe_agent=agents["SWE_agent"],
+                qa_agent=agents["QA_agent"],
+                on_event=self._make_event_forwarder(project_id, pipeline_id),
+                usage_tracker=self.usage_tracker,
+                task_repo=self.task_repo if self.task_store == "db" else None,
+                lineup_repo=self.lineup_repo if self._lineup_in_db() else None,
+                on_live_event=self._make_live_forwarder(project_id, pipeline_id),
+                lineup=replace(DEFAULT_LINEUP, pipeline_id=pipeline_id),
+            )
+
+        orchestrator = ProjectPipelines(project_id, line_orchestrator, default_pipeline_id=DEFAULT_PIPELINE_ID)
         self.orchestrators[project_id] = orchestrator
         if self._lineup_in_db():
             orchestrator.on_lineup_applied = self._lineup_applied_hook(project_id)
@@ -1313,15 +1321,11 @@ class FactoryRuntime:
         return list((orchestrator.pending_lineup_of(pid) or orchestrator.line(pid)).ids)
 
     @staticmethod
-    def _busy_task_id(orchestrator: PipelineOrchestrator) -> str | None:
-        """The task the running seats are busy with: in flight, waiting at its gate, or restored
-        at its gate after a restart and not resumed yet; ``None`` when idle."""
+    def _busy_task_id(orchestrator) -> str | None:
+        """A task some line is busy with: in flight, waiting at its gate, or restored at its gate
+        after a restart and not resumed yet; ``None`` when every line is idle."""
 
-        if orchestrator.in_flight_task_id is not None:
-            return orchestrator.in_flight_task_id
-        if orchestrator._resume_first:
-            return orchestrator._resume_first[0].id
-        return next(iter(orchestrator._awaiting), None)
+        return orchestrator.busy_task_id()
 
     def _kind_change_problem(self, project_id: str, orchestrator, changed: dict[str, str]) -> str | None:
         """Why the ``kind`` of agents on the running seats can not change now, or ``None``.
@@ -1887,6 +1891,14 @@ class FactoryRuntime:
         lineup = orchestrator.line(pid) if pid in {l.pipeline_id for l in orchestrator.lines} else orchestrator.lineup
         return [seat.snapshot() for seat in lineup.seats]
 
+    def line_seats(self, project_id: str, pipeline_id: str) -> list[dict]:
+        """The seats a line runs now, as seat snapshots (``task_runs.seats`` of a run on it)."""
+
+        orchestrator = self.orchestrators.get(project_id)
+        if orchestrator is None or not self._has_line(orchestrator, pipeline_id):
+            return self.current_seats(project_id)
+        return [seat.snapshot() for seat in orchestrator.line(pipeline_id).seats]
+
     def current_pipeline_id(self, project_id: str) -> str | None:
         """The line of the task in flight (``task_runs.pipeline_id``), or ``None``."""
 
@@ -1926,7 +1938,7 @@ class FactoryRuntime:
 
     # -- event plumbing -----------------------------------------------------------
 
-    def _make_event_forwarder(self, project_id: str):
+    def _make_event_forwarder(self, project_id: str, pipeline_id: str | None = None):
         async def forward(event: str, data: dict) -> None:
             # Budget alerts raised by the pipeline are system-wide DevOps
             # alerts: record them in history and broadcast to every client so
@@ -1940,7 +1952,7 @@ class FactoryRuntime:
                 await self.usage_tracker.aflush()  # rows a failed write kept, before the re-sum
             if self.history is not None:
                 # Before the bus publishes it, so the history already has it (never raises).
-                await self.history.handle(project_id, event, data)
+                await self.history.handle(project_id, event, data, pipeline_id)
             if event in _TASK_END_EVENTS:
                 self._forget_live(project_id, task_id=(data.get("task") or {}).get("id"))
             if self.task_store == "db" and event in _TASK_STATE_EVENTS:
@@ -1953,21 +1965,21 @@ class FactoryRuntime:
                     key = "done_count" if event == "task:completed" else "failed_count"
                     if key in data:
                         data[key] = getattr(orchestrator, key)
-            await self.event_bus.publish(project_id, event, data, **self._line_of(project_id, event, data))
+            await self.event_bus.publish(project_id, event, data, **self._line_of(project_id, event, data, pipeline_id))
 
         return forward
 
-    def _make_live_forwarder(self, project_id: str):
+    def _make_live_forwarder(self, project_id: str, pipeline_id: str | None = None):
         """The orchestrator's live channel (plan D16): to the event bus, never to the history."""
 
         async def forward_live(event: str, data: dict) -> None:
             if event == EVENT_AGENT_PHASE:
-                self._live.setdefault(project_id, {})[data["station"]] = {
+                self._live.setdefault(project_id, {})[self._live_key(project_id, pipeline_id, data["station"])] = {
                     "task_id": data.get("task_id"), "phase": data.get("phase"), "text": data.get("text"),
                 }
             elif event == EVENT_AGENT_LEFT:
-                self._live.get(project_id, {}).pop(data.get("agent_id"), None)
-            await self.event_bus.publish(project_id, event, data, **self._line_of(project_id, event, data))
+                self._live.get(project_id, {}).pop(self._live_key(project_id, pipeline_id, data.get("agent_id")), None)
+            await self.event_bus.publish(project_id, event, data, **self._line_of(project_id, event, data, pipeline_id))
 
         return forward_live
 
@@ -1976,12 +1988,27 @@ class FactoryRuntime:
         for station in [s for s, entry in live.items() if entry.get("task_id") == task_id]:
             del live[station]
 
-    def _line_of(self, project_id: str, event: str, data: dict) -> dict:
-        """``{"pipeline_id": ...}`` for an event of one line of a project with several, else ``{}``."""
+    def _line_of(self, project_id: str, event: str, data: dict, pipeline_id: str | None) -> dict:
+        """``{"pipeline_id": ...}`` for an event of one line (``pipeline_id``, the line whose
+        orchestrator sent it) of a project with several, else ``{}``: a project with one line sends
+        its events exactly as before. ``pipeline:removed`` always names its line."""
+
+        if event == EVENT_PIPELINE_REMOVED:
+            return {"pipeline_id": data["pipeline_id"]}
+        orchestrator = self.orchestrators.get(project_id)
+        if pipeline_id is None or orchestrator is None or len(orchestrator.lines) < 2:
+            return {}
+        return {"pipeline_id": pipeline_id}
+
+    def _live_key(self, project_id: str, pipeline_id: str | None, station: str | None) -> str | None:
+        """Snapshot ``live`` key of a seat: the seat id on the default line, "<line>/<seat>" on
+        another (as the HUD keys its desks), so two lines working the same agent never collide."""
 
         orchestrator = self.orchestrators.get(project_id)
-        pipeline_id = None if orchestrator is None else orchestrator.event_pipeline_id(event, data)
-        return {} if pipeline_id is None else {"pipeline_id": pipeline_id}
+        default = orchestrator.default_pipeline_id if orchestrator is not None else DEFAULT_PIPELINE_ID
+        if station is None or pipeline_id is None or pipeline_id == default:
+            return station
+        return f"{pipeline_id}/{station}"
 
     async def _deliver_to_clients(self, project_id: str, event: str, data: dict,
                                   pipeline_id: str | None = None) -> None:

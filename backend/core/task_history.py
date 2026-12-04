@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime
 
 from core.stores import RunRecord, RunRepository, UsageTotals
@@ -87,22 +88,32 @@ class HistoryRecorder:
         seats: Callable[[str], list[dict]] | None = None,
         clock: Callable[[], datetime] = datetime.now,
         pipeline: Callable[[str], str | None] | None = None,
+        line_seats: Callable[[str, str], list[dict]] | None = None,
     ) -> None:
         self._runs = runs
         self._usage = usage
         self._seats = seats or (lambda project_id: [dict(s) for s in DEFAULT_SEATS])
         # The line of the task in flight (plan 10.1); None lets the repository use the default.
         self._pipeline = pipeline or (lambda project_id: None)
+        # The seats of a named line (several lines run at once, plan 10.2): ``line_seats(project, line)``.
+        self._line_seats = line_seats
+        # The line of the event being handled (``handle(..., pipeline_id=)``); a ContextVar, so the
+        # events of two lines handled at the same time never see each other's.
+        self._event_line: ContextVar[str | None] = ContextVar("history_event_line", default=None)
         self._clock = clock
         self._open: dict[tuple[str, str], RunRecord] = {}  # (project, task) -> the run in progress
 
-    async def handle(self, project_id: str, event: str, data: dict) -> None:
-        """Record what ``event`` means for the task's history; never raises."""
+    async def handle(self, project_id: str, event: str, data: dict, pipeline_id: str | None = None) -> None:
+        """Record what ``event`` (of line ``pipeline_id``, when known) means for the task's history;
+        never raises."""
 
+        token = self._event_line.set(pipeline_id)
         try:
             await self._handle(project_id, event, data)
         except Exception:
             logger.exception("Could not record %s in the history of project %s", event, project_id)
+        finally:
+            self._event_line.reset(token)
 
     async def _handle(self, project_id: str, event: str, data: dict) -> None:
         if event == "task:created":
@@ -132,11 +143,17 @@ class HistoryRecorder:
         # A run left open (the task was re-queued, or a crash) will never be finished.
         await self._runs.supersede_open_runs(project_id, task_id, reason=REASON_SUPERSEDED, finished_at=now)
         self._open[(project_id, task_id)] = await self._runs.open_run(
-            project_id, task_id, started_at=now, seats=self._seats(project_id), **self._line(project_id)
+            project_id, task_id, started_at=now, seats=self._seats_now(project_id), **self._line(project_id)
         )
 
+    def _seats_now(self, project_id: str) -> list[dict]:
+        line = self._event_line.get()
+        if line is not None and self._line_seats is not None:
+            return self._line_seats(project_id, line)
+        return self._seats(project_id)
+
     def _line(self, project_id: str) -> dict:
-        pipeline_id = self._pipeline(project_id)
+        pipeline_id = self._event_line.get() or self._pipeline(project_id)
         return {} if pipeline_id is None else {"pipeline_id": pipeline_id}
 
     async def _run(self, project_id: str, task_id: str) -> RunRecord:
@@ -148,7 +165,7 @@ class HistoryRecorder:
             run = await self._runs.find_open_run(project_id, task_id)  # continued after a restart
             if run is None:
                 run = await self._runs.open_run(
-                    project_id, task_id, started_at=self._clock(), seats=self._seats(project_id),
+                    project_id, task_id, started_at=self._clock(), seats=self._seats_now(project_id),
                     **self._line(project_id),
                 )
             self._open[key] = run

@@ -141,8 +141,16 @@ class PipelineOrchestrator:
         extra_agents: Mapping[str, BaseAgent] | None = None,
         lineup_repo: LineupRepository | None = None,
         on_live_event: EventCallback | None = None,
+        fixed_line: bool = False,
+        run_lock: asyncio.Lock | None = None,
     ) -> None:
         self.project_id = project_id
+        # One line of a ProjectPipelines (plan 10.2): every task given to it runs on its line (the
+        # facade chose it), and a task naming another line is no warning here.
+        self._fixed_line = fixed_line
+        # Held while a task runs, when the lines of a project still share their agent instances
+        # (one task at a time for the project, Task 44; each line gets its own agents in Task 45).
+        self._run_lock = run_lock
         self.project_path = Path(project_path)
         self._agents = {
             STATION_PM: pm_agent,
@@ -182,6 +190,9 @@ class PipelineOrchestrator:
         self._resume_first: list[Task] = []
         self._loop: asyncio.AbstractEventLoop | None = None
         self._worker: asyncio.Task | None = None
+        # The task the worker took from the queue and has not finished (it may still wait for the
+        # run lock, not started yet): removing the line hands it to another one (Task 44).
+        self.taken: Task | None = None
 
         # Human-in-the-loop approval gates (task 17). When a task pauses at a
         # gate an :class:`asyncio.Event` is registered here keyed by task id;
@@ -272,6 +283,8 @@ class PipelineOrchestrator:
     def line_for(self, task: Task) -> tuple[str, str | None]:
         """The line ``task`` runs on, and a warning when the line it names is gone (plan 10.1)."""
 
+        if self._fixed_line:
+            return self.default_pipeline_id, None
         records = [
             PipelineRecord(pid, pid, pid == self.default_pipeline_id, lineup.ids, route=self._routes.get(pid))
             for pid, lineup in self._lines.items()
@@ -820,6 +833,7 @@ class PipelineOrchestrator:
                 await self._resume_restored(self._resume_first.pop(0))
                 continue
             _, _, task = await self._queue.get()
+            self.taken = task
             try:
                 if self._task_repo is not None:
                     refreshed = await self._refresh_from_store(task)
@@ -838,6 +852,7 @@ class PipelineOrchestrator:
                 await self._fail_task(task, "internal pipeline error")
                 await self._apply_pending_after_task()
             finally:
+                self.taken = None
                 self._queue.task_done()
 
     async def _resume_restored(self, task: Task) -> None:
@@ -909,6 +924,13 @@ class PipelineOrchestrator:
 
         Exposed publicly so tests can drive a single task without the queue.
         """
+
+        if self._run_lock is None:
+            return await self._process_task(task)
+        async with self._run_lock:
+            return await self._process_task(task)
+
+    async def _process_task(self, task: Task) -> Task:
 
         # A lineup change that waited for the previous task is applied before this one starts,
         # except for a task resumed at its gate after a restart: its checkpoint belongs to the

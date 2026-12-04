@@ -233,7 +233,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 ## M9 階段 5：平行（每條線同時各一張；同一條線內一次一張）
 
-- [ ] 44. 〔BE〕`ProjectPipelines` 外觀物件：每條線一個 orchestrator（各自佇列與 worker）、`enqueue` 選線、`approve`／`reject` 找持有閘門的線、合併 snapshot（`pipeline` 仍為 default 線）。測試（InMemory）：既有介面行為不變。— done when: 通過；`test_api.py` 綠。
+- [x] 44. 〔BE〕`ProjectPipelines` 外觀物件：每條線一個 orchestrator（各自佇列與 worker）、`enqueue` 選線、`approve`／`reject` 找持有閘門的線、合併 snapshot（`pipeline` 仍為 default 線）。測試（InMemory）：既有介面行為不變。— done when: 通過；`test_api.py` 綠。
 - [ ] 45. 〔BE〕每線獨立 agent 實例、watcher／importer 的 callback 改走外觀物件、啟動恢復依 `pipeline_id` 分派、`_refresh_from_store` 在各線 worker 都生效。— done when: 測試通過。
 - [ ] 46. 〔BE〕`ProjectBudgetGuard`（sticky、只發一次 critical）；用量寫入以 `pg_advisory_xact_lock` 序列化。— done when: 兩線同時超標只一則 alert 的測試通過。
 - [ ] 47. 〔BE〕整合測試：兩線各一個閘門任務同時停住並分別 approve；兩線 50 個任務無狀態遺失；同一條線同時只有一張在跑；共用 `AsyncPostgresSaver` 的併發（§10.2 待驗證項）。— done when: 連跑 5 次通過。

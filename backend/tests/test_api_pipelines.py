@@ -273,7 +273,8 @@ def test_changes_waiting_on_two_lines_keep_an_agent_added_in_between(tmp_path):
         gated = client.post(_url("/tasks"), json={"title": "gated", "approval": "after_swe"}).json()["task"]["id"]
         wait_status(client, gated, "awaiting_approval")
         assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "swe"]}).status_code == 202
-        assert client.put(_url("/pipelines/fast"), json={"seats": ["pm", "swe", "qa"]}).status_code == 202
+        # Each line waits only for its own task (Task 44): fast is idle, its change applies now.
+        assert client.put(_url("/pipelines/fast"), json={"seats": ["pm", "swe", "qa"]}).status_code == 200
         r = client.post(_url("/agents"), json={**DESIGNER, "pipeline_id": "main", "after": "pm"})
         assert r.status_code == 201 and r.json()["effective"] == "next_task", r.text
         assert client.post(_url(f"/tasks/{gated}/approve")).status_code == 200
@@ -303,14 +304,16 @@ def test_an_agent_rebuilt_while_changes_wait_is_the_one_used_after_them(tmp_path
         client.post(_url("/pipelines"), json=FAST)
         gated = _gate(client)
         old = runtime._agent_instances[PROJECT]["swe"]
-        assert client.put(_url("/pipelines/fast"), json={"seats": ["pm", "swe", "qa"]}).status_code == 202
+        assert client.put(_url("/pipelines/fast"), json={"seats": ["pm", "swe", "qa"]}).status_code == 200
         assert client.put(_url("/agents/swe"), json={"prompt": "改過的 SWE"}).status_code == 202
         new = runtime._agent_instances[PROJECT]["swe"]
         assert new is not old
+        assert runtime.orchestrators[PROJECT].orchestrator("fast")._agents["swe"] is new  # idle line: at once
         assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "swe"]}).status_code == 202
         assert client.post(_url(f"/tasks/{gated}/approve")).status_code == 200
         wait_status(client, gated, "done")
         assert runtime.orchestrators[PROJECT]._agents["swe"] is new
+        assert runtime.orchestrators[PROJECT].orchestrator("main")._agents["swe"] is new
         _run(client)
         _run(client, pipeline="fast")
 
@@ -323,8 +326,8 @@ def test_an_agent_deleted_while_changes_wait_leaves_both_lines(tmp_path):
         assert client.post(_url("/agents"), json={**DESIGNER, "pipeline_id": "fast", "after": "pm"}).status_code == 201
         assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "designer", "swe", "qa"]}).status_code == 200
         gated = _gate(client, pipeline="fast")
-        assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "designer", "swe"]}).status_code == 202
-        assert client.delete(_url("/agents/designer")).status_code == 202
+        assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "designer", "swe"]}).status_code == 200
+        assert client.delete(_url("/agents/designer")).status_code == 202  # fast is busy with the task
         assert client.post(_url(f"/tasks/{gated}/approve")).status_code == 200
         wait_status(client, gated, "done")
         assert all("designer" not in line["seats"] for line in _lines(client).values())
