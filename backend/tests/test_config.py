@@ -134,3 +134,35 @@ def test_empty_key_ignored_but_set_key_detected(monkeypatch):
     assert is_mock_mode() is False
     assert len(providers) == 1
     assert providers[0].name == "anthropic"
+
+
+# ---- spend ceilings: a typed value that cannot be read is not silent ----
+
+
+@pytest.mark.parametrize("name,getter", [("DAILY_BUDGET_USD", "get_daily_budget_usd"),
+                                         ("PROJECT_BUDGET_USD", "get_project_budget_usd")])
+def test_unreadable_budget_warns_that_no_ceiling_applies(monkeypatch, caplog, name, getter):
+    import config
+
+    monkeypatch.setenv(name, "2usd")
+    with caplog.at_level("WARNING", logger="config"):
+        assert getattr(config, getter)() is None
+    assert any(name in r.message and "NO spend ceiling" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("value", ["", "  ", "0", "-3"])
+def test_empty_or_zero_budget_is_a_quiet_off_switch(monkeypatch, caplog, value):
+    import config
+
+    monkeypatch.setenv("PROJECT_BUDGET_USD", value)
+    with caplog.at_level("WARNING", logger="config"):
+        assert config.get_project_budget_usd() is None
+    assert not caplog.records
+
+
+def test_valid_budget_is_read(monkeypatch):
+    import config
+
+    monkeypatch.setenv("PROJECT_BUDGET_USD", " 2 ")
+    monkeypatch.setenv("DAILY_BUDGET_USD", "0.5")
+    assert (config.get_project_budget_usd(), config.get_daily_budget_usd()) == (2.0, 0.5)

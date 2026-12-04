@@ -335,6 +335,13 @@ class FactoryRuntime:
                 "return simulated output."
             )
 
+        daily, per_project = config.get_daily_budget_usd(), config.get_project_budget_usd()
+        logger.info(
+            "Spend ceilings: daily %s, per project %s",
+            "none" if daily is None else f"${daily:g}",
+            "none" if per_project is None else f"${per_project:g}",
+        )
+
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         for project in scan_projects(self.projects_dir):
             self.ensure_project(project.id)

@@ -51,15 +51,16 @@
 
 ## 後續待辦（不在本規格範圍，2026-12-03 使用者同意列入）
 
-- **自動偵測專案語言並預選範本**：目前執行站完全手動（選範本、開開關、新增「執行」座位），沒有任何程式會看專案內容。想法：專案根目錄有 `go.mod` → 預選 Go 範本，有 `pom.xml` → 預選 Java 範本，仍由使用者在「執行環境」面板確認。
-  相關限制：沙盒沒有網路；Go 只能用標準函式庫；Java 只有 JDK 與 JUnit 5.10.2；沙盒內是專案資料夾的副本（排除 `.env*`、`.git/`、`agents/`、`deliverables/`、`logs/`、`node_modules/`、符號連結，上限 20 MB）疊上 SWE 這次輸出的檔案。（2026-12-03 更正：先前這句寫成「只有 SWE 輸出的檔案」是錯的，`build_workspace` 一直是專案副本＋疊加。）
-- **預算上限不吃命令列設定**：容器讀 `.env` 的 `DAILY_BUDGET_USD`／`PROJECT_BUDGET_USD`（5／20），做付費測試要另外用 override 檔覆蓋。
 - 「執行環境」面板的指令以空白切開、不支援引號；需要時改成每個參數一個欄位。
 - 「執行環境」入口目前在操作列，原規格寫「Header 選單」。
 - `backend/Dockerfile` 的 `python:3.11-slim` 尚未釘 digest（runner 的已釘）。
 - 多條 pipeline：見 `specs/live-action-hud`（階段 4、5，Tasks 41–47、F16、F17），尚未開始，需先重新確認規格。
 
 ### 已處理（2026-12-03）
+
+- **預算上限不吃命令列設定**（AC13 時踩到：容器只讀 `.env` 的 5／20，shell 設的 2 沒生效，是檢查才發現）：`docker-compose.yml` 的 backend 明確傳 `DAILY_BUDGET_USD`／`PROJECT_BUDGET_USD`（`${VAR:-}`），優先順序 shell → `.env` → 空（無上限）；用 `docker compose config` 驗證四種情況（只有 `.env`、指令列覆蓋、完全沒設、疊加 `compose.runner.yml`），並在真容器內確認。另外：填了但讀不懂的上限（如 `2usd`）現在會在日誌警告「沒有套用上限」（以前靜默當成沒設）；後端啟動時印出生效的上限。
+
+- **自動偵測專案語言並預選範本：決定不做**（使用者同意，2026-12-03）。理由：範本是專案一次性設定、只省一次點擊；範本還決定 SWE 的提示（要在 SWE 動手前就選好），QA 讀程式碼取代不了真實執行；混合語言專案（例如 payment-guardian：Go core＋Android＋iOS）與全新專案偵測不到或會猜錯。頂多之後在「執行環境」面板加一行不自動套用的提示。
 
 - **新專案放進專案區會立刻在 Mock 下自己跑一次任務**（AC13 時踩到）：新增 `AUTO_START_TASKS`（預設 true，行為與 Quickstart 不變）。設成 false 時，從 `tasks.yaml` 找到的待辦任務（啟動時、重啟後、之後新增的）留在待辦匣，任務詳情顯示「開始這張任務」，對應 `POST /api/projects/{p}/tasks/{id}/start`（202；已排入佇列／執行中／已結束回 409；未知任務 404）。只適用 `TASK_STORE=db`；畫面上新增的任務一律立刻開始。使用者選定此方案（2026-12-03）。
 

@@ -101,6 +101,11 @@ API 也只接受 Mock 與 Claude 模型。
      PROJECT_BUDGET_USD=2      # 強烈建議：單一專案的花費上限（美元）
      ```
 
+     預算上限也可以直接打在指令列，**指令列優先於 `.env`**：`PROJECT_BUDGET_USD=2 DAILY_BUDGET_USD=2 docker compose up`。
+     優先順序是 shell → `.env` → 空（沒有上限）。後端啟動時會在日誌印出生效的上限
+     （`Spend ceilings: daily $2, per project $2`）；如果填的值讀不懂（例如 `2usd`），日誌會警告「沒有套用上限」，
+     而不是默默當成沒設。
+
    - **本機直接執行**（`uvicorn`、煙霧腳本）：`.env` **不會**被讀取，要先把變數放進目前的 shell。
      兩種方式擇一（路徑以 `backend/` 為目前目錄）：
 
