@@ -34,6 +34,50 @@ const commandInputs = () => screen.getAllByLabelText(/^第 \d+ 個指令$/) as H
 const last = (api: ReturnType<typeof stubApi>) => (api.putExecution as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1];
 const ok = (effective: "now" | "next_task", over = {}) => ({ ...executionOverview({ enabled: true, mode: "fake", ...over }), effective });
 
+describe("quotes in a command", () => {
+  it("an argument with spaces is written in quotes and sent as one argument", async () => {
+    const saved = { ...executionOverview({ enabled: true, mode: "fake" }) };
+    const api = mount({ enabled: false, mode: "fake" }, { putExecution: vi.fn().mockResolvedValue({ ...saved, effective: "now" }) });
+    await screen.findByTestId("runner-status");
+    await userEvent.selectOptions(label("範本"), "go");
+    await userEvent.click(screen.getByRole("button", { name: "新增指令" }));
+    const box = commandInputs()[3]!;
+    await userEvent.click(box);
+    await userEvent.paste('go -C core test -run "Test One|Test Two" ./...');
+    await userEvent.click(label(/^啟用執行站/));
+    await save();
+    expect(last(api).commands[3].argv).toEqual(["go", "-C", "core", "test", "-run", "Test One|Test Two", "./..."]);
+  });
+
+  it("an unterminated quote is named next to that command and nothing is sent", async () => {
+    const api = mount({ enabled: false, mode: "fake" });
+    await screen.findByTestId("runner-status");
+    await userEvent.selectOptions(label("範本"), "go");
+    await userEvent.click(label(/^啟用執行站/));
+    await userEvent.click(commandInputs()[1]!);
+    await userEvent.paste(' -run "oops');
+    expect(commandInputs()[1]).toHaveAttribute("aria-invalid", "true");
+    expect(commandInputs()[1]).toHaveAccessibleDescription(/引號.*沒有結束/);
+    await save();
+    expect(screen.getByRole("alert")).toHaveTextContent("第 2 個指令：引號（\"）沒有結束");
+    expect(api.putExecution).not.toHaveBeenCalled();
+  });
+
+  it("the hint says what is supported", async () => {
+    mount();
+    await screen.findByTestId("runner-status");
+    expect(screen.getByText(/參數裡有空白時用引號包起來/)).toBeInTheDocument();
+    expect(screen.getByText(/不會經過 shell/)).toBeInTheDocument();
+  });
+
+  it("template commands load and show exactly as before (no stray quotes)", async () => {
+    mount({ enabled: false, mode: "fake" });
+    await screen.findByTestId("runner-status");
+    await userEvent.selectOptions(label("範本"), "go");
+    expect(commandInputs().map((i) => i.value)).toEqual(["gofmt -l .", "go build ./...", "go test ./..."]);
+  });
+});
+
 describe("尚未儲存的提示", () => {
   it("sameSettings ignores key order but sees a changed command", () => {
     const a = { ...GO } as never;
@@ -80,6 +124,8 @@ describe("helpers", () => {
     expect(argvText(["go", "build", "./..."])).toBe("go build ./...");
     expect(parseArgv("  go   test  ./... ")).toEqual(["go", "test", "./..."]);
     expect(parseArgv("   ")).toEqual([]);
+    expect(parseArgv('go test -run "Test One"')).toEqual(["go", "test", "-run", "Test One"]);
+    expect(argvText(["go", "test", "-run", "Test One"])).toBe('go test -run "Test One"');
   });
   it("runner texts", () => {
     expect(runnerText({ mode: "off", ok: false }).text).toContain("RUNNER_MODE=off");

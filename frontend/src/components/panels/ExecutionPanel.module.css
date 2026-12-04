@@ -32,3 +32,5 @@
 
 .dirty { margin: 0; font-size: var(--fs-sm); font-weight: 700; color: var(--wait); display: inline-flex; align-items: center; gap: 6px; }
 .dirty::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+
+.rowErr { flex: 0 0 100%; margin: 0; font-size: var(--fs-sm); color: var(--bad); }
