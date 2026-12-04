@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+import config
 from core.execution import templates
 from tests.test_execution_api import (  # noqa: F401  (the env fixture comes with the module)
     PROJECT,
@@ -19,6 +20,10 @@ from tests.test_execution_api import (  # noqa: F401  (the env fixture comes wit
     fake_world,
     go_settings,
     wait_status,
+)
+
+pytestmark = pytest.mark.skipif(
+    config.get_pipeline_engine() != "langgraph", reason="the execution endpoints write only with the graph engine"
 )
 
 JAVA = {k: v for k, v in templates.get_template("java").model_dump().items() if k != "enabled"}

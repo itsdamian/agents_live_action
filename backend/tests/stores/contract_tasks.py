@@ -168,6 +168,22 @@ class TaskRepositoryContract:
 
         self.run(scenario())
 
+    def test_create_and_insert_keep_the_line_a_task_names(self, repo):
+        self.need("pipeline_id")
+
+        async def scenario():
+            routed = await repo.create(self.PROJECT, "on the go line", pipeline_id="go-line")
+            plain = await repo.create(self.PROJECT, "anywhere")
+            assert (routed.pipeline_id, plain.pipeline_id) == ("go-line", None)
+            assert (await repo.get(self.PROJECT, routed.id)).pipeline_id == "go-line"
+            assert (await repo.get(self.PROJECT, plain.id)).pipeline_id is None
+            await self.seed(repo, self.PROJECT, make("task-050", pipeline_id="java-line"))
+            assert (await repo.get(self.PROJECT, "task-050")).pipeline_id == "java-line"
+            pending = {t.id: t.pipeline_id for t in await repo.list_pending(self.PROJECT)}
+            assert pending == {routed.id: "go-line", plain.id: None, "task-050": "java-line"}
+
+        self.run(scenario())
+
     def test_create_continues_after_the_highest_existing_id(self, repo):
         async def scenario():
             await self.seed(repo, self.PROJECT, make("task-007"))

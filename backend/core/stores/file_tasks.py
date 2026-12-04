@@ -78,7 +78,10 @@ class FileTaskRepository:
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
+        # File mode has one line only (plan 10.2: no multi-pipeline without the database), so the
+        # requested line is not written to tasks.yaml.
         return await asyncio.to_thread(
             append_task, self._project_path(project_id), title, description, priority, approval
         )

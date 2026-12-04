@@ -22,10 +22,17 @@ from fastapi import WebSocket
 logger = logging.getLogger(__name__)
 
 
-def make_event(event: str, project_id: str, data: dict) -> dict:
-    """Build the uniform event envelope pushed to clients."""
+def make_event(event: str, project_id: str, data: dict, pipeline_id: str | None = None) -> dict:
+    """Build the uniform event envelope pushed to clients.
 
-    return {"event": event, "project_id": project_id, "data": data}
+    ``pipeline_id`` names the line the event belongs to (multi-pipeline, plan 10.1); it is added only
+    when given, so every envelope without one stays exactly as it was.
+    """
+
+    message = {"event": event, "project_id": project_id, "data": data}
+    if pipeline_id is not None:
+        message["pipeline_id"] = pipeline_id
+    return message
 
 
 class WSManager:
@@ -69,7 +76,7 @@ class WSManager:
 
         await websocket.send_json(make_event(event, project_id, data))
 
-    async def broadcast(self, project_id: str, event: str, data: dict) -> None:
+    async def broadcast(self, project_id: str, event: str, data: dict, pipeline_id: str | None = None) -> None:
         """Push an event to every client watching ``project_id``.
 
         Dead connections are pruned instead of raising (a client that vanished
@@ -79,7 +86,7 @@ class WSManager:
         group = self._connections.get(project_id)
         if not group:
             return
-        message = make_event(event, project_id, data)
+        message = make_event(event, project_id, data, pipeline_id)
         dead: list[WebSocket] = []
         for websocket in list(group):
             try:

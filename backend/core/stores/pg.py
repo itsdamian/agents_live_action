@@ -61,6 +61,7 @@ def _task_from_row(row: TaskRow) -> Task:
         approval=Approval(row.approval),
         rework_count=row.rework_count,
         max_reworks=row.max_reworks,
+        pipeline_id=row.pipeline_id,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -90,6 +91,7 @@ class PgTaskRepository:
                 priority=Priority(task.priority).value,
                 status=Status(task.status).value,
                 approval=Approval(task.approval).value,
+                pipeline_id=task.pipeline_id,
                 rework_count=task.rework_count,
                 max_reworks=task.max_reworks,
                 source=source,
@@ -154,6 +156,7 @@ class PgTaskRepository:
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
         title = title.strip()
         if not title:
@@ -176,6 +179,7 @@ class PgTaskRepository:
                 description=description.strip() or title,
                 priority=Priority(priority),
                 approval=Approval(approval),
+                pipeline_id=pipeline_id,
                 status=Status.PENDING,
                 created_at=now,
                 updated_at=now,
@@ -189,6 +193,7 @@ class PgTaskRepository:
                     priority=task.priority.value,
                     status=task.status.value,
                     approval=task.approval.value,
+                    pipeline_id=task.pipeline_id,
                     rework_count=0,
                     max_reworks=task.max_reworks,
                     source="api",
@@ -569,7 +574,7 @@ class PgProjectRepository:
                             project_id=project_id, id=task.id, title=task.title,
                             description=task.description, priority=Priority(task.priority).value,
                             status=Status(task.status).value, approval=Approval(task.approval).value,
-                            rework_count=task.rework_count, max_reworks=task.max_reworks,
+                            pipeline_id=task.pipeline_id, rework_count=task.rework_count, max_reworks=task.max_reworks,
                             source=item.source, source_hash=item.source_hash,
                             created_at=task.created_at, updated_at=task.updated_at,
                         )
@@ -612,7 +617,7 @@ def _agent_from_row(row: AgentRow) -> AgentRecord:
 def _pipeline_from_row(row: PipelineRow) -> PipelineRecord:
     pending = None if row.pending_seats is None else tuple(row.pending_seats)
     return PipelineRecord(id=row.id, name=row.name, is_default=row.is_default, seats=tuple(row.seats),
-                          pending_seats=pending, updated_at=row.updated_at)
+                          pending_seats=pending, route=deepcopy(row.route), updated_at=row.updated_at)
 
 
 class PgLineupRepository:
@@ -699,14 +704,15 @@ class PgLineupRepository:
     def _pipeline_values(self, project_id: str, record: PipelineRecord, now: datetime) -> dict:
         pending = None if record.pending_seats is None else list(record.pending_seats)
         return dict(project_id=project_id, id=record.id, name=record.name, is_default=record.is_default,
-                    seats=list(record.seats), pending_seats=pending, route=None, updated_at=now)
+                    seats=list(record.seats), pending_seats=pending,
+                    route=None if record.route is None else deepcopy(record.route), updated_at=now)
 
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         values = self._pipeline_values(project_id, record, self._clock())
         stmt = pg_insert(PipelineRow).values(**values)
         stmt = stmt.on_conflict_do_update(
             index_elements=["project_id", "id"],
-            set_={k: stmt.excluded[k] for k in ("name", "is_default", "seats", "pending_seats", "updated_at")},
+            set_={k: stmt.excluded[k] for k in ("name", "is_default", "seats", "pending_seats", "route", "updated_at")},
         )
         async with self._sessions.begin() as session:
             await session.execute(stmt)

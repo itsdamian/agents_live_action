@@ -250,6 +250,27 @@ class LineupRepositoryContract:
 
         self.run(scenario())
 
+    def test_a_line_keeps_its_route(self, repos):
+        lineup, _ = repos
+
+        async def scenario():
+            await lineup.import_initial(self.PROJECT, [*BUILTINS, custom("designer")], [MAIN])
+            route = {"title_regex": "go|golang", "priority_in": ["high", "critical"]}
+            await lineup.save_pipeline(self.PROJECT, PipelineRecord("go-line", "Go 線", False, ("designer",), route=route))
+            stored = await lineup.get_pipeline(self.PROJECT, "go-line")
+            assert stored.route == route
+            stored.route["priority_in"].append("low")  # a copy: the store is not changed
+            assert (await lineup.get_pipeline(self.PROJECT, "go-line")).route == route
+            assert (await lineup.get_pipeline(self.PROJECT, "main")).route is None
+            # Replacing the line replaces its route too (None clears it).
+            await lineup.save_pipeline(self.PROJECT, PipelineRecord("go-line", "Go 線", False, ("designer",)))
+            assert (await lineup.get_pipeline(self.PROJECT, "go-line")).route is None
+            await lineup.save_pipeline(self.PROJECT, PipelineRecord("go-line", "Go 線", False, ("designer",), route=route))
+            assert await lineup.set_pending_seats(self.PROJECT, "go-line", ["designer", "qa"]) is True
+            assert (await lineup.get_pipeline(self.PROJECT, "go-line")).route == route
+
+        self.run(scenario())
+
     def test_pending_seats_are_set_and_cleared(self, repos):
         lineup, _ = repos
 

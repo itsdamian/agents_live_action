@@ -336,3 +336,114 @@ def execution_mode_for(lineup: Lineup, seat_id: str, templates) -> tuple[str, st
         before = joined(seats[:index])
         return ("report", before) if before else None
     return None
+
+
+# -- several lines and choosing one (plan 10.1, 10.2a E-d) -------------------------------------------
+# A project has 1-3 lines, exactly one of them the default. A task goes to the line it names; else to
+# the first non-default line (in the order given, which the stores keep as "default first, then id")
+# whose ``route`` matches it; else to the default. A rule is ``{"title_regex"?: str,
+# "priority_in"?: [priority, ...]}``: every key given has to match (a regex anywhere in the title, case
+# insensitive). The default line has no rule: it is where everything else goes.
+
+ROUTE_KEYS = ("title_regex", "priority_in")
+ROUTE_REGEX_MAX = 200
+PRIORITIES = ("critical", "high", "medium", "low")
+
+
+def validate_route(route, *, is_default: bool = False, field: str = "route") -> list[dict]:
+    """Errors of one line's rule (``None`` = no rule, always fine)."""
+
+    if route is None:
+        return []
+    if is_default:
+        return [_error(field, "預設線不用設規則：其他線都不符合的任務就會走它")]
+    if not isinstance(route, dict):
+        return [_error(field, "規則必須是物件（title_regex、priority_in）或 null")]
+    errors: list[dict] = []
+    extra = sorted(set(route) - set(ROUTE_KEYS))
+    if extra:
+        errors.append(_error(field, f"規則只能有 title_regex、priority_in，多了：{'、'.join(map(str, extra))}"))
+    if not any(k in route for k in ROUTE_KEYS):
+        errors.append(_error(field, "規則至少要有 title_regex 或 priority_in 其中一個"))
+    if "title_regex" in route:
+        pattern = route["title_regex"]
+        if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > ROUTE_REGEX_MAX:
+            errors.append(_error(f"{field}.title_regex", f"title_regex 必須是 1–{ROUTE_REGEX_MAX} 字的正規表示式"))
+        else:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                errors.append(_error(f"{field}.title_regex", f"title_regex 不是合格的正規表示式：{exc}"))
+    if "priority_in" in route:
+        values = route["priority_in"]
+        if (not isinstance(values, list) or not values or len(set(values)) != len(values)
+                or not all(v in PRIORITIES for v in values)):
+            errors.append(_error(f"{field}.priority_in", f"priority_in 必須是不重複的清單，值只能是 {'、'.join(PRIORITIES)}"))
+    return errors
+
+
+def validate_pipelines(pipelines: Sequence, roster: Mapping[str, object]) -> list[dict]:
+    """Errors of a project's lines as a whole. Each item has ``id``, ``is_default``, ``seats`` and
+    ``route`` (a ``PipelineRecord`` or anything alike); ``roster`` as for ``validate_lineup``.
+
+    1-3 lines, distinct ids, exactly one default; every line checked on its own (``validate_lineup``,
+    so a run seat needs a make seat in front of it *on that line*) and its rule. One agent may sit on
+    several lines.
+    """
+
+    pipelines = list(pipelines)
+    errors: list[dict] = []
+    if not 1 <= len(pipelines) <= MAX_PIPELINES:
+        errors.append(_error("pipelines", f"一個專案要有 1–{MAX_PIPELINES} 條線"))
+    ids = [p.id for p in pipelines]
+    duplicates = sorted({i for i in ids if ids.count(i) > 1})
+    if duplicates:
+        errors.append(_error("pipelines", f"線的 id 重複：{'、'.join(duplicates)}"))
+    if pipelines and sum(bool(p.is_default) for p in pipelines) != 1:
+        errors.append(_error("pipelines", "必須剛好有一條預設線"))
+    for p in pipelines:
+        where = f"pipelines[{p.id}]"
+        for e in validate_lineup(p.seats, roster):
+            errors.append(_error(f"{where}.{e['field']}", e["message"]))
+        errors += validate_route(getattr(p, "route", None), is_default=bool(p.is_default), field=f"{where}.route")
+    return errors
+
+
+def route_matches(route: Mapping | None, title: str, priority: str) -> bool:
+    """Does a task with this title and priority match the rule? ``None`` matches nothing."""
+
+    if not route:
+        return False
+    pattern = route.get("title_regex")
+    if pattern is not None:
+        try:
+            if re.search(pattern, title or "", re.IGNORECASE) is None:
+                return False
+        except re.error:
+            return False
+    allowed = route.get("priority_in")
+    if allowed is not None and str(priority) not in allowed:
+        return False
+    return True
+
+
+def select_pipeline(pipelines: Sequence, *, requested: str | None, title: str,
+                    priority: str) -> tuple[str, str | None]:
+    """The line a task goes to, and a warning (Traditional Chinese) when its request can not be kept.
+
+    ``pipelines`` as for ``validate_pipelines``, in order (default first, then by id). ``requested``
+    is the task's own ``pipeline_id``: kept when that line exists; a line that no longer exists falls
+    back to the default with a warning. Without one, the first non-default line whose rule matches,
+    else the default.
+    """
+
+    pipelines = list(pipelines)
+    default = next((p.id for p in pipelines if p.is_default), pipelines[0].id if pipelines else DEFAULT_PIPELINE_ID)
+    if requested:
+        if any(p.id == requested for p in pipelines):
+            return requested, None
+        return default, f"找不到任務指定的線「{requested}」，改走預設線「{default}」"
+    for p in pipelines:
+        if not p.is_default and route_matches(getattr(p, "route", None), title, priority):
+            return p.id, None
+    return default, None

@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 
 class Priority(StrEnum):
@@ -67,9 +67,21 @@ class Task(BaseModel):
     approval: Approval = Approval.NONE
     rework_count: int = 0
     max_reworks: int = 3
+    # The line this task asked for (multi-pipeline, plan 10.1); None = chosen by the lines' rules,
+    # else the default line. A line that no longer exists falls back to the default too.
+    pipeline_id: str | None = None
     created_at: datetime
     updated_at: datetime
     # Per-station outputs, populated as the task flows through the pipeline.
     pm_output: str | None = Field(default=None)
     swe_output: str | None = Field(default=None)
     qa_output: str | None = Field(default=None)
+
+    @model_serializer(mode="wrap")
+    def _drop_unset_pipeline(self, handler):
+        # A task that names no line dumps exactly as before multi-pipeline (snapshot, tasks.yaml,
+        # REST): the key appears only when set.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("pipeline_id") is None:
+            data.pop("pipeline_id", None)
+        return data

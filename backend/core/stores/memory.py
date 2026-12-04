@@ -107,6 +107,7 @@ class InMemoryTaskRepository:
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
         title = title.strip()
         if not title:
@@ -123,6 +124,7 @@ class InMemoryTaskRepository:
             description=description.strip() or title,
             priority=Priority(priority),
             approval=Approval(approval),
+            pipeline_id=pipeline_id,
             status=Status.PENDING,
             created_at=now,
             updated_at=now,
@@ -449,14 +451,21 @@ class InMemoryLineupRepository:
 
     async def list_pipelines(self, project_id: str) -> list[PipelineRecord]:
         records = self._pipelines.get(project_id, {}).values()
-        return sorted(records, key=lambda p: (not p.is_default, p.id))
+        return [self._out(p) for p in sorted(records, key=lambda p: (not p.is_default, p.id))]
 
     async def get_pipeline(self, project_id: str, pipeline_id: str) -> PipelineRecord | None:
-        return self._pipelines.get(project_id, {}).get(pipeline_id)
+        record = self._pipelines.get(project_id, {}).get(pipeline_id)
+        return None if record is None else self._out(record)
+
+    @staticmethod
+    def _out(record: PipelineRecord) -> PipelineRecord:
+        # The route is the only mutable part: hand out a copy, as a database would.
+        return record if record.route is None else replace(record, route=deepcopy(record.route))
 
     def _pipeline(self, record: PipelineRecord) -> PipelineRecord:
         pending = None if record.pending_seats is None else tuple(record.pending_seats)
-        return replace(record, seats=tuple(record.seats), pending_seats=pending, updated_at=self._clock())
+        route = None if record.route is None else deepcopy(record.route)
+        return replace(record, seats=tuple(record.seats), pending_seats=pending, route=route, updated_at=self._clock())
 
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         self._pipelines.setdefault(project_id, {})[record.id] = self._pipeline(record)

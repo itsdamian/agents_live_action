@@ -19,7 +19,7 @@ from tests.stores.contract_tasks import TaskRepositoryContract, make
 
 class TestFileTasks(TaskRepositoryContract):
     UNSUPPORTED = frozenset(
-        {"insert_if_absent", "get_meta", "set_rework_count", "update_pending_content"}
+        {"insert_if_absent", "get_meta", "set_rework_count", "update_pending_content", "pipeline_id"}
     )
 
     def make_repo(self, tmp_path):

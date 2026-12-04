@@ -191,6 +191,7 @@ class TaskRepository(Protocol):
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
         """Create a pending task with the next free ``task-NNN`` id (source ``api``).
 
@@ -382,6 +383,9 @@ class PipelineRecord:
     is_default: bool
     seats: tuple[str, ...]
     pending_seats: tuple[str, ...] | None = None
+    # Which tasks go to this line when they name none (``{"title_regex"?, "priority_in"?}``);
+    # None = no rule. Checked by ``models.lineup.validate_route`` (plan 10.1).
+    route: dict | None = None
     updated_at: datetime | None = None
 
 
