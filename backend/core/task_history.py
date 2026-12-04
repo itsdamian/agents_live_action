@@ -86,10 +86,13 @@ class HistoryRecorder:
         usage,
         seats: Callable[[str], list[dict]] | None = None,
         clock: Callable[[], datetime] = datetime.now,
+        pipeline: Callable[[str], str | None] | None = None,
     ) -> None:
         self._runs = runs
         self._usage = usage
         self._seats = seats or (lambda project_id: [dict(s) for s in DEFAULT_SEATS])
+        # The line of the task in flight (plan 10.1); None lets the repository use the default.
+        self._pipeline = pipeline or (lambda project_id: None)
         self._clock = clock
         self._open: dict[tuple[str, str], RunRecord] = {}  # (project, task) -> the run in progress
 
@@ -129,8 +132,12 @@ class HistoryRecorder:
         # A run left open (the task was re-queued, or a crash) will never be finished.
         await self._runs.supersede_open_runs(project_id, task_id, reason=REASON_SUPERSEDED, finished_at=now)
         self._open[(project_id, task_id)] = await self._runs.open_run(
-            project_id, task_id, started_at=now, seats=self._seats(project_id)
+            project_id, task_id, started_at=now, seats=self._seats(project_id), **self._line(project_id)
         )
+
+    def _line(self, project_id: str) -> dict:
+        pipeline_id = self._pipeline(project_id)
+        return {} if pipeline_id is None else {"pipeline_id": pipeline_id}
 
     async def _run(self, project_id: str, task_id: str) -> RunRecord:
         """The task's run in progress: from memory, else the newest unfinished one, else new."""
@@ -141,7 +148,8 @@ class HistoryRecorder:
             run = await self._runs.find_open_run(project_id, task_id)  # continued after a restart
             if run is None:
                 run = await self._runs.open_run(
-                    project_id, task_id, started_at=self._clock(), seats=self._seats(project_id)
+                    project_id, task_id, started_at=self._clock(), seats=self._seats(project_id),
+                    **self._line(project_id),
                 )
             self._open[key] = run
         return run

@@ -254,7 +254,7 @@ class FactoryRuntime:
         # the default pipeline's name, per project (kept current by every roster change).
         self._rosters: dict[str, list[AgentRecord]] = {}
         self._agent_instances: dict[str, dict[str, BaseAgent]] = {}
-        self._pipeline_names: dict[str, str] = {}
+        self._pipeline_names: dict[str, dict[str, str]] = {}  # project -> line id -> name
         # The project's default LLM (``projects.settings.llm``, plan D21) and every agent's
         # resolved LLM (AgentView ``effective_llm``), per project.
         self._project_llms: dict[str, object] = {}
@@ -321,6 +321,7 @@ class FactoryRuntime:
                     self.run_repo,
                     usage=self.usage_repo or TrackerUsage(self.usage_tracker),
                     seats=self.current_seats,
+                    pipeline=self.current_pipeline_id,
                 )
 
         providers = config.get_configured_providers()
@@ -817,10 +818,10 @@ class FactoryRuntime:
         await self._recover_in_flight(project_id)
         # Also starts the done / failed counters from the database (before the worker starts).
         await self._refresh_task_cache(project_id)
-        if pending_seats is not None:
+        for pipeline_id, seat_ids in (pending_seats or {}).items():
             # After the gates are restored: a resumed task keeps the line busy until it is done,
             # so request_lineup defers the change to the next task (plan D17, 2026-11-23).
-            await self._apply_stored_pending(project_id, orchestrator, pending_seats)
+            await self._apply_stored_pending(project_id, orchestrator, seat_ids, pipeline_id)
         if self._lineup_in_db():
             await self._settle_leaving(project_id, orchestrator)
         pending = await self.task_repo.list_pending(project_id)
@@ -851,32 +852,46 @@ class FactoryRuntime:
         await self._refresh_roster(project_id)
         ids = {r.id for r in self._rosters[project_id] if not r.builtin}
         self._leaving[project_id] = set(await self.lineup_repo.list_leaving(project_id)) & ids
-        record = await self.lineup_repo.get_pipeline(project_id, DEFAULT_PIPELINE_ID)
-        if record is None:  # the import always writes it; a database edited by hand may not have it
+        records = await self.lineup_repo.list_pipelines(project_id)  # the default first
+        if not records or not records[0].is_default:
+            # The import always writes it; a database edited by hand may not have it.
             record = PipelineRecord(DEFAULT_PIPELINE_ID, DEFAULT_PIPELINE_NAME, True, DEFAULT_LINEUP.ids)
             await self.lineup_repo.save_pipeline(project_id, record)
-        self._pipeline_names[project_id] = record.name
-        try:
-            orchestrator.adopt_lineup(self._lineup_of(project_id, record.seats, leaving_ok=True),
-                                      self._agent_instances[project_id])
-        except ValueError as exc:
-            logger.warning("Project %s: the stored seats %s can not run (%s); using %s",
-                           project_id, list(record.seats), exc, list(DEFAULT_LINEUP.ids))
-            orchestrator.adopt_lineup(DEFAULT_LINEUP, self._agent_instances[project_id])
-        return record.pending_seats
+            records = [record, *[r for r in records if r.id != DEFAULT_PIPELINE_ID]]
+        lineups: list[Lineup] = []
+        for record in records:
+            try:
+                lineup = self._lineup_of(project_id, record.seats, record.id, leaving_ok=True)
+                if errors := lineup_errors(lineup):
+                    raise InvalidLineup(errors)
+            except ValueError as exc:
+                if not record.is_default:
+                    logger.warning("Project %s: line %s with the seats %s can not run (%s); leaving it out",
+                                   project_id, record.id, list(record.seats), exc)
+                    continue
+                logger.warning("Project %s: the stored seats %s can not run (%s); using %s",
+                               project_id, list(record.seats), exc, list(DEFAULT_LINEUP.ids))
+                lineup = replace(DEFAULT_LINEUP, pipeline_id=record.id)
+            lineups.append(lineup)
+        kept = {lineup.pipeline_id for lineup in lineups}
+        self._pipeline_names[project_id] = {r.id: r.name for r in records if r.id in kept}
+        orchestrator.adopt_lines(lineups, self._agent_instances[project_id],
+                                 routes={r.id: r.route for r in records})
+        return {r.id: r.pending_seats for r in records if r.id in kept and r.pending_seats is not None}
 
-    async def _apply_stored_pending(self, project_id: str, orchestrator, seat_ids) -> None:
+    async def _apply_stored_pending(self, project_id: str, orchestrator, seat_ids,
+                                    pipeline_id: str = DEFAULT_PIPELINE_ID) -> None:
         """Hand the seats the previous process left pending to ``request_lineup``."""
 
         try:
-            lineup = self._lineup_of(project_id, seat_ids)
+            lineup = self._lineup_of(project_id, seat_ids, pipeline_id)
             effective = await orchestrator.request_lineup(
                 lineup, self._agent_instances[project_id], roster=self.roster_views(project_id)
             )
         except ValueError as exc:
             logger.warning("Project %s: dropping the pending seats %s, they can not run (%s)",
                            project_id, list(seat_ids), exc)
-            await self.lineup_repo.set_pending_seats(project_id, DEFAULT_PIPELINE_ID, None)
+            await self.lineup_repo.set_pending_seats(project_id, pipeline_id, None)
             return
         logger.info("Project %s: pending seats %s applied %s", project_id, list(seat_ids),
                     "now" if effective == "now" else "with the next task")
@@ -890,13 +905,16 @@ class FactoryRuntime:
         """
 
         leaving = self._leaving.get(project_id, set())
-        if leaving and orchestrator.pending_lineup is None and leaving & set(orchestrator.lineup.ids):
-            seats = [s for s in orchestrator.lineup.ids if s not in leaving]
+        for lineup in orchestrator.lines:
+            pid = lineup.pipeline_id
+            if not leaving or orchestrator.pending_lineup_of(pid) is not None or not leaving & set(lineup.ids):
+                continue
+            seats = [s for s in lineup.ids if s not in leaving]
             try:
-                await self._request_lineup(project_id, orchestrator, seats)
+                await self._request_lineup(project_id, orchestrator, seats, pid)
             except ValueError as exc:
-                logger.warning("Project %s: agents %s can not leave the seats (%s); keeping them",
-                               project_id, sorted(leaving), exc)
+                logger.warning("Project %s: agents %s can not leave the seats of line %s (%s); keeping them",
+                               project_id, sorted(leaving), pid, exc)
                 leaving.clear()
                 await self.lineup_repo.set_leaving(project_id, [])
         await self._finish_leaving(project_id)
@@ -921,8 +939,10 @@ class FactoryRuntime:
         orchestrator = self.orchestrators.get(project_id)
         if not leaving or orchestrator is None:
             return None
-        pending = orchestrator.pending_lineup
-        needed = set(orchestrator.lineup.ids) | set(() if pending is None else pending.ids)
+        needed: set[str] = set()
+        for lineup in orchestrator.lines:  # every line, running and pending seats
+            pending = orchestrator.pending_lineup_of(lineup.pipeline_id)
+            needed |= set(lineup.ids) | set(() if pending is None else pending.ids)
         gone = sorted(leaving - needed)
         if not gone:
             return None
@@ -1170,8 +1190,9 @@ class FactoryRuntime:
         names = "、".join(f"「{by_id[agent_id].display_name}」" for agent_id in seated)
         return f"{names}正在任務 {busy} 的座位上，這張任務做完前不能改類型（kind）"
 
-    async def _request_lineup(self, project_id: str, orchestrator, seat_ids) -> str:
-        lineup = self._lineup_of(project_id, seat_ids)
+    async def _request_lineup(self, project_id: str, orchestrator, seat_ids,
+                              pipeline_id: str = DEFAULT_PIPELINE_ID) -> str:
+        lineup = self._lineup_of(project_id, seat_ids, pipeline_id)
         return await orchestrator.request_lineup(
             lineup, self._agent_instances[project_id], roster=self.roster_views(project_id)
         )
@@ -1405,7 +1426,7 @@ class FactoryRuntime:
                                                project_llm=plan.project_llm)
             self._leaving[project_id] = {r.id for r in kept}
             await self.lineup_repo.set_leaving(project_id, sorted(self._leaving[project_id]))
-            self._pipeline_names[project_id] = target.name
+            self._pipeline_names.setdefault(project_id, {})[target.id] = target.name
             await self._refresh_roster(project_id)
             effective = await self._request_lineup(project_id, orchestrator, target.seats)
             return {"agents": self.roster_views(project_id), "pipelines": self.pipeline_views(project_id)}, effective
@@ -1461,14 +1482,17 @@ class FactoryRuntime:
         """``[PipelineView]``: the seats running now and the ones waiting for the next task."""
 
         orchestrator = self.orchestrators.get(project_id)
-        lineup = orchestrator.lineup if orchestrator is not None else DEFAULT_LINEUP
-        pending = orchestrator.pending_lineup if orchestrator is not None else None
-        return [{
-            "id": lineup.pipeline_id,
-            "name": self._pipeline_names.get(project_id, DEFAULT_PIPELINE_NAME),
-            "seats": list(lineup.ids),
-            "pending_seats": None if pending is None else list(pending.ids),
-        }]
+        names = self._pipeline_names.get(project_id, {})
+        views = []
+        for lineup in orchestrator.lines if orchestrator is not None else (DEFAULT_LINEUP,):
+            pending = orchestrator.pending_lineup_of(lineup.pipeline_id) if orchestrator is not None else None
+            views.append({
+                "id": lineup.pipeline_id,
+                "name": names.get(lineup.pipeline_id, DEFAULT_PIPELINE_NAME),
+                "seats": list(lineup.ids),
+                "pending_seats": None if pending is None else list(pending.ids),
+            })
+        return views
 
     async def _recover_in_flight(self, project_id: str) -> None:
         """Deal with the tasks the previous process left in flight (plan D3 (1), D7).
@@ -1665,7 +1689,15 @@ class FactoryRuntime:
         orchestrator = self.orchestrators.get(project_id)
         if orchestrator is None:
             return [dict(s) for s in DEFAULT_SEATS]
-        return [seat.snapshot() for seat in orchestrator.lineup.seats]
+        pid = orchestrator.current_pipeline_id
+        lineup = orchestrator.line(pid) if pid in {l.pipeline_id for l in orchestrator.lines} else orchestrator.lineup
+        return [seat.snapshot() for seat in lineup.seats]
+
+    def current_pipeline_id(self, project_id: str) -> str | None:
+        """The line of the task in flight (``task_runs.pipeline_id``), or ``None``."""
+
+        orchestrator = self.orchestrators.get(project_id)
+        return None if orchestrator is None else orchestrator.current_pipeline_id
 
     def _history_run_repo(self) -> RunRepository | None:
         return self.run_repo if self.task_store == "db" else None
@@ -1727,7 +1759,7 @@ class FactoryRuntime:
                     key = "done_count" if event == "task:completed" else "failed_count"
                     if key in data:
                         data[key] = getattr(orchestrator, key)
-            await self.event_bus.publish(project_id, event, data)
+            await self.event_bus.publish(project_id, event, data, **self._line_of(project_id, event, data))
 
         return forward
 
@@ -1741,7 +1773,7 @@ class FactoryRuntime:
                 }
             elif event == EVENT_AGENT_LEFT:
                 self._live.get(project_id, {}).pop(data.get("agent_id"), None)
-            await self.event_bus.publish(project_id, event, data)
+            await self.event_bus.publish(project_id, event, data, **self._line_of(project_id, event, data))
 
         return forward_live
 
@@ -1750,10 +1782,20 @@ class FactoryRuntime:
         for station in [s for s, entry in live.items() if entry.get("task_id") == task_id]:
             del live[station]
 
-    async def _deliver_to_clients(self, project_id: str, event: str, data: dict) -> None:
+    def _line_of(self, project_id: str, event: str, data: dict) -> dict:
+        """``{"pipeline_id": ...}`` for an event of one line of a project with several, else ``{}``."""
+
+        orchestrator = self.orchestrators.get(project_id)
+        pipeline_id = None if orchestrator is None else orchestrator.event_pipeline_id(event, data)
+        return {} if pipeline_id is None else {"pipeline_id": pipeline_id}
+
+    async def _deliver_to_clients(self, project_id: str, event: str, data: dict,
+                                  pipeline_id: str | None = None) -> None:
         """Event bus subscriber: send the event to the project's WebSocket clients."""
 
-        await self.ws_manager.broadcast(project_id, event, data)
+        # Only an event of one line of a project with several carries the line (plan 10.1).
+        extra = {} if pipeline_id is None else {"pipeline_id": pipeline_id}
+        await self.ws_manager.broadcast(project_id, event, data, **extra)
 
     async def _on_devops_alert(self, alert: DevOpsAlert) -> None:
         data = alert.to_event_data()
@@ -1777,11 +1819,7 @@ class FactoryRuntime:
             )
             orchestrator = self.orchestrators.get(project.id)
             if orchestrator is not None:
-                working = any(
-                    s["status"] == "working"
-                    for s in orchestrator.station_states.values()
-                )
-                project.status = "running" if working else "idle"
+                project.status = "running" if orchestrator.is_working() else "idle"
         return projects
 
     def load_tasks(self, project_id: str) -> list[Task]:
@@ -1825,7 +1863,11 @@ class FactoryRuntime:
             "task_store": self.task_store,
             "force_mock": config.is_force_mock(),
             "agents": self.roster_views(project_id),
-            "pipelines": self.pipeline_views(project_id),
+            # Each line with its stations (plan 10.1); ``pipeline.stations`` stays the default line's.
+            "pipelines": [
+                {**view, "stations": orchestrator.line_stations(view["id"]) if orchestrator is not None else {}}
+                for view in self.pipeline_views(project_id)
+            ],
             "live": {station: dict(entry) for station, entry in self._live.get(project_id, {}).items()},
             "llm": {"project": settings["llm"], **{k: v for k, v in settings.items() if k != "llm"}},
             "runner": self.runner_status(),

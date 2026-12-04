@@ -85,7 +85,9 @@ def test_first_start_imports_the_lineup_after_the_project_row_and_applies_pendin
     first, settings, second, stored = asyncio.run(scenario())
 
     assert [v["id"] for v in first["agents"]] == ["pm", "swe", "qa", "designer"]
-    assert first["pipelines"] == [{"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None}]
+    assert [{k: v for k, v in view.items() if k != "stations"} for view in first["pipelines"]] == [
+        {"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None}]
+    assert set(first["pipelines"][0]["stations"]) == {"pm", "swe", "qa"}  # each line's stations (Task 42)
     assert [n["agent"] for n in settings["migration_notes"]] == ["pm"]
     assert second["pipelines"][0]["seats"] == ["pm", "designer", "swe", "qa"]
     assert stored == (("pm", "designer", "swe", "qa"), None)

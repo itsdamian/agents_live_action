@@ -19,13 +19,14 @@ from typing import Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
-# subscriber(project_id, event, data)
+# subscriber(project_id, event, data), plus ``pipeline_id=`` for an event of one line of a project
+# with several (live-action-hud plan 10.1); never passed for any other event.
 EventHandler = Callable[[str, str, dict], Awaitable[None]]
 
 
 @runtime_checkable
 class EventBus(Protocol):
-    async def publish(self, project_id: str, event: str, data: dict) -> None:
+    async def publish(self, project_id: str, event: str, data: dict, pipeline_id: str | None = None) -> None:
         """Hand ``event`` of ``project_id`` to every subscriber; never raises for a subscriber."""
 
     def subscribe(self, handler: EventHandler) -> Callable[[], None]:
@@ -47,9 +48,10 @@ class InProcessEventBus:
 
         return unsubscribe
 
-    async def publish(self, project_id: str, event: str, data: dict) -> None:
+    async def publish(self, project_id: str, event: str, data: dict, pipeline_id: str | None = None) -> None:
+        extra = {} if pipeline_id is None else {"pipeline_id": pipeline_id}
         for handler in list(self._handlers):  # a copy: handlers may unsubscribe while delivering
             try:
-                await handler(project_id, event, data)
+                await handler(project_id, event, data, **extra)
             except Exception:
                 logger.exception("Event subscriber failed on %s of project %s", event, project_id)

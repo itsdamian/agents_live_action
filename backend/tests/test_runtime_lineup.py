@@ -169,6 +169,12 @@ BUILTIN_VIEWS = [
 DEFAULT_PIPELINE_VIEW = {"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None}
 
 
+def _bare(views: list[dict]) -> list[dict]:
+    """Snapshot ``pipelines`` without each line's ``stations`` (Task 42)."""
+
+    return [{k: v for k, v in view.items() if k != "stations"} for view in views]
+
+
 def _view_core(view: dict) -> dict:
     return {k: view[k] for k in ("id", "display_name", "duty", "kind", "look", "builtin")}
 
@@ -221,7 +227,8 @@ def test_new_snapshot_keys_for_the_default_lineup(tmp_path, mode):
         assert view["llm"] is None
         assert set(view["effective_llm"]) == {"provider", "model", "source", "mock_reason"}
         assert view["effective_llm"]["provider"] == "mock"
-    assert snap["pipelines"] == [DEFAULT_PIPELINE_VIEW]
+    assert _bare(snap["pipelines"]) == [DEFAULT_PIPELINE_VIEW]
+    assert snap["pipelines"][0]["stations"] == {s: IDLE for s in ("pm", "swe", "qa")}
     assert snap["live"] == {}
     json.dumps(snap)  # everything is JSON as it goes over the WebSocket
 
@@ -241,7 +248,7 @@ def test_db_mode_reads_the_roster_and_seats_from_the_lineup_repository(tmp_path)
     designer = snap["agents"][3]
     assert _view_core(designer) == {"id": "designer", "display_name": "設計師", "duty": "畫介面草圖",
                                     "kind": "make", "look": "beret", "builtin": False}
-    assert snap["pipelines"] == [DEFAULT_PIPELINE_VIEW]
+    assert _bare(snap["pipelines"]) == [DEFAULT_PIPELINE_VIEW]
 
 
 @GRAPH_ONLY
@@ -394,7 +401,7 @@ def test_pending_seats_wait_for_the_task_resumed_at_its_gate(tmp_path, lineup_ca
         await runtime.startup()
         try:
             orchestrator = runtime.orchestrators[PROJECT]
-            at_start = runtime.snapshot(PROJECT)["pipelines"]
+            at_start = _bare(runtime.snapshot(PROJECT)["pipelines"])
             record = await world.lineups.get_pipeline(PROJECT, "main")
             stored_at_start = (record.seats, record.pending_seats)
             assert orchestrator.approve("task-001")
@@ -442,7 +449,7 @@ def test_pending_seats_apply_at_startup_when_no_task_is_resumed(tmp_path, lineup
         await runtime.startup()
         try:
             record = await world.lineups.get_pipeline(PROJECT, "main")
-            return runtime.snapshot(PROJECT)["pipelines"], (record.seats, record.pending_seats), events
+            return _bare(runtime.snapshot(PROJECT)["pipelines"]), (record.seats, record.pending_seats), events
         finally:
             await runtime.shutdown()
 
@@ -468,7 +475,7 @@ def test_unusable_pending_seats_are_dropped_with_a_warning(tmp_path, caplog):
         await runtime.startup()
         try:
             record = await world.lineups.get_pipeline(PROJECT, "main")
-            return runtime.snapshot(PROJECT)["pipelines"], (record.seats, record.pending_seats)
+            return _bare(runtime.snapshot(PROJECT)["pipelines"]), (record.seats, record.pending_seats)
         finally:
             await runtime.shutdown()
 
