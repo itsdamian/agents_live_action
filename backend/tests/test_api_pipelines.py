@@ -304,11 +304,16 @@ def test_an_agent_rebuilt_while_changes_wait_is_the_one_used_after_them(tmp_path
         client.post(_url("/pipelines"), json=FAST)
         gated = _gate(client)
         old = runtime._agent_instances[PROJECT]["swe"]
+        fast = runtime.orchestrators[PROJECT].orchestrator("fast")
+        old_fast = fast._agents["swe"]
+        assert old_fast is not old  # every line runs on its own instances (Task 45)
         assert client.put(_url("/pipelines/fast"), json={"seats": ["pm", "swe", "qa"]}).status_code == 200
         assert client.put(_url("/agents/swe"), json={"prompt": "改過的 SWE"}).status_code == 202
         new = runtime._agent_instances[PROJECT]["swe"]
         assert new is not old
-        assert runtime.orchestrators[PROJECT].orchestrator("fast")._agents["swe"] is new  # idle line: at once
+        # The idle line takes its own rebuilt SWE at once.
+        assert fast._agents["swe"] is not old_fast and fast._agents["swe"] is not new
+        assert fast._agents["swe"].config.system_prompt == "改過的 SWE"
         assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "swe"]}).status_code == 202
         assert client.post(_url(f"/tasks/{gated}/approve")).status_code == 200
         wait_status(client, gated, "done")

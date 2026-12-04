@@ -7,8 +7,10 @@ may run at the same time. :class:`ProjectPipelines` keeps one :class:`PipelineOr
 ``approve`` / ``reject`` find the line holding the gate, ``snapshot`` is the default line's with the
 queue, the gates and the counters of every line.
 
-Until each line has its own agent instances (Task 45; ``BaseAgent`` is not re-entrant) the lines
-share one run lock, so the project still runs one task at a time; ``serial=False`` drops it.
+Every line runs on its own agent instances (``BaseAgent`` is not re-entrant): whatever agents are
+handed to a line go through ``agents_for(pipeline_id, agents)`` first, where the runtime swaps in
+that line's own instances (Task 45). ``serial=True`` (tests, or agents shared by every line) adds a
+run lock shared by the lines: one task at a time for the project.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ OrchestratorFactory = Callable[[str], PipelineOrchestrator]
 
 class ProjectPipelines:
     def __init__(self, project_id: str, factory: OrchestratorFactory, *,
-                 default_pipeline_id: str = "main", serial: bool = True) -> None:
+                 default_pipeline_id: str = "main", serial: bool = False) -> None:
         self.project_id = project_id
         self._factory = factory
         self._run_lock = asyncio.Lock() if serial else None
@@ -40,6 +42,8 @@ class ProjectPipelines:
         self._checkpointer = None
         self._started = False
         self._on_lineup_applied: Callable[[Lineup], Awaitable[list[dict] | None]] | None = None
+        # agents_for(pipeline_id, agents) -> the instances that line runs on (default: as given).
+        self.agents_for: Callable[[str, Mapping[str, BaseAgent]], Mapping[str, BaseAgent]] = lambda pid, agents: agents
         self._orchs: dict[str, PipelineOrchestrator] = {default_pipeline_id: self._make(default_pipeline_id)}
 
     def _make(self, pipeline_id: str) -> PipelineOrchestrator:
@@ -118,7 +122,7 @@ class ProjectPipelines:
             orch.on_lineup_applied = hook
 
     def adopt_lineup(self, lineup: Lineup, agents: Mapping[str, BaseAgent]) -> None:
-        self._orchs[lineup.pipeline_id].adopt_lineup(lineup, agents)
+        self._orchs[lineup.pipeline_id].adopt_lineup(lineup, self.agents_for(lineup.pipeline_id, agents))
 
     def adopt_lines(self, lineups: Sequence[Lineup], agents: Mapping[str, BaseAgent], *,
                     routes: Mapping[str, dict | None] | None = None) -> None:
@@ -134,7 +138,7 @@ class ProjectPipelines:
         orchs: dict[str, PipelineOrchestrator] = {}
         for lineup in lineups:
             orch = self._orchs.get(lineup.pipeline_id) or self._make(lineup.pipeline_id)
-            orch.adopt_lineup(lineup, agents)  # may raise: then nothing has been replaced
+            orch.adopt_lineup(lineup, self.agents_for(lineup.pipeline_id, agents))  # may raise: nothing replaced
             orchs[lineup.pipeline_id] = orch
         self._orchs = orchs
         self.default_pipeline_id = lineups[0].pipeline_id
@@ -147,6 +151,8 @@ class ProjectPipelines:
         orch = self._orchs.get(lineup.pipeline_id)
         if orch is None:
             raise ValueError(f"no line {lineup.pipeline_id!r} in project {self.project_id}")
+        if agents is not None:
+            agents = self.agents_for(lineup.pipeline_id, agents)
         return await orch.request_lineup(lineup, agents, roster=roster)
 
     async def add_line(self, lineup: Lineup, agents: Mapping[str, BaseAgent], *, name: str,
@@ -158,7 +164,7 @@ class ProjectPipelines:
         if lineup.pipeline_id in self._orchs:
             raise ValueError(f"line {lineup.pipeline_id!r} already exists")
         orch = self._make(lineup.pipeline_id)
-        orch.adopt_lineup(lineup, agents)
+        orch.adopt_lineup(lineup, self.agents_for(lineup.pipeline_id, agents))
         self._orchs[lineup.pipeline_id] = orch
         self._routes[lineup.pipeline_id] = route
         if self._started:

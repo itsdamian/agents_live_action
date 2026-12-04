@@ -276,6 +276,9 @@ class FactoryRuntime:
         # the default pipeline's name, per project (kept current by every roster change).
         self._rosters: dict[str, list[AgentRecord]] = {}
         self._agent_instances: dict[str, dict[str, BaseAgent]] = {}
+        # The instances of every line other than the default, by project and line (Task 45): a line
+        # runs on its own (BaseAgent is not re-entrant), built from the same roster.
+        self._line_agents: dict[str, dict[str, dict[str, BaseAgent]]] = {}
         self._pipeline_names: dict[str, dict[str, str]] = {}  # project -> line id -> name
         # The project's default LLM (``projects.settings.llm``, plan D21) and every agent's
         # resolved LLM (AgentView ``effective_llm``), per project.
@@ -540,7 +543,7 @@ class FactoryRuntime:
             await self.lineup_repo.update_agent(project_id, agent_id, execution=stored)
             try:
                 await self._refresh_roster(project_id)
-                effective = await self._request_lineup(project_id, orchestrator, self._base_seats(orchestrator))
+                effective = await self._request_every_line(project_id, orchestrator)
             except BaseException:
                 await self.lineup_repo.update_agent(project_id, agent_id, execution=before)
                 await self._refresh_roster(project_id)
@@ -595,7 +598,7 @@ class FactoryRuntime:
             try:
                 self._executions[project_id] = settings
                 await self._refresh_roster(project_id)
-                effective = await self._request_lineup(project_id, orchestrator, self._base_seats(orchestrator))
+                effective = await self._request_every_line(project_id, orchestrator)
             except BaseException:
                 self._executions[project_id] = before
                 await self.project_repo.set_execution(project_id, before.model_dump())
@@ -629,10 +632,12 @@ class FactoryRuntime:
             create_default_agents(path)  # Requirement 2.2
             logger.info("Created default agent configs for project %s", project_id)
 
-        agents = self._build_pipeline_agents(load_agent_configs(path))
+        configs = load_agent_configs(path)
 
         def line_orchestrator(pipeline_id: str) -> PipelineOrchestrator:
-            # One orchestrator per line (plan 10.2); its events are forwarded naming its line.
+            # One orchestrator per line (plan 10.2), with its own agents; its events are forwarded
+            # naming its line.
+            agents = self._build_pipeline_agents(configs)
             return PipelineOrchestrator(
                 project_id=project_id,
                 project_path=path,
@@ -648,6 +653,7 @@ class FactoryRuntime:
             )
 
         orchestrator = ProjectPipelines(project_id, line_orchestrator, default_pipeline_id=DEFAULT_PIPELINE_ID)
+        orchestrator.agents_for = lambda pid, given: self._agents_for_line(project_id, pid, given)
         self.orchestrators[project_id] = orchestrator
         if self._lineup_in_db():
             orchestrator.on_lineup_applied = self._lineup_applied_hook(project_id)
@@ -980,6 +986,8 @@ class FactoryRuntime:
         self._rosters[project_id] = [r for r in self._rosters[project_id] if r.id not in gone]
         for agent_id in gone:
             self._agent_instances[project_id].pop(agent_id, None)
+            for line in self._line_agents.get(project_id, {}).values():
+                line.pop(agent_id, None)
             self._effective.get(project_id, {}).pop(agent_id, None)
         for agent_id in gone:
             await self.lineup_repo.delete_agent(project_id, agent_id)
@@ -991,10 +999,32 @@ class FactoryRuntime:
         """Re-read the roster and (re)build every agent instance (file I/O in a thread)."""
 
         records = await self.lineup_repo.list_agents(project_id)
-        agents, effective = await asyncio.to_thread(self._build_roster_agents, project_id, records)
+        orchestrator = self.orchestrators.get(project_id)
+        others = [l.pipeline_id for l in orchestrator.lines[1:]] if orchestrator is not None else []
+
+        def build():
+            agents, effective = self._build_roster_agents(project_id, records)
+            return agents, effective, {pid: self._build_roster_agents(project_id, records)[0] for pid in others}
+
+        agents, effective, lines = await asyncio.to_thread(build)
         self._rosters[project_id] = records
         self._agent_instances[project_id] = agents
+        self._line_agents[project_id] = lines
         self._effective[project_id] = effective
+
+    def _agents_for_line(self, project_id: str, pipeline_id: str, given):
+        """The instances line ``pipeline_id`` runs on: the default line takes the roster's
+        (``_agent_instances``), another line its own copies built from the same roster."""
+
+        orchestrator = self.orchestrators.get(project_id)
+        default = orchestrator.default_pipeline_id if orchestrator is not None else DEFAULT_PIPELINE_ID
+        if pipeline_id == default or project_id not in self._rosters or given is not self._agent_instances.get(project_id):
+            # Only the roster's instances are swapped (a caller handing its own agents keeps them).
+            return given
+        lines = self._line_agents.setdefault(project_id, {})
+        if pipeline_id not in lines:
+            lines[pipeline_id], _ = self._build_roster_agents(project_id, self._rosters[project_id])
+        return lines[pipeline_id]
 
     def _resolve(self, project_id: str, agent_llm):
         return resolve_llm(agent_llm, self._project_llms.get(project_id, "mock"),
@@ -1098,7 +1128,7 @@ class FactoryRuntime:
             await self.project_repo.set_llm(project_id, payload["llm"])
             try:
                 await self.reload_project_llm(project_id)
-                effective = await self._request_lineup(project_id, orchestrator, self._base_seats(orchestrator))
+                effective = await self._request_every_line(project_id, orchestrator)
             except BaseException:
                 await self.project_repo.set_llm(project_id, before)
                 await self.reload_project_llm(project_id)
@@ -1269,6 +1299,7 @@ class FactoryRuntime:
             await self.lineup_repo.delete_pipeline(project_id, pipeline_id)
             await orchestrator.remove_line(pipeline_id)
             self._pipeline_names.get(project_id, {}).pop(pipeline_id, None)
+            self._line_agents.get(project_id, {}).pop(pipeline_id, None)
             await self._finish_leaving(project_id)  # an agent leaving that only sat here goes now
             logger.info("Project %s: line %s removed", project_id, pipeline_id)
 
