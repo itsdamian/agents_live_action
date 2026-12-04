@@ -261,3 +261,25 @@ def test_file_mode_takes_only_the_one_line(tmp_path, monkeypatch):
         assert client.post(_url("/tasks"), json={"title": "t", "pipeline": "main"}).status_code == 201
         assert client.post(_url("/pipelines"), json=FAST).status_code == 409
         assert client.delete(_url("/pipelines/main")).status_code == 409
+
+
+def test_changes_waiting_on_two_lines_keep_an_agent_added_in_between(tmp_path):
+    # QA gate G: main's change and fast's change both wait for a task; then a designer joins main.
+    # Applying them must not leave the orchestrator without the designer's instance.
+    _, app = _world(tmp_path)
+    orch = app.state.runtime.orchestrators
+    with TestClient(app) as client:
+        client.post(_url("/pipelines"), json=FAST)
+        gated = client.post(_url("/tasks"), json={"title": "gated", "approval": "after_swe"}).json()["task"]["id"]
+        wait_status(client, gated, "awaiting_approval")
+        assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "swe"]}).status_code == 202
+        assert client.put(_url("/pipelines/fast"), json={"seats": ["pm", "swe", "qa"]}).status_code == 202
+        r = client.post(_url("/agents"), json={**DESIGNER, "pipeline_id": "main", "after": "pm"})
+        assert r.status_code == 201 and r.json()["effective"] == "next_task", r.text
+        assert client.post(_url(f"/tasks/{gated}/approve")).status_code == 200
+        wait_status(client, gated, "done")
+        lines = _lines(client)
+        assert (lines["main"]["seats"], lines["fast"]["seats"]) == (["pm", "designer", "swe"], ["pm", "swe", "qa"])
+        assert "designer" in orch[PROJECT]._agents
+        after = client.post(_url("/tasks"), json={"title": "after"}).json()["task"]["id"]
+        wait_status(client, after, "done")

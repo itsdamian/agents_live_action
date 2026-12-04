@@ -24,6 +24,7 @@ import { connectSocket, type WebSocketFactory } from "../net/socket";
 import { readUrlParams, withProject } from "../lib/urlParams";
 import type { ProjectInfo } from "../types/api";
 import type { ServerEvent } from "../types/events";
+import { defaultLineId, deskKey } from "./deskKey";
 import { createLiveText, type LiveTextStore } from "./liveText";
 import { factoryReducer, initialState, type FactoryAction, type FactoryState } from "./reducer";
 
@@ -88,6 +89,9 @@ export function FactoryProvider({
   const liveText = useMemo(() => liveTextProp ?? createLiveText(), [liveTextProp]);
   const clockRef = useRef(clock);
   clockRef.current = clock;
+  // The lines as of the last render: a token of another line goes to that floor's desk (plan 10.2a E-e).
+  const pipelinesRef = useRef(state.pipelines);
+  pipelinesRef.current = state.pipelines;
 
   // Project list, and the first project when none was named.
   useEffect(() => {
@@ -117,7 +121,10 @@ export function FactoryProvider({
     liveText.clearAll();
 
     const handle = (ev: ServerEvent) => {
-      if (ev.event === "agent:token") liveText.applyToken(ev.data);
+      if (ev.event === "agent:token") {
+        const key = deskKey(ev.pipeline_id, ev.data.station, defaultLineId(pipelinesRef.current));
+        liveText.applyToken({ ...ev.data, station: key });
+      }
       else if (ev.event === "snapshot") liveText.clearAll();
       dispatch({ ...ev, now: clockRef.current() });
     };

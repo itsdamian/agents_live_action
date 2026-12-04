@@ -531,6 +531,8 @@ class PipelineOrchestrator:
         if busy_with is None:
             await self._apply_lineup(lineup, agents, roster)
             return "now"
+        # Newest last: a replaced change moves to the back, so the agents it carries win (below).
+        self._pending_lineups.pop(lineup.pipeline_id, None)
         self._pending_lineups[lineup.pipeline_id] = (lineup, agents, roster)
         if self._lineup_repo is not None:
             await self._lineup_repo.set_pending_seats(self.project_id, lineup.pipeline_id, lineup.ids)
@@ -629,8 +631,16 @@ class PipelineOrchestrator:
         )
 
     async def _apply_pending_lineup(self) -> None:
-        for pending in list(self._pending_lineups.values()):
-            await self._apply_lineup(*pending)
+        # Every line shares one set of agent instances, and applying a line replaces them with the
+        # agents its request carried. With several lines waiting, each request may have been made
+        # with a different roster (an agent added in between): apply every line with all of them
+        # together, a newer request's instance winning, so no line loses an agent it seats.
+        pending = list(self._pending_lineups.values())
+        merged: dict[str, BaseAgent] = {}
+        for _, agents, _ in pending:
+            merged.update(agents)
+        for lineup, _, roster in pending:
+            await self._apply_lineup(lineup, dict(merged), roster)
 
     # -- enqueueing -----------------------------------------------------------
 
