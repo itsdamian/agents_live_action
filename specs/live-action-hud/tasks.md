@@ -217,6 +217,13 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 ## M8 階段 4：多條 pipeline（序列）
 
+> **與執行站的接合（使用者 2026-12-04 確認）**：以下任務在原內容之外，加做 plan §10.2a 的對應項：41 加 E-d（每線驗證）；42 加 E-a 階段 4 的部分（每張任務依所屬線設定提示模式）與 E-f；43 加「關閉執行站檢查所有線」；45 加 E-a 階段 5 的部分（每線獨立實例含 RunAgent）；46 不變；47 加 AC-MP1（真 runner，兩線同時進執行站）；F16／F17 加 E-e 與 AC-MP3。新增 47b〔BE＋runner〕E-b 沙盒容量（預設 3、backend 端逾時大於 runner 排隊上限）與 AC-MP2 的測試。
+
+先做（不依賴多條線，單線也受益）：
+- [ ] 40a. 〔BE〕每個執行座位自己的設定（plan §10.2a E-c、E-c1、E-c2）：Alembic 0003 `agents.execution`；`GET／PUT /agents/{id}/execution`（含 `null` 回到跟預設）；RunAgent 與徽章用「自己的 ?? 專案預設」；專案 `PUT /execution` 意義改為總開關＋預設值。— done when: 單元＋pg 整合測試（含 AC-MP5：沒設定的 run agent 行為不變）通過；執行站原有測試全綠。
+- [ ] 40b. 〔BE〕一條線多個 run 座位（E-c3）：SWE 的檔案清單說明含所有後續 run 座位的範本提示；QA 收到依序串起的報告；Mock 合併檔案清單；任一失敗退回最近的 make。— done when: 單元測試＋真 runner 整合測試（Go＋Java 同線，AC-MP4 的單線部分）通過；沒有 run 座位或只有一個時 prompt 逐字不變。
+- [ ] 40c. 〔FE〕「執行環境」面板的設定對象（E-c4）：專案預設／各執行 agent（跟預設或自訂、一鍵回預設）。— done when: 元件測試、`e2e:exec` 加一段「兩個執行 agent 不同映像檔」。
+
 - [ ] 41. 〔BE〕多條編制與選線：`validate_lineup` 放寬到 ≤3 條、恰一條 default；`route` 規則；`tasks.pipeline_id`；選線純函式與表格測試；envelope `pipeline_id`（**本任務可改 `core/ws_manager.py`**：`make_event`／`broadcast` 加有預設值的參數，None 時不加 key）。— done when: `test_ws_manager.py` 未改且綠；新測試通過。
 - [ ] 42. 〔BE〕orchestrator 依任務選線、graph 快取、`current_pipeline_id`、snapshot `pipelines[].stations`；測試兩條線交錯派發的事件與 envelope。— done when: 通過。
 - [ ] 43. 〔BE〕`POST`／`DELETE /pipelines`、任務建立的 `pipeline`；測試。— done when: 通過。

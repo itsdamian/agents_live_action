@@ -515,6 +515,32 @@ phase 文字（`phase_text()` 純函式）：intake——第一席 `讀任務：
 
 AC：兩線各一個閘門任務可同時停住、分別 approve；預算超標全專案只一則 critical；兩線同時跑 50 個任務無狀態遺失（整合測試）。
 
+### 10.2a 與執行站的接合（CONFIRMED，使用者 2026-12-04 確認）
+
+本節寫於執行站（`specs/execution-station/`）完成之後；§10.1、§10.2 寫於它之前。使用者 2026-12-04 定案：**階段 4 與 5 一次做完；選線＝任務明確指定＋各線規則，都不符合走 default**。
+
+| 議題 | 現況（程式碼） | 設計 |
+| --- | --- | --- |
+| E-a 同一 agent 在多條線的提示模式 | `PipelineOrchestrator._set_execution_modes(lineup)` 在套用編制時把模式寫在 agent 實例上（make 後有 run → 輸出檔案清單；run 後的 check → 讀執行報告） | 階段 4（同一實例）：改成每張任務開始時依**該任務所屬線**設定，任務結束不必還原；階段 5（每線獨立實例）：各線實例各自設定，互不覆蓋。測試：A 線有執行站、B 線沒有，同一個 SWE 在 B 線的 prompt 與執行站出現前逐字相同（沿用執行站 AC1 的比對方式）。 |
+| E-b 沙盒容量 | runner `RUNNER_MAX_WORKSPACES` 預設 2；滿了時請求**排隊等候**（最多 900 秒），逾時回 503 → 執行站 `error`、任務失敗 | 預設改為 3（＝線數上限）；`RemoteRunner` 建立工作區的 HTTP 逾時必須大於 runner 的排隊上限，排隊不會先在 backend 端逾時。測試：三線同時進執行站都成功；容量 1 時第二個排隊後成功、不失敗。 |
+| E-c 執行設定 | 一個專案一份（範本、映像檔、指令），存在 `projects.settings.execution` | **改為每個執行座位（run agent）一份**（使用者 2026-12-04 定案：不同線可能跑不同語言）。沿用模型設定（D21）的慣例：`agents.execution` 為 null ＝ 跟專案預設（現有的專案設定就是預設值，既有資料不必搬）；設了就用自己的。線坐哪個執行 agent 就跑哪種環境；**一條線可以坐兩個**（例如先 Go 再 Java）。專案層級的「啟用執行站」開關保留為總開關；有任何線坐著 run 座位時不能關（409，檢查所有線）。詳見 E-c1～E-c4。 |
+| E-c1 儲存與 API | — | Alembic 0003：`agents.execution` JSONB null。`GET／PUT /api/projects/{p}/agents/{id}/execution`（只限 run agent；body 同專案層級的設定，或 `null` 回到跟預設；200 now／202 next_task／422／409 同現有規則）。專案層級的 `GET／PUT /execution` 保留，意義改為「總開關＋預設值」。`execution.yaml` 首次匯入仍寫到專案預設。 |
+| E-c2 RunAgent | `RunAgent(settings=專案設定)` | 建 agent 時用「自己的設定 ?? 專案預設」；`effective_llm` 的映像檔名稱跟著自己的設定（徽章顯示正確的映像檔）。 |
+| E-c3 提示與報告 | `execution_mode_for` 取這條線上第一個 run 座位的範本 | make 座位：收集它後面**所有** run 座位的範本，檔案清單說明附上每個範本的提示（例如 Go＋Java 兩段）；check 座位：前面所有 run 座位的報告依座位順序串起來交給 QA。Mock：`[[FILE_MANIFEST template=go,java]]` 時輸出合併的檔案清單。任一個 run 座位失敗即退回它前面最近的 make 座位（現行規則）。 |
+| E-c4 畫面 | 「執行環境」面板只有一份設定 | 面板上方加「設定對象」：專案預設，或某個執行 agent（顯示它目前是「跟預設」還是「自訂」，可一鍵回到跟預設）。新增 agent 選「執行」時預設跟專案預設。 |
+| E-d 編制驗證 | run 座位前面要有 make 座位；`validate_lineup` 只看一條線 | 每條線各自驗證；同一個 run agent 可坐多條線（階段 5 時每線各一個實例）。 |
+| E-e 畫面上的桌子 | 前端 `state.desks` 以 agent id 為索引，一個 agent 只有一張桌子 | 改以 `(pipeline_id, seat_id)` 為索引（F16「同一 agent 多層分身」）；`agent:phase`、`station:update`、`run:executed` 依 envelope 的 `pipeline_id` 分流（F17）；沒有 `pipeline_id` 的事件（舊錄製檔）歸 default 線，舊 replay 繼續可播。 |
+| E-f `AUTO_START_TASKS` | 「等待開始」清單每專案一份 | 開始時依任務的線（指定或規則）交給該線；清單仍每專案一份。 |
+| E-g 預算 | 每個 orchestrator 一份暫停旗標 | 照 §10.2 的 `ProjectBudgetGuard`（每專案一份、只發一次 critical）；命令列設定的上限（`docker-compose.yml` 已傳入）照常生效。 |
+| E-h 執行紀錄 | `task_run_executions` 以 run 為單位，不含線 | 不需改表：run 本身有 `pipeline_id`；任務詳情的執行報告照舊。 |
+
+新增驗收：
+- AC-MP1 兩條線各有一個 run 座位、同時各跑一張任務：兩個沙盒同時存在，兩邊都通過，結束後沒有殘留容器（真 runner 整合測試）。
+- AC-MP2 同一個 SWE 坐在有執行站與沒有執行站的兩條線：沒有執行站那條線的 prompt 與現在逐字相同。
+- AC-MP4 同一專案兩個執行 agent（Go 與 Java 設定不同），分別坐在兩條線：各線的沙盒用各自的映像檔與指令；同一條線坐兩個時依序執行、任一失敗即退件（真 runner 整合測試）。
+- AC-MP5 既有專案升級：沒有自己設定的 run agent 行為與升級前相同（跟專案預設）。
+- AC-MP3 前端：同一 agent 在兩層樓各有一張桌子，各自的進度互不干擾；舊的 replay 檔案（沒有 `pipeline_id`）照舊播放。
+
 ### 10.3 階段 6：拆程序＋Redis（使用者 2026-11-17 定案：保留、排最後）
 
 `api` 與 `worker` 兩個服務（同一映像、不同指令）。worker 持有 orchestrator、watcher、checkpointer；api 持有 REST 與 WS。`EventBus` 的 Redis 實作：worker publish `hud:events:{project}`，api subscribe 後轉 WS；`ControlBus`：api 寫 `gate_decisions`／編制變更後 publish `hud:control:{project}`，worker 收到即處理，並在啟動與重連時補讀未消費的 decisions。snapshot 由 api 向 worker 請求（`hud:control` request/reply）或由 worker 定期寫入 Redis key——Task 開始前再決定。
