@@ -127,7 +127,8 @@ def test_get_agents_lists_the_roster_and_the_pipelines(client):
 
     assert [a["id"] for a in body["agents"]] == ["pm", "swe", "qa"]
     assert set(body["agents"][0]) == {"id", "display_name", "duty", "kind", "look", "builtin", "llm", "effective_llm"}
-    assert body["pipelines"] == [{"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None}]
+    assert body["pipelines"] == [{"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None,
+                  "is_default": True, "route": None}]
     assert client.get(_url("/pipelines")).json() == {"pipelines": body["pipelines"]}
 
 
@@ -411,7 +412,8 @@ def test_put_pipeline_seats(client, world):
 
     assert response.status_code == 200
     assert response.json() == {"pipeline": {"id": "main", "name": "主線", "seats": ["pm", "swe", "qa", "security"],
-                                            "pending_seats": None}, "effective": "now"}
+                                            "pending_seats": None, "is_default": True, "route": None},
+                               "effective": "now"}
     assert world.seats() == (("pm", "swe", "qa", "security"), None)
 
 
@@ -516,7 +518,8 @@ def _assert_read_only(client, tmp_path, files_before):
         assert "langgraph" in response.json()["detail"] and "db" in response.json()["detail"]
     body = client.get(_url("/agents")).json()
     assert [a["id"] for a in body["agents"]] == ["pm", "swe", "qa"]
-    assert body["pipelines"] == [{"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None}]
+    assert body["pipelines"] == [{"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None,
+                  "is_default": True, "route": None}]
     assert client.get(_url("/pipelines")).status_code == 200
     assert client.get(_url("/agents/pm")).json()["prompt"]
     assert yaml.safe_load(client.get(_url("/agents/export")).text)["pipelines"][0]["seats"] == ["pm", "swe", "qa"]

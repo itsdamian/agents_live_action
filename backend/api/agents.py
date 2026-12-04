@@ -6,7 +6,12 @@
 * ``GET`` / ``PUT`` / ``DELETE /api/projects/{p}/agents/{id}``.
 * ``GET /api/projects/{p}/agents/export`` (YAML) and ``POST /api/projects/{p}/agents/import``
   (YAML body, replaces the whole roster).
-* ``GET /api/projects/{p}/pipelines`` and ``PUT /api/projects/{p}/pipelines/{pid}``.
+* ``GET /api/projects/{p}/pipelines`` and ``PUT /api/projects/{p}/pipelines/{pid}``
+  (``{"seats"?, "name"?, "route"?}``, at least one).
+* ``POST /api/projects/{p}/pipelines`` -- a new line ``{"id"?, "name", "seats", "route"?}`` -> 201
+  ``{"pipeline", "effective": "now"}``; ``DELETE /api/projects/{p}/pipelines/{pid}`` -> 200
+  ``{"pipeline_id", "effective": "now"}`` (not the default line, nor one a task is on: 409).
+  A project has 1-3 lines (live-action-hud plan 10.1).
 * ``GET`` / ``PUT /api/projects/{p}/settings`` -- the project's default LLM (plan D21):
   ``{"llm", "force_mock", "anthropic_key_present", "models"}`` (+ ``effective`` on PUT).
 
@@ -182,11 +187,12 @@ async def put_pipeline(project_id: str, pipeline_id: str, request: Request):
             raise LineupRequestError(409, problem)
         body = await _json_body(request)
         seats = body.get("seats") if isinstance(body, dict) else None
-        if not isinstance(seats, list) or not all(isinstance(s, str) for s in seats):
+        if not isinstance(body, dict) or ("seats" in body or not {"name", "route"} & set(body)) and (
+                not isinstance(seats, list) or not all(isinstance(s, str) for s in seats)):
             raise LineupRequestError(422, "seats 必須是 agent id 的清單",
                                      [{"field": "seats", "message": "seats 必須是 agent id 的清單"}])
         try:
-            return await runtime.request_seats(project_id, pipeline_id, seats)
+            return await runtime.update_pipeline(project_id, pipeline_id, body)
         except KeyError:
             raise LineupRequestError(404, f"找不到這條線：{pipeline_id}") from None
 
@@ -195,6 +201,39 @@ async def put_pipeline(project_id: str, pipeline_id: str, request: Request):
         return failed
     pipeline, effective = result
     return JSONResponse(status_code=_STATUS[effective], content={"pipeline": pipeline, "effective": effective})
+
+
+@router.post("/projects/{project_id}/pipelines")
+async def create_pipeline(project_id: str, request: Request):
+    runtime, missing = await _runtime_for(request, project_id)
+    if missing is not None:
+        return missing
+
+    async def call():
+        return await runtime.add_pipeline(project_id, await _json_body(request))
+
+    pipeline, failed = await _guarded(call)
+    if failed is not None:
+        return failed
+    return JSONResponse(status_code=201, content={"pipeline": pipeline, "effective": "now"})
+
+
+@router.delete("/projects/{project_id}/pipelines/{pipeline_id}")
+async def delete_pipeline(project_id: str, pipeline_id: str, request: Request):
+    runtime, missing = await _runtime_for(request, project_id)
+    if missing is not None:
+        return missing
+
+    async def call():
+        try:
+            await runtime.remove_pipeline(project_id, pipeline_id)
+        except KeyError:
+            raise LineupRequestError(404, f"找不到這條線：{pipeline_id}") from None
+
+    _, failed = await _guarded(call)
+    if failed is not None:
+        return failed
+    return JSONResponse(status_code=200, content={"pipeline_id": pipeline_id, "effective": "now"})
 
 
 @router.get("/projects/{project_id}/settings")

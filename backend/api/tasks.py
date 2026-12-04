@@ -42,6 +42,7 @@ from core.deliverables import (
 from core.runtime import ProjectInitFailedError
 from core.task_logs import list_task_logs, resolve_task_log
 from core.task_watcher import append_task
+from models.lineup import DEFAULT_PIPELINE_ID
 from models.task import Approval, Priority
 
 router = APIRouter(prefix="/api", tags=["tasks"])
@@ -55,6 +56,8 @@ class NewTaskRequest(BaseModel):
     priority: Priority = Priority.MEDIUM
     # When the pipeline must pause for a human: never, after SWE, or after QA passes.
     approval: Approval = Approval.NONE
+    # The line the task runs on (live-action-hud plan 10.1); none = the lines' rules decide.
+    pipeline: str | None = Field(default=None, min_length=1, max_length=24)
 
 
 class RejectRequest(BaseModel):
@@ -86,10 +89,13 @@ def create_task(project_id: str, payload: NewTaskRequest, request: Request) -> d
             # DB mode: straight into the database and the queue; tasks.yaml is never touched.
             task = runtime.run_on_loop(
                 runtime.create_task(
-                    project_id, payload.title, payload.description, payload.priority, payload.approval
+                    project_id, payload.title, payload.description, payload.priority, payload.approval,
+                    pipeline_id=payload.pipeline,
                 )
             )
         else:
+            if payload.pipeline not in (None, DEFAULT_PIPELINE_ID):
+                raise ValueError(f"檔案模式只有一條線（{DEFAULT_PIPELINE_ID}），沒有這條線：{payload.pipeline}")
             task = append_task(
                 runtime.project_path(project_id),
                 title=payload.title,

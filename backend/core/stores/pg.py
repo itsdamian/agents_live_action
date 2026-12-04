@@ -717,6 +717,13 @@ class PgLineupRepository:
         async with self._sessions.begin() as session:
             await session.execute(stmt)
 
+    async def delete_pipeline(self, project_id: str, pipeline_id: str) -> bool:
+        stmt = (delete(PipelineRow)
+                .where(PipelineRow.project_id == project_id, PipelineRow.id == pipeline_id)
+                .returning(PipelineRow.id))
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).first() is not None
+
     async def set_pending_seats(self, project_id: str, pipeline_id: str, seats) -> bool:
         stmt = (
             update(PipelineRow)

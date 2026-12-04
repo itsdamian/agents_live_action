@@ -273,6 +273,13 @@ tasks:
 - **資料庫模式**（`TASK_STORE=db`，`docker compose` 固定用這個）：PostgreSQL 是任務、歷史、花費、agent 編制的
   事實來源。`tasks.yaml`／`TODO.md` 只是新增任務的入口：新的 id 會匯入成 `pending`，檔案裡的 `status`
   一律忽略，狀態**不會**回寫到 `tasks.yaml`。
+
+**多條線**（資料庫模式、LangGraph 引擎）：一個專案可以有 1～3 條線，其中一條是預設線。目前畫面還沒有對應操作，
+要用 API：`POST /api/projects/{p}/pipelines` 新增（`{"name", "seats", "route"?}`），`PUT …/pipelines/{id}`
+改座位、名稱或規則，`DELETE …/pipelines/{id}` 刪除（預設線、有任務在上面的線不能刪）。任務走哪條線：建任務時
+指定 `pipeline` 就走那條；沒指定就由上往下找第一條規則符合的線，規則可以是 `title_regex`（標題比對，不分大小寫）
+或 `priority_in`（優先序清單）；都不符合走預設線。整個專案目前仍一次只跑一張任務。agent 的 YAML 匯出／匯入
+包含每一條線。
 - **檔案模式**（`TASK_STORE=file`，本機直接跑 `uvicorn` 時的預設）：`tasks.yaml` 就是事實來源，狀態更新會回寫進去。
 
 ## Pipeline 引擎

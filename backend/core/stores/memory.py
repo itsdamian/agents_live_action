@@ -470,6 +470,9 @@ class InMemoryLineupRepository:
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         self._pipelines.setdefault(project_id, {})[record.id] = self._pipeline(record)
 
+    async def delete_pipeline(self, project_id: str, pipeline_id: str) -> bool:
+        return self._pipelines.get(project_id, {}).pop(pipeline_id, None) is not None
+
     async def set_pending_seats(self, project_id: str, pipeline_id: str, seats) -> bool:
         record = self._pipelines.get(project_id, {}).get(pipeline_id)
         if record is None:

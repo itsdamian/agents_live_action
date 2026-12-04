@@ -424,6 +424,9 @@ class LineupRepository(Protocol):
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         """Insert or replace a pipeline."""
 
+    async def delete_pipeline(self, project_id: str, pipeline_id: str) -> bool:
+        """Remove one line (live-action-hud plan 10.1); ``False`` when there was none."""
+
     async def set_pending_seats(
         self, project_id: str, pipeline_id: str, seats: Sequence[str] | None
     ) -> bool:

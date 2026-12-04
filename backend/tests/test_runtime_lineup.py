@@ -166,7 +166,8 @@ BUILTIN_VIEWS = [
     {"id": "swe", "display_name": "SWE", "duty": "照規格寫程式", "kind": "make", "look": "headset", "builtin": True},
     {"id": "qa", "display_name": "QA", "duty": "測試並決定過不過", "kind": "check", "look": "cap", "builtin": True},
 ]
-DEFAULT_PIPELINE_VIEW = {"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None}
+DEFAULT_PIPELINE_VIEW = {"id": "main", "name": "主線", "seats": ["pm", "swe", "qa"], "pending_seats": None,
+                  "is_default": True, "route": None}
 
 
 def _bare(views: list[dict]) -> list[dict]:

@@ -78,6 +78,7 @@ EVENT_AGENT_JOINED = "agent:joined"
 EVENT_AGENT_LEFT = "agent:left"
 EVENT_PIPELINE_UPDATED = "pipeline:updated"
 EVENT_PIPELINE_PENDING = "pipeline:pending"
+EVENT_PIPELINE_REMOVED = "pipeline:removed"
 
 # Station keys used in events and snapshots.
 STATION_PM = "pm"
@@ -284,9 +285,11 @@ class PipelineOrchestrator:
         A project with one line sends its events exactly as before (no ``pipeline_id``).
         """
 
+        if event == EVENT_PIPELINE_REMOVED:
+            return data.get("pipeline_id")
         if len(self._lines) < 2:
             return None
-        if event in (EVENT_AGENT_LEFT, EVENT_AGENT_JOINED, EVENT_PIPELINE_PENDING):
+        if event in (EVENT_AGENT_LEFT, EVENT_AGENT_JOINED, EVENT_PIPELINE_PENDING, EVENT_PIPELINE_REMOVED):
             return data.get("pipeline_id")
         if event == EVENT_PIPELINE_UPDATED:
             return (data.get("pipeline") or {}).get("id")
@@ -401,6 +404,78 @@ class PipelineOrchestrator:
             raise
         self._stations = {pid: states for pid, states in self._stations.items() if pid in self._lines}
         self.set_routes(routes or {})
+
+    def route_of(self, pipeline_id: str) -> dict | None:
+        return self._routes.get(pipeline_id)
+
+    def set_route(self, pipeline_id: str, route: dict | None) -> None:
+        if pipeline_id not in self._lines:
+            raise KeyError(pipeline_id)
+        self._routes[pipeline_id] = route
+
+    async def announce_line(self, pipeline_id: str, name: str, roster: Sequence[dict] | None = None) -> None:
+        """``pipeline:updated`` for a line whose name or rule changed (its seats did not)."""
+
+        await self._emit_live(EVENT_PIPELINE_UPDATED, {
+            "pipeline": {"id": pipeline_id, "name": name, "seats": list(self._lines[pipeline_id].ids)},
+            "agents": [dict(view) for view in (roster if roster is not None else self._fallback_roster())],
+        })
+
+    def busy_lines(self) -> dict[str, str]:
+        """Line id -> the task that keeps it busy (in flight, or waiting at its gate, also one restored
+        after a restart and not resumed yet)."""
+
+        return {pid: task_id for task_id, pid in self._task_lines.items()}
+
+    async def add_line(
+        self,
+        lineup: Lineup,
+        agents: Mapping[str, BaseAgent],
+        *,
+        name: str,
+        route: dict | None = None,
+        roster: Sequence[dict] | None = None,
+    ) -> None:
+        """A new (never default) line, usable at once: a task in flight is not affected (plan 10.1).
+
+        Only agents not known yet are taken from ``agents``; the running instances stay. Raises
+        ``InvalidLineup`` / ``ValueError`` (an existing id, the legacy engine, a missing agent); then
+        nothing changes. Live event: ``pipeline:updated`` for the new line.
+        """
+
+        if self.engine != "langgraph":
+            raise ValueError("the legacy engine runs one line")
+        if lineup.pipeline_id in self._lines:
+            raise ValueError(f"line {lineup.pipeline_id!r} already exists")
+        errors = lineup_errors(lineup)
+        if errors:
+            raise InvalidLineup(errors)
+        known = {**{k: v for k, v in self._agents.items() if k not in STATIONS},
+                 **{k: v for k, v in agents.items() if k not in self._agents}}
+        self._set_lineup(lineup, known)
+        self._routes[lineup.pipeline_id] = route
+        await self._emit_live(EVENT_PIPELINE_UPDATED, {
+            "pipeline": {"id": lineup.pipeline_id, "name": name, "seats": list(lineup.ids)},
+            "agents": [dict(view) for view in (roster if roster is not None else self._fallback_roster())],
+        })
+
+    async def remove_line(self, pipeline_id: str) -> None:
+        """Take a line away (plan 10.1). Not the default one, nor one a task is busy on
+        (``ValueError``). Its pending tasks go to the default line when they start (with a warning).
+        Live event: ``pipeline:removed``.
+        """
+
+        if pipeline_id not in self._lines:
+            raise KeyError(pipeline_id)
+        if pipeline_id == self.default_pipeline_id:
+            raise ValueError("the default line can not be removed")
+        if pipeline_id in self.busy_lines():
+            raise ValueError(f"task {self.busy_lines()[pipeline_id]} runs on line {pipeline_id!r}")
+        del self._lines[pipeline_id]
+        self._stations.pop(pipeline_id, None)
+        self._routes.pop(pipeline_id, None)
+        self._pending_lineups.pop(pipeline_id, None)
+        await self._emit_live(EVENT_PIPELINE_REMOVED, {"pipeline_id": pipeline_id})
 
     @property
     def pending_lineup(self) -> Lineup | None:

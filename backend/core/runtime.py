@@ -73,6 +73,8 @@ from core.usage_tracker import UsageStore, UsageTracker
 from core.ws_manager import WSManager
 from models.agent import AgentConfig
 from models.lineup import (
+    AGENT_ID_RE,
+    MAX_PIPELINES,
     BUILTIN_SEATS,
     DEFAULT_LINEUP,
     DEFAULT_PIPELINE_ID,
@@ -89,6 +91,7 @@ from models.lineup import (
     validate_agent_fields,
     validate_llm_choice,
     validate_llm_for_kind,
+    validate_route,
 )
 from models.project import Project
 from models.task import Approval, Priority, Status, Task
@@ -158,6 +161,24 @@ class LineupRequestError(Exception):
 _CREATE_FIELDS = frozenset({"display_name", "duty", "prompt", "kind", "look", "llm", "id", "after", "pipeline_id"})
 _UPDATE_FIELDS = frozenset({"display_name", "duty", "prompt", "kind", "look", "llm"})
 _BUILTIN_UPDATE_FIELDS = frozenset({"prompt", "llm"})
+_PIPELINE_CREATE_FIELDS = frozenset({"id", "name", "seats", "route"})
+_PIPELINE_UPDATE_FIELDS = frozenset({"name", "seats", "route"})
+PIPELINE_NAME_MAX = 40
+
+
+def _pipeline_field_errors(payload: dict, *, need_all: bool) -> list[dict]:
+    """Shape errors of a line's ``name`` / ``seats`` (each checked when present or required)."""
+
+    errors = []
+    if need_all or "name" in payload:
+        name = payload.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > PIPELINE_NAME_MAX:
+            errors.append({"field": "name", "message": f"線的名稱要 1–{PIPELINE_NAME_MAX} 個字"})
+    if need_all or "seats" in payload:
+        seats = payload.get("seats")
+        if not isinstance(seats, list) or not all(isinstance(x, str) for x in seats):
+            errors.append({"field": "seats", "message": "seats 必須是 agent id 的清單"})
+    return errors
 _KEY_FIELD_ERROR = {"field": "api_key_env", "message": "不接受 api_key_env：金鑰的環境變數由 provider 決定"}
 
 
@@ -1114,18 +1135,144 @@ class FactoryRuntime:
 
         await self._writable(project_id)
         async with self._lock_for(project_id):
-            if pipeline_id != DEFAULT_PIPELINE_ID or await self.lineup_repo.get_pipeline(project_id, pipeline_id) is None:
+            orchestrator = self.orchestrators[project_id]
+            if (not self._has_line(orchestrator, pipeline_id)
+                    or await self.lineup_repo.get_pipeline(project_id, pipeline_id) is None):
                 raise KeyError(pipeline_id)
-            seat_ids = list(seat_ids)
-            lineup = self._lineup_of(project_id, seat_ids, pipeline_id)
+            lineup = self._lineup_of(project_id, list(seat_ids), pipeline_id)
             errors = lineup_errors(lineup)
             if errors:
                 raise InvalidLineup(errors)
-            orchestrator = self.orchestrators[project_id]
             effective = await orchestrator.request_lineup(
                 lineup, self._agent_instances[project_id], roster=self.roster_views(project_id)
             )
-        return self.pipeline_views(project_id)[0], effective
+        return self._pipeline_view(project_id, pipeline_id), effective
+
+    # -- several lines (plan 10.1; Task 43) ---------------------------------------------------------
+
+    @staticmethod
+    def _has_line(orchestrator, pipeline_id) -> bool:
+        return any(lineup.pipeline_id == pipeline_id for lineup in orchestrator.lines)
+
+    def _pipeline_view(self, project_id: str, pipeline_id: str) -> dict:
+        return next(view for view in self.pipeline_views(project_id) if view["id"] == pipeline_id)
+
+    async def update_pipeline(self, project_id: str, pipeline_id: str, payload) -> tuple[dict, str]:
+        """``PUT /pipelines/{pid}``: change a line's ``seats``, ``name`` and/or ``route``.
+
+        Seats follow ``request_lineup`` (now, or with the next task); a name or a rule changes at
+        once. ``KeyError`` for an unknown line; ``InvalidLineup`` for seats that can not run;
+        ``LineupRequestError`` 422 for anything else not right. Nothing changes on a refusal.
+        """
+
+        orchestrator = await self._writable(project_id)
+        if not isinstance(payload, dict):
+            raise LineupRequestError(422, "請求內容必須是 JSON 物件")
+        async with self._lock_for(project_id):
+            stored = await self.lineup_repo.get_pipeline(project_id, pipeline_id)
+            if stored is None or not self._has_line(orchestrator, pipeline_id):
+                raise KeyError(pipeline_id)
+            errors = _field_errors(payload, _PIPELINE_UPDATE_FIELDS)
+            errors += _pipeline_field_errors(payload, need_all=False)
+            if not errors and not set(payload) & _PIPELINE_UPDATE_FIELDS:
+                errors.append({"field": "seats", "message": "至少要改 seats、name、route 其中一項"})
+            if "route" in payload:
+                errors += validate_route(payload["route"], is_default=stored.is_default)
+            if errors:
+                raise LineupRequestError(422, "這條線的內容不合格", errors)
+            lineup = None
+            if "seats" in payload:
+                lineup = self._lineup_of(project_id, payload["seats"], pipeline_id)
+                if seat_errors := lineup_errors(lineup):
+                    raise InvalidLineup(seat_errors)
+            name = payload["name"].strip() if "name" in payload else stored.name
+            route = payload["route"] if "route" in payload else stored.route
+            effective = "now"
+            if "name" in payload or "route" in payload:
+                await self.lineup_repo.save_pipeline(project_id, replace(stored, name=name, route=route))
+                self._pipeline_names.setdefault(project_id, {})[pipeline_id] = name
+                orchestrator.set_route(pipeline_id, route)
+            if lineup is not None:
+                effective = await orchestrator.request_lineup(
+                    lineup, self._agent_instances[project_id], roster=self.roster_views(project_id))
+            else:
+                await orchestrator.announce_line(pipeline_id, name, self.roster_views(project_id))
+        return self._pipeline_view(project_id, pipeline_id), effective
+
+    async def add_pipeline(self, project_id: str, payload) -> dict:
+        """``POST /pipelines``: a new line (never the default), usable at once: its PipelineView.
+
+        ``{"id"?, "name", "seats", "route"?}``; without ``id`` one is made (``line-2``...).
+        ``LineupRequestError`` 422 / 409 (an id taken, already three lines); ``InvalidLineup`` for
+        seats that can not run.
+        """
+
+        orchestrator = await self._writable(project_id)
+        if not isinstance(payload, dict):
+            raise LineupRequestError(422, "請求內容必須是 JSON 物件")
+        async with self._lock_for(project_id):
+            taken = {lineup.pipeline_id for lineup in orchestrator.lines}
+            taken |= {p.id for p in await self.lineup_repo.list_pipelines(project_id)}
+            errors = _field_errors(payload, _PIPELINE_CREATE_FIELDS)
+            pipeline_id = payload.get("id")
+            if pipeline_id is None:
+                pipeline_id = next(f"line-{n}" for n in range(2, 100) if f"line-{n}" not in taken)
+            elif not isinstance(pipeline_id, str) or not AGENT_ID_RE.match(pipeline_id):
+                errors.append({"field": "id", "message": "線的 id 必須是 2–24 個字元，小寫英文字母開頭"})
+            errors += _pipeline_field_errors(payload, need_all=True)
+            errors += validate_route(payload.get("route"))
+            if errors:
+                raise LineupRequestError(422, "新增線的內容不合格", errors)
+            if pipeline_id in taken:
+                raise LineupRequestError(409, f"線的 id「{pipeline_id}」已經有了")
+            if len(orchestrator.lines) >= MAX_PIPELINES:
+                raise LineupRequestError(409, f"一個專案最多 {MAX_PIPELINES} 條線，請先刪掉一條")
+            lineup = self._lineup_of(project_id, payload["seats"], pipeline_id)
+            if seat_errors := lineup_errors(lineup):
+                raise InvalidLineup(seat_errors)
+            name, route = payload["name"].strip(), payload.get("route")
+            await self.lineup_repo.save_pipeline(
+                project_id, PipelineRecord(pipeline_id, name, False, lineup.ids, route=route))
+            try:
+                await orchestrator.add_line(lineup, self._agent_instances[project_id], name=name, route=route,
+                                            roster=self.roster_views(project_id))
+            except BaseException:
+                await self.lineup_repo.delete_pipeline(project_id, pipeline_id)
+                raise
+            self._pipeline_names.setdefault(project_id, {})[pipeline_id] = name
+            logger.info("Project %s has a new line %s: %s", project_id, pipeline_id, list(lineup.ids))
+        return self._pipeline_view(project_id, pipeline_id)
+
+    async def remove_pipeline(self, project_id: str, pipeline_id: str) -> None:
+        """``DELETE /pipelines/{pid}``: not the default line, nor one a task is busy on (409).
+
+        Pending tasks that named it go to the default line when they start. ``KeyError`` when unknown.
+        """
+
+        orchestrator = await self._writable(project_id)
+        async with self._lock_for(project_id):
+            if not self._has_line(orchestrator, pipeline_id):
+                raise KeyError(pipeline_id)
+            if pipeline_id == orchestrator.default_pipeline_id:
+                raise LineupRequestError(409, "預設線不能刪除")
+            busy = orchestrator.busy_lines().get(pipeline_id)
+            if busy is not None:
+                raise LineupRequestError(409, f"任務 {busy} 正在這條線上，做完之後再刪")
+            await self.lineup_repo.delete_pipeline(project_id, pipeline_id)
+            await orchestrator.remove_line(pipeline_id)
+            self._pipeline_names.get(project_id, {}).pop(pipeline_id, None)
+            await self._finish_leaving(project_id)  # an agent leaving that only sat here goes now
+            logger.info("Project %s: line %s removed", project_id, pipeline_id)
+
+    async def _request_every_line(self, project_id: str, orchestrator) -> str:
+        """Ask every line for its seats again (an agent's kind, name or instance changed)."""
+
+        effective = "now"
+        for lineup in orchestrator.lines:
+            seats = self._base_seats(orchestrator, lineup.pipeline_id)
+            if await self._request_lineup(project_id, orchestrator, seats, lineup.pipeline_id) == "next_task":
+                effective = "next_task"
+        return effective
 
     # -- the lineup REST operations (plan §7.1, §7.1a, AC16-AC19) -----------------------------------
     # Writes are validated in full before anything is stored, run one at a time per project and
@@ -1158,10 +1305,12 @@ class FactoryRuntime:
         return next(view for view in self.roster_views(project_id) if view["id"] == agent_id)
 
     @staticmethod
-    def _base_seats(orchestrator: PipelineOrchestrator) -> list[str]:
-        """The seats a change starts from: the waiting ones if any, else the running ones."""
+    def _base_seats(orchestrator: PipelineOrchestrator, pipeline_id: str | None = None) -> list[str]:
+        """The seats a change of a line (the default one if not named) starts from: the waiting
+        ones if any, else the running ones."""
 
-        return list((orchestrator.pending_lineup or orchestrator.lineup).ids)
+        pid = pipeline_id or orchestrator.default_pipeline_id
+        return list((orchestrator.pending_lineup_of(pid) or orchestrator.line(pid)).ids)
 
     @staticmethod
     def _busy_task_id(orchestrator: PipelineOrchestrator) -> str | None:
@@ -1182,8 +1331,9 @@ class FactoryRuntime:
         """
 
         by_id = {r.id: r for r in self._rosters.get(project_id, [])}
+        on_a_seat = {seat_id for lineup in orchestrator.lines for seat_id in lineup.ids}
         seated = [agent_id for agent_id, kind in changed.items()
-                  if agent_id in orchestrator.lineup.ids and agent_id in by_id and by_id[agent_id].kind != kind]
+                  if agent_id in on_a_seat and agent_id in by_id and by_id[agent_id].kind != kind]
         busy = self._busy_task_id(orchestrator) if seated else None
         if busy is None:
             return None
@@ -1275,9 +1425,11 @@ class FactoryRuntime:
                 errors += validate_llm_for_kind("run", payload.get("llm"))
                 if not self.execution_settings(project_id).enabled:
                     errors.append({"field": "kind", "message": "這個專案還沒有啟用執行站，請先在「執行環境」啟用"})
-            if payload.get("pipeline_id", DEFAULT_PIPELINE_ID) != DEFAULT_PIPELINE_ID:
+            pipeline_id = payload.get("pipeline_id", orchestrator.default_pipeline_id)
+            if not isinstance(pipeline_id, str) or not self._has_line(orchestrator, pipeline_id):
                 errors.append({"field": "pipeline_id", "message": f"沒有這條線：{payload.get('pipeline_id')}"})
-            seats = self._base_seats(orchestrator)
+                pipeline_id = orchestrator.default_pipeline_id
+            seats = self._base_seats(orchestrator, pipeline_id)
             after = payload.get("after")
             if "after" in payload and after is not None and after not in seats:
                 errors.append({"field": "after", "message": f"「{after}」不在這條線上"})
@@ -1300,7 +1452,7 @@ class FactoryRuntime:
                 raise LineupRequestError(409, f"id「{agent_id}」已經有人用了")
             try:
                 await self._refresh_roster(project_id)
-                effective = await self._request_lineup(project_id, orchestrator, seats)
+                effective = await self._request_lineup(project_id, orchestrator, seats, pipeline_id)
             except BaseException:
                 await self.lineup_repo.delete_agent(project_id, agent_id)
                 await self._refresh_roster(project_id)
@@ -1349,7 +1501,9 @@ class FactoryRuntime:
             if fields["kind"] == "run" and record.kind != "run":
                 changes.update(system_prompt="", llm=None)  # a station that calls no LLM has neither
             updated = replace(record, **changes)
-            for seat_ids in {tuple(orchestrator.lineup.ids), tuple(self._base_seats(orchestrator))}:
+            every = {ids for lineup in orchestrator.lines
+                     for ids in (lineup.ids, tuple(self._base_seats(orchestrator, lineup.pipeline_id)))}
+            for seat_ids in every:
                 if agent_id in seat_ids:
                     seat_errors = self._seat_errors(project_id, seat_ids, extra=updated, leaving_ok=True)
                     if seat_errors:
@@ -1357,7 +1511,7 @@ class FactoryRuntime:
             await self.lineup_repo.update_agent(project_id, agent_id, **changes)
             try:
                 await self._refresh_roster(project_id)
-                effective = await self._request_lineup(project_id, orchestrator, self._base_seats(orchestrator))
+                effective = await self._request_every_line(project_id, orchestrator)
             except BaseException:
                 await self.lineup_repo.update_agent(
                     project_id, agent_id, **{key: getattr(record, key) for key in changes})
@@ -1380,16 +1534,26 @@ class FactoryRuntime:
             leaving = self._leaving.setdefault(project_id, set())
             if agent_id in leaving:
                 return "next_task"  # already leaving with the running task: nothing changes
-            seats = [s for s in self._base_seats(orchestrator) if s != agent_id]
-            seat_errors = self._seat_errors(project_id, seats)
-            if seat_errors:
-                raise LineupRequestError(409, "移走他之後這條線排不起來", seat_errors)
+            # Off every line that seats him (live-action-hud plan 10.1).
+            changes: dict[str, list[str]] = {}
+            for lineup in orchestrator.lines:
+                base = self._base_seats(orchestrator, lineup.pipeline_id)
+                if agent_id in base:
+                    changes[lineup.pipeline_id] = [s for s in base if s != agent_id]
+            for pid, seats in changes.items():
+                seat_errors = self._seat_errors(project_id, seats)
+                if seat_errors:
+                    where = "這條線" if len(orchestrator.lines) == 1 else f"線「{pid}」"
+                    raise LineupRequestError(409, f"移走他之後{where}排不起來", seat_errors)
             # The row stays while a task still runs on the agent (also across a restart): it is
             # deleted when the lineup without it is applied, by _finish_leaving.
             leaving.add(agent_id)
             await self.lineup_repo.set_leaving(project_id, sorted(leaving))
+            effective = "now"
             try:
-                effective = await self._request_lineup(project_id, orchestrator, seats)
+                for pid, seats in changes.items():
+                    if await self._request_lineup(project_id, orchestrator, seats, pid) == "next_task":
+                        effective = "next_task"
             except BaseException:
                 leaving.discard(agent_id)
                 await self.lineup_repo.set_leaving(project_id, sorted(leaving))
@@ -1407,28 +1571,50 @@ class FactoryRuntime:
                 plan = parse_import(text, self._rosters[project_id])
             except LineupImportError as exc:
                 raise LineupRequestError(422, "編制 YAML 不合格", exc.errors) from None
-            if [p.id for p in plan.pipelines] != [DEFAULT_PIPELINE_ID]:
+            default = orchestrator.default_pipeline_id
+            target = next(p for p in plan.pipelines if p.is_default)
+            if target.id != default:
                 raise LineupRequestError(422, "編制 YAML 不合格", [{
-                    "field": "pipelines", "message": f"目前只支援一條線，id 必須是 {DEFAULT_PIPELINE_ID}"}])
-            target = plan.pipelines[0]
+                    "field": "pipelines", "message": f"預設線的 id 必須是 {default}"}])
+            current = {lineup.pipeline_id: lineup for lineup in orchestrator.lines}
+            removed = [pid for pid in current if pid not in {p.id for p in plan.pipelines}]
+            busy = orchestrator.busy_lines()
+            if busy_removed := [pid for pid in removed if pid in busy]:
+                raise LineupRequestError(409, f"任務 {busy[busy_removed[0]]} 正在線「{busy_removed[0]}」上，"
+                                              "這份 YAML 會刪掉這條線，請等任務做完")
             problem = self._kind_change_problem(
                 project_id, orchestrator, {r.id: r.kind for r in plan.agents if not r.builtin})
             if problem is not None:
                 raise LineupRequestError(409, problem)
-            # The table keeps the seats that run now; request_lineup records the new ones.
-            stored = replace(target, seats=tuple(orchestrator.lineup.ids), pending_seats=None)
+            # The table keeps the seats that run now on an existing line; request_lineup records the
+            # new ones. A new line is stored as it comes and added once the roster is rebuilt.
+            stored = [replace(p, seats=current[p.id].ids, pending_seats=None) if p.id in current else p
+                      for p in plan.pipelines]
             # Custom agents the running seats still need but the import drops stay (leaving)
             # until the new seats are applied, like a DELETE.
             new_ids = {r.id for r in plan.agents}
+            seated = {seat_id for lineup in current.values() for seat_id in lineup.ids}
             kept = [r for r in self._rosters[project_id]
-                    if not r.builtin and r.id in orchestrator.lineup.ids and r.id not in new_ids]
-            await self.lineup_repo.replace_all(project_id, [*plan.agents, *kept], [stored],
+                    if not r.builtin and r.id in seated and r.id not in new_ids]
+            await self.lineup_repo.replace_all(project_id, [*plan.agents, *kept], stored,
                                                project_llm=plan.project_llm)
             self._leaving[project_id] = {r.id for r in kept}
             await self.lineup_repo.set_leaving(project_id, sorted(self._leaving[project_id]))
-            self._pipeline_names.setdefault(project_id, {})[target.id] = target.name
+            self._pipeline_names[project_id] = {p.id: p.name for p in plan.pipelines}
+            for pid in removed:
+                await orchestrator.remove_line(pid)
             await self._refresh_roster(project_id)
-            effective = await self._request_lineup(project_id, orchestrator, target.seats)
+            effective = "now"
+            for p in plan.pipelines:
+                if p.id in current:
+                    if await self._request_lineup(project_id, orchestrator, p.seats, p.id) == "next_task":
+                        effective = "next_task"
+                    orchestrator.set_route(p.id, p.route)
+                else:
+                    await orchestrator.add_line(self._lineup_of(project_id, p.seats, p.id),
+                                                self._agent_instances[project_id], name=p.name, route=p.route,
+                                                roster=self.roster_views(project_id))
+            await self._finish_leaving(project_id)
             return {"agents": self.roster_views(project_id), "pipelines": self.pipeline_views(project_id)}, effective
 
     # -- AgentView / PipelineView (plan §6.3, §7.1a) -------------------------------------------------
@@ -1491,6 +1677,9 @@ class FactoryRuntime:
                 "name": names.get(lineup.pipeline_id, DEFAULT_PIPELINE_NAME),
                 "seats": list(lineup.ids),
                 "pending_seats": None if pending is None else list(pending.ids),
+                # Several lines (plan 10.1; Task 43).
+                "is_default": orchestrator is None or lineup.pipeline_id == orchestrator.default_pipeline_id,
+                "route": None if orchestrator is None else orchestrator.route_of(lineup.pipeline_id),
             })
         return views
 
@@ -1625,17 +1814,22 @@ class FactoryRuntime:
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
         """DB mode: store a task created from the UI and enqueue it (tasks.yaml is not involved).
 
-        Raises ``ValueError`` for an empty title and ``ProjectInitFailedError`` when the
-        project's startup failed (nothing is stored then).
+        ``pipeline_id`` names the task's line (plan 10.1); ``None`` leaves it to the rules.
+        Raises ``ValueError`` for an empty title or a line the project does not have and
+        ``ProjectInitFailedError`` when the project's startup failed (nothing is stored then).
         """
 
         await self.wait_ready(project_id)  # never race the startup enqueue of this project
         self._raise_if_init_failed(project_id)
         async with self._lock_for(project_id):
-            task = await self.task_repo.create(project_id, title, description, priority, approval)
+            if pipeline_id is not None and not self._has_line(self.orchestrators[project_id], pipeline_id):
+                raise ValueError(f"沒有這條線：{pipeline_id}")
+            task = await self.task_repo.create(project_id, title, description, priority, approval,
+                                               pipeline_id=pipeline_id)
             self.orchestrators[project_id].enqueue(task)
             await self._refresh_task_cache(project_id)
         return task

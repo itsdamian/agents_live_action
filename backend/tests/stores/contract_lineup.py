@@ -265,6 +265,10 @@ class LineupRepositoryContract:
             # Replacing the line replaces its route too (None clears it).
             await lineup.save_pipeline(self.PROJECT, PipelineRecord("go-line", "Go 線", False, ("designer",)))
             assert (await lineup.get_pipeline(self.PROJECT, "go-line")).route is None
+            # A line can be removed; the others stay (Task 43).
+            assert await lineup.delete_pipeline(self.PROJECT, "go-line") is True
+            assert await lineup.delete_pipeline(self.PROJECT, "go-line") is False
+            assert [p.id for p in await lineup.list_pipelines(self.PROJECT)] == ["main"]
             await lineup.save_pipeline(self.PROJECT, PipelineRecord("go-line", "Go 線", False, ("designer",), route=route))
             assert await lineup.set_pending_seats(self.PROJECT, "go-line", ["designer", "qa"]) is True
             assert (await lineup.get_pipeline(self.PROJECT, "go-line")).route == route
