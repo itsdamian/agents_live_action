@@ -283,3 +283,55 @@ def test_changes_waiting_on_two_lines_keep_an_agent_added_in_between(tmp_path):
         assert "designer" in orch[PROJECT]._agents
         after = client.post(_url("/tasks"), json={"title": "after"}).json()["task"]["id"]
         wait_status(client, after, "done")
+
+
+def _gate(client, **extra) -> str:
+    tid = client.post(_url("/tasks"), json={"title": "gated", "approval": "after_swe", **extra}).json()["task"]["id"]
+    wait_status(client, tid, "awaiting_approval")
+    return tid
+
+
+def _run(client, **extra) -> None:
+    wait_status(client, client.post(_url("/tasks"), json={"title": "next", **extra}).json()["task"]["id"], "done")
+
+
+def test_an_agent_rebuilt_while_changes_wait_is_the_one_used_after_them(tmp_path):
+    # QA gate G: a waiting change carried the old SWE; the rebuilt one (new prompt) has to win.
+    _, app = _world(tmp_path)
+    runtime = app.state.runtime
+    with TestClient(app) as client:
+        client.post(_url("/pipelines"), json=FAST)
+        gated = _gate(client)
+        old = runtime._agent_instances[PROJECT]["swe"]
+        assert client.put(_url("/pipelines/fast"), json={"seats": ["pm", "swe", "qa"]}).status_code == 202
+        assert client.put(_url("/agents/swe"), json={"prompt": "改過的 SWE"}).status_code == 202
+        new = runtime._agent_instances[PROJECT]["swe"]
+        assert new is not old
+        assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "swe"]}).status_code == 202
+        assert client.post(_url(f"/tasks/{gated}/approve")).status_code == 200
+        wait_status(client, gated, "done")
+        assert runtime.orchestrators[PROJECT]._agents["swe"] is new
+        _run(client)
+        _run(client, pipeline="fast")
+
+
+def test_an_agent_deleted_while_changes_wait_leaves_both_lines(tmp_path):
+    _, app = _world(tmp_path)
+    runtime = app.state.runtime
+    with TestClient(app) as client:
+        client.post(_url("/pipelines"), json=FAST)
+        assert client.post(_url("/agents"), json={**DESIGNER, "pipeline_id": "fast", "after": "pm"}).status_code == 201
+        assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "designer", "swe", "qa"]}).status_code == 200
+        gated = _gate(client, pipeline="fast")
+        assert client.put(_url("/pipelines/main"), json={"seats": ["pm", "designer", "swe"]}).status_code == 202
+        assert client.delete(_url("/agents/designer")).status_code == 202
+        assert client.post(_url(f"/tasks/{gated}/approve")).status_code == 200
+        wait_status(client, gated, "done")
+        assert all("designer" not in line["seats"] for line in _lines(client).values())
+        assert "designer" not in {a["id"] for a in client.get(_url("/agents")).json()["agents"]}
+        _run(client)
+        _run(client, pipeline="fast")
+        # The same id again: the fresh instance is the one the line uses.
+        assert client.post(_url("/agents"), json={**DESIGNER, "after": "pm"}).status_code == 201
+        assert runtime.orchestrators[PROJECT]._agents["designer"] is runtime._agent_instances[PROJECT]["designer"]
+        _run(client)
