@@ -12,7 +12,7 @@ import type { ReplayHandle } from "../net/replay";
 /** An API whose methods are all vi.fn(); override the ones a test cares about. */
 export function stubApi(over: Record<string, unknown> = {}): Api & Record<string, ReturnType<typeof vi.fn>> {
   const names = ["health", "projects", "tasks", "createTask", "taskDetail", "approve", "reject", "rerun", "agents", "createAgent",
-    "agent", "updateAgent", "deleteAgent", "importAgents", "pipelines", "putPipeline", "settings", "putSettings", "history", "putExecution", "start"];
+    "agent", "updateAgent", "deleteAgent", "importAgents", "pipelines", "putPipeline", "settings", "putSettings", "history", "putExecution", "start", "agentExecution", "putAgentExecution"];
   const api: Record<string, unknown> = {
     exportAgentsUrl: (p: string) => `/api/projects/${p}/agents/export`,
     tasksExportUrl: (p: string) => `/api/projects/${p}/tasks/export`,
@@ -26,13 +26,18 @@ export function stubApi(over: Record<string, unknown> = {}): Api & Record<string
 }
 
 /** `GET /execution` answer; the default is "switched off, runner off". */
-export function executionOverview(over: { enabled?: boolean; mode?: "off" | "fake" | "remote"; ok?: boolean } = {}) {
+export function executionOverview(over: {
+  enabled?: boolean; mode?: "off" | "fake" | "remote"; ok?: boolean;
+  runAgents?: { id: string; display_name: string; follows_default: boolean }[];
+} = {}) {
   const mode = over.mode ?? "off";
+  const runAgents = over.runAgents ?? [];
   return {
     settings: { enabled: over.enabled ?? false, template: "go", image: "", env: {}, commands: [], total_timeout_s: 300, exclude: [], suggest_allow: [], max_suggested: 3 },
     runner: { mode, ok: over.ok ?? mode !== "off" },
     images: ["golang:1.27-bookworm@sha256:abc", "ala-sandbox-java:21-1"],
-    run_seats: [],
+    run_seats: runAgents.map((a) => a.id),
+    run_agents: runAgents,
   };
 }
 

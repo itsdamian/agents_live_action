@@ -19,7 +19,7 @@ const JAVA: ExecutionTemplate = {
   total_timeout_s: 600, exclude: ["target"], suggest_allow: ["java", "javac"], max_suggested: 3,
 };
 
-function mount(over: { enabled?: boolean; mode?: "off" | "fake" | "remote"; ok?: boolean } = {}, extra: Record<string, unknown> = {}) {
+function mount(over: Parameters<typeof executionOverview>[0] = {}, extra: Record<string, unknown> = {}) {
   const api = stubApi({
     execution: vi.fn().mockResolvedValue(executionOverview({ enabled: false, mode: "fake", ...over })),
     executionTemplates: vi.fn().mockResolvedValue({ templates: [GO, JAVA] }),
@@ -259,5 +259,106 @@ describe("ExecutionPanel", () => {
   it("a failed load says so", async () => {
     mount({}, { execution: vi.fn().mockRejectedValue(new ApiRequestError(404, "找不到專案")) });
     expect(await screen.findByRole("alert")).toHaveTextContent("找不到專案");
+  });
+});
+
+describe("設定對象: the project default or one run agent (plan 10.2a E-c4)", () => {
+  const RUN_AGENTS = [
+    { id: "go-run", display_name: "Go 執行", follows_default: true },
+    { id: "java-run", display_name: "Java 執行", follows_default: false },
+  ];
+  const projectSettings = executionOverview({ enabled: true, mode: "fake" }).settings;
+  const { name: _n, enabled: _e, ...javaSettings } = JAVA;
+  const view = (id: string, own: typeof javaSettings | null) => ({
+    agent_id: id, follows_default: own === null, settings: own,
+    effective_settings: own === null ? projectSettings : { ...own, enabled: true },
+  });
+  const target = () => screen.getByLabelText("設定對象") as HTMLSelectElement;
+
+  function mountAgents(extra: Record<string, unknown> = {}) {
+    const agentExecution = vi.fn((_p: string, id: string) => Promise.resolve(id === "java-run" ? view("java-run", javaSettings) : view(id, null)));
+    return mount({ enabled: true, mode: "fake", runAgents: RUN_AGENTS }, { agentExecution, ...extra });
+  }
+
+  it("no run agents: no target menu, the form is the project's as before", async () => {
+    mount({ enabled: true, mode: "fake" });
+    await screen.findByTestId("runner-status");
+    expect(screen.queryByLabelText("設定對象")).not.toBeInTheDocument();
+    expect(label(/^啟用執行站/)).toBeInTheDocument();
+  });
+
+  it("lists the project default and each run agent with 跟預設 / 自訂", async () => {
+    mountAgents();
+    await screen.findByLabelText("設定對象");
+    expect(Array.from(target().options).map((o) => o.text)).toEqual(["專案預設（總開關與預設值）", "Go 執行（跟預設）", "Java 執行（自訂）"]);
+    expect(target().value).toBe("");
+  });
+
+  it("an agent that follows the default shows the project's settings, no switch, no reset button", async () => {
+    const api = mountAgents();
+    await userEvent.selectOptions(await screen.findByLabelText("設定對象"), "go-run");
+    expect(await screen.findByTestId("agent-follows")).toHaveTextContent("「Go 執行」目前跟專案預設");
+    expect(api.agentExecution).toHaveBeenCalledWith("demo", "go-run");
+    expect(screen.queryByLabelText(/^啟用執行站/)).not.toBeInTheDocument();
+    expect(screen.getByText(/總開關在「專案預設」；專案的執行站目前開著/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "回到跟專案預設" })).not.toBeInTheDocument();
+    expect((label("範本") as HTMLSelectElement).value).toBe("go");
+  });
+
+  it("saving an agent's settings PUTs them without the switch and turns it into 自訂", async () => {
+    const putAgentExecution = vi.fn().mockResolvedValue({ ...view("go-run", { ...javaSettings }), effective: "next_task" });
+    const api = mountAgents({ putAgentExecution });
+    await userEvent.selectOptions(await screen.findByLabelText("設定對象"), "go-run");
+    await screen.findByTestId("agent-follows");
+    await userEvent.selectOptions(label("範本"), "java");
+    expect(screen.getByTestId("unsaved")).toBeInTheDocument();
+    await save();
+    const [p, id, body] = putAgentExecution.mock.calls.at(-1)!;
+    expect([p, id]).toEqual(["demo", "go-run"]);
+    expect(body).not.toHaveProperty("enabled");
+    expect(body).toMatchObject({ template: "java", image: "ala-sandbox-java:21-1" });
+    expect(api.putExecution).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("effective-next-task")).toHaveTextContent("已儲存，目前這張任務結束後生效。");
+    expect(screen.getByTestId("agent-follows")).toHaveTextContent("「Go 執行」用自己的設定");
+    expect(Array.from(target().options).map((o) => o.text)).toContain("Go 執行（自訂）");
+  });
+
+  it("an agent's own settings need an image and a required command even though it has no switch", async () => {
+    const api = mountAgents();
+    await userEvent.selectOptions(await screen.findByLabelText("設定對象"), "go-run");
+    await screen.findByTestId("agent-follows");
+    await userEvent.selectOptions(label(/^映像檔/), "");
+    await save();
+    expect(screen.getByRole("alert")).toHaveTextContent("要選一個映像檔。");
+    expect(screen.getByRole("alert")).toHaveTextContent("至少要有一個「必要」的指令。");
+    expect(api.putAgentExecution).not.toHaveBeenCalled();
+  });
+
+  it("回到跟專案預設 PUTs null and shows the project's settings again", async () => {
+    const putAgentExecution = vi.fn().mockResolvedValue({ ...view("java-run", null), effective: "now" });
+    mountAgents({ putAgentExecution });
+    await userEvent.selectOptions(await screen.findByLabelText("設定對象"), "java-run");
+    expect(await screen.findByTestId("agent-follows")).toHaveTextContent("「Java 執行」用自己的設定");
+    expect((label("範本") as HTMLSelectElement).value).toBe("java");
+    await userEvent.click(screen.getByRole("button", { name: "回到跟專案預設" }));
+    expect(putAgentExecution).toHaveBeenCalledWith("demo", "java-run", null);
+    expect(await screen.findByText("已回到跟專案預設，立即生效。")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-follows")).toHaveTextContent("目前跟專案預設");
+    expect((label("範本") as HTMLSelectElement).value).toBe("go");
+    expect(Array.from(target().options).map((o) => o.text)).toContain("Java 執行（跟預設）");
+  });
+
+  it("back to 專案預設 restores the project's form and switch; a 422 from an agent PUT lists the fields", async () => {
+    const putAgentExecution = vi.fn().mockRejectedValue(new ApiRequestError(422, "執行設定的內容不合格", [{ field: "image", message: "不在允許清單" }]));
+    mountAgents({ putAgentExecution });
+    await userEvent.selectOptions(await screen.findByLabelText("設定對象"), "java-run");
+    await screen.findByTestId("agent-follows");
+    await save();
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("image：不在允許清單")).toBeInTheDocument();
+    await userEvent.selectOptions(target(), "");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(label(/^啟用執行站/)).toBeChecked();
+    expect((label("範本") as HTMLSelectElement).value).toBe("go");
   });
 });

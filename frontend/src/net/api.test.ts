@@ -72,6 +72,19 @@ describe("requests", () => {
     expect(JSON.parse(call(b.fetchImpl).init.body as string)).toEqual({ llm: "mock" });
   });
 
+  it("a run agent's execution settings: GET, PUT the object, PUT null to follow the default", async () => {
+    const g = setup(jsonResponse({ agent_id: "go run", follows_default: true, settings: null, effective_settings: {} }));
+    await g.api.agentExecution("p", "go run");
+    expect(call(g.fetchImpl)).toMatchObject({ url: "/api/projects/p/agents/go%20run/execution", init: { method: "GET" } });
+    const s = setup(jsonResponse({}));
+    await s.api.putAgentExecution("p", "jr", { template: "java", image: "j", env: {}, commands: [], total_timeout_s: 9, exclude: [], suggest_allow: [], max_suggested: 3 });
+    expect(call(s.fetchImpl).init.method).toBe("PUT");
+    expect(JSON.parse(call(s.fetchImpl).init.body as string)).toMatchObject({ template: "java", image: "j" });
+    const n = setup(jsonResponse({}));
+    await n.api.putAgentExecution("p", "jr", null);
+    expect(call(n.fetchImpl).init.body).toBe("null");
+  });
+
   it("DELETE agent has no body; import sends YAML text", async () => {
     const d = setup(jsonResponse({ agent_id: "a", effective: "now" }));
     await d.api.deleteAgent("p", "a");

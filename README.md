@@ -177,6 +177,12 @@ docker compose -f docker-compose.yml -f compose.runner.yml up --build
 
 沒有 runner（`RUNNER_MODE=off`，預設）時，「執行」選項是停用的並說明原因，也無法啟用執行站。
 
+**每個執行 agent 可以有自己的設定**（例如一位跑 Go、一位跑 Java）：「執行環境」上方的「設定對象」選專案預設或某個
+執行 agent。專案預設＝總開關＋大家沿用的預設值；執行 agent 沒自訂時標「跟預設」，改了再儲存就變「自訂」，
+按「回到跟專案預設」可以還原。一條線可以坐兩個執行 agent（例如 SWE → Go 執行 → Java 執行 → QA）：依座位順序各跑
+各的，任何一個沒過就退回 SWE，QA 會收到每一站的報告。API 是 `GET／PUT /api/projects/{p}/agents/{id}/execution`
+（body 為 `null` 時回到跟預設）。
+
 **不會自動偵測專案語言**：範本、映像檔都由你選。沙盒裡放的是**專案資料夾的副本，再疊上 SWE 這次輸出的檔案**
 （同路徑以 SWE 的為準），所以專案原有的程式碼、`go.mod`、`pom.xml` 都在；排除的有 `.env*`、`.git/`、`agents/`、
 `deliverables/`、`logs/`、`node_modules/`、符號連結，整體上限 20 MB（可用「執行環境」的排除清單再排除）。副本只存在記憶體與沙盒裡，不會寫回專案資料夾。

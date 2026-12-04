@@ -9,6 +9,9 @@ import type {
   ApiErrorBody,
   ApproveResponse,
   DeleteAgentResponse,
+  AgentExecutionPutResponse,
+  AgentExecutionSettings,
+  AgentExecutionView,
   ExecutionOverview,
   ExecutionSettingsView,
   ExecutionPutResponse,
@@ -168,6 +171,13 @@ export function createApi(fetchImpl?: ApiFetch) {
     /** Replace the project's execution settings (the whole object). */
     putExecution: (project: string, settings: ExecutionSettingsView) =>
       send<ExecutionPutResponse>("PUT", `${p(project)}/execution`, settings),
+    /** A run agent's own execution settings (or null) and what it really runs with. */
+    agentExecution: (project: string, agent: string) =>
+      get<AgentExecutionView>(`${p(project)}/agents/${enc(agent)}/execution`),
+    /** Give a run agent its own settings (the whole object), or null to follow the project's again. */
+    putAgentExecution: (project: string, agent: string, settings: AgentExecutionSettings | null) =>
+      // `request`, not `send`: `send` turns a missing body into {}, and null here means "follow the default".
+      request<AgentExecutionPutResponse>("PUT", `${p(project)}/agents/${enc(agent)}/execution`, settings),
     executionTemplates: () => get<{ templates: ExecutionTemplate[] }>("/api/execution/templates"),
 
     /** Replay mode: the recorded note-wall data (public/replay/history.json). */

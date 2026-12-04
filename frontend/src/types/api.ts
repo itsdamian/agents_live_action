@@ -219,6 +219,34 @@ export interface ExecutionOverview {
   images: string[];
   /** Ids of the run seats in the project's roster. */
   run_seats: string[];
+  /** Each run agent and whether it follows these settings or has its own (plan 10.2a E-c4); absent from older servers. */
+  run_agents?: RunAgentSummary[];
+}
+
+/** `GET /execution` → `run_agents[]`. */
+export interface RunAgentSummary {
+  id: string;
+  display_name: string;
+  follows_default: boolean;
+}
+
+/** A run agent's settings: the project's minus the master switch, which stays with the project. */
+export type AgentExecutionSettings = Omit<ExecutionSettingsView, "enabled">;
+
+/** `GET /projects/{p}/agents/{id}/execution`; also the body of a successful `PUT`. */
+export interface AgentExecutionView {
+  agent_id: string;
+  /** No settings of its own: it runs with the project's. */
+  follows_default: boolean;
+  /** Its own settings, or null when it follows the project's. */
+  settings: AgentExecutionSettings | null;
+  /** What it really runs with (`enabled` is the project's switch). */
+  effective_settings: ExecutionSettingsView;
+}
+
+/** `PUT /projects/{p}/agents/{id}/execution` → 200 (`now`) or 202 (`next_task`). */
+export interface AgentExecutionPutResponse extends AgentExecutionView {
+  effective: Effective;
 }
 
 /** `PUT /projects/{p}/execution` → 200 (`now`) or 202 (`next_task`): the new overview. */
