@@ -236,6 +236,11 @@ def _get_positive_float_env(name: str) -> float | None:
     try:
         value = float(raw.strip())
     except (TypeError, ValueError):
+        # A ceiling someone typed but that cannot be read must not vanish silently: it is the guard
+        # against real spend.
+        logging.getLogger(__name__).warning(
+            "%s=%r is not a number: NO spend ceiling is applied for it.", name, raw
+        )
         return None
     return value if value > 0 else None
 

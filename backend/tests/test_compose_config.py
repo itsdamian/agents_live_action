@@ -65,6 +65,15 @@ def test_backend_environment():
     assert "@postgres:5432/" in env["DATABASE_URL"]
 
 
+def test_backend_passes_the_budget_ceilings_through_so_the_shell_beats_dot_env():
+    # Without these two lines only .env (env_file) reached the container: `PROJECT_BUDGET_USD=2 docker
+    # compose up` was silently ignored and a real-money run kept the .env ceiling (or none).
+    env = _env(_compose()["services"]["backend"])
+
+    assert env["DAILY_BUDGET_USD"] == "${DAILY_BUDGET_USD:-}"
+    assert env["PROJECT_BUDGET_USD"] == "${PROJECT_BUDGET_USD:-}"
+
+
 def test_backend_passes_mock_check_fail_first_through():
     # The mock check agent's first-round FAIL (plan D17) must be switchable from the host shell
     # (`MOCK_CHECK_FAIL_FIRST=true docker compose up`), defaulting to off.
