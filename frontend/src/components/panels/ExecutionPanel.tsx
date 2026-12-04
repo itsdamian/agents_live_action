@@ -6,6 +6,7 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
+import { argvText, parseArgv, tokenize } from "../../lib/argv";
 import ui from "../../styles/ui.module.css";
 import type { ExecutionCommandSetting, ExecutionOverview, ExecutionSettingsView, ExecutionTemplate } from "../../types/api";
 import type { RunnerStatus } from "../../types/events";
@@ -23,9 +24,7 @@ export const SANDBOX_FACTS = [
   "不帶任何金鑰或專案以外的檔案",
 ] as const;
 
-/** An argv as one editable line, and back. Quotes are not interpreted: a space always splits. */
-export const argvText = (argv: string[]): string => argv.join(" ");
-export const parseArgv = (text: string): string[] => text.trim().split(/\s+/).filter((a) => a !== "");
+export { argvText, parseArgv };
 
 export function runnerText(r: RunnerStatus | null): { text: string; tone: "ok" | "bad" | "info" } {
   if (r === null) return { text: "還不知道 runner 的狀態。", tone: "info" };
@@ -135,7 +134,11 @@ export function ExecutionPanel() {
     setSaved(null);
     const body = collect();
     const local: string[] = [];
-    if (body.commands.some((c) => c.argv.length === 0)) local.push("每個指令都要寫內容，或刪掉空的那一列。");
+    rows.forEach((r, i) => {
+      const { error } = tokenize(r.text);
+      if (error) local.push(`第 ${i + 1} 個指令：${error}`);
+    });
+    if (rows.some((r) => tokenize(r.text).argv.length === 0 && tokenize(r.text).error === null)) local.push("每個指令都要寫內容，或刪掉空的那一列。");
     if (body.enabled && !body.image) local.push("啟用時要選一個映像檔。");
     if (body.enabled && !body.commands.some((c) => c.required)) local.push("啟用時至少要有一個「必要」的指令。");
     if (local.length > 0) {
@@ -197,7 +200,16 @@ export function ExecutionPanel() {
         <ol className={styles.cmds}>
           {rows.map((r, i) => (
             <li key={i} className={styles.cmd}>
-              <input className={ui.input} aria-label={`第 ${i + 1} 個指令`} value={r.text} placeholder="go build ./..." autoComplete="off" onChange={(e) => editRow(i, { text: e.target.value })} />
+              <input
+                className={ui.input}
+                aria-label={`第 ${i + 1} 個指令`}
+                aria-invalid={tokenize(r.text).error ? true : undefined}
+                aria-describedby={tokenize(r.text).error ? id(`cmd-${i}-err`) : undefined}
+                value={r.text}
+                placeholder="go build ./..."
+                autoComplete="off"
+                onChange={(e) => editRow(i, { text: e.target.value })}
+              />
               <label className={styles.small}>
                 <input type="checkbox" checked={r.required} onChange={(e) => editRow(i, { required: e.target.checked })} /> 必要
               </label>
@@ -211,6 +223,9 @@ export function ExecutionPanel() {
               <button type="button" className={`${ui.btn} ${ui.small}`} aria-label={`刪除第 ${i + 1} 個指令`} onClick={() => { setRows((rs) => rs.filter((_, k) => k !== i)); setSaved(null); }}>
                 刪除
               </button>
+              {tokenize(r.text).error && (
+                <p id={id(`cmd-${i}-err`)} className={styles.rowErr}>{tokenize(r.text).error}</p>
+              )}
             </li>
           ))}
         </ol>
@@ -218,7 +233,7 @@ export function ExecutionPanel() {
         <button type="button" className={ui.btn} disabled={rows.length >= EXECUTION_LIMITS.commands} onClick={() => { setRows((rs) => [...rs, { ...blankCommand(), text: "" }]); setSaved(null); }}>
           新增指令
         </button>
-        <p className={ui.hint}>指令以空白切開，不支援引號；也不會經過 shell。</p>
+        <p className={ui.hint}>指令以空白切開；參數裡有空白時用引號包起來（"…" 或 '…'）。不會經過 shell，所以 $變數、萬用字元和管線都不會展開。</p>
       </fieldset>
 
       <label className={ui.field}>

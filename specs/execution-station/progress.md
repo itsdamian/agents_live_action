@@ -51,12 +51,13 @@
 
 ## 後續待辦（不在本規格範圍，2026-12-03 使用者同意列入）
 
-- 「執行環境」面板的指令以空白切開、不支援引號；需要時改成每個參數一個欄位。
 - 「執行環境」入口目前在操作列，原規格寫「Header 選單」。
 - `backend/Dockerfile` 的 `python:3.11-slim` 尚未釘 digest（runner 的已釘）。
 - 多條 pipeline：見 `specs/live-action-hud`（階段 4、5，Tasks 41–47、F16、F17），尚未開始，需先重新確認規格。
 
 ### 已處理（2026-12-03）
+
+- **「執行環境」的指令不支援引號**：指令那一行現在支援引號（`"…"`、`'…'`、反斜線跳脫，邏輯在 `frontend/src/lib/argv.ts`），參數裡有空白也能輸入，例如 `go test -run "Test One|Test Two" ./...`。仍然不經過 shell，`$VAR`、萬用字元、管線都不會展開。範本的指令顯示得和以前一樣（沒有多餘引號）；引號沒結束、結尾的反斜線、空字串參數會在那一列旁邊說明，並擋下儲存。往返測試：`argvText` 寫出的字串，`tokenize` 一定讀回同樣的參數。
 
 - **預算上限不吃命令列設定**（AC13 時踩到：容器只讀 `.env` 的 5／20，shell 設的 2 沒生效，是檢查才發現）：`docker-compose.yml` 的 backend 明確傳 `DAILY_BUDGET_USD`／`PROJECT_BUDGET_USD`（`${VAR:-}`），優先順序 shell → `.env` → 空（無上限）；用 `docker compose config` 驗證四種情況（只有 `.env`、指令列覆蓋、完全沒設、疊加 `compose.runner.yml`），並在真容器內確認。另外：填了但讀不懂的上限（如 `2usd`）現在會在日誌警告「沒有套用上限」（以前靜默當成沒設）；後端啟動時印出生效的上限。
 
