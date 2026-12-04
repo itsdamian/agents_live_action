@@ -227,7 +227,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 - [x] 41. 〔BE〕多條編制與選線：`validate_lineup` 放寬到 ≤3 條、恰一條 default；`route` 規則；`tasks.pipeline_id`；選線純函式與表格測試；envelope `pipeline_id`（**本任務可改 `core/ws_manager.py`**：`make_event`／`broadcast` 加有預設值的參數，None 時不加 key）。— done when: `test_ws_manager.py` 未改且綠；新測試通過。
 - [x] 42. 〔BE〕orchestrator 依任務選線、graph 快取、`current_pipeline_id`、snapshot `pipelines[].stations`；測試兩條線交錯派發的事件與 envelope。— done when: 通過。
 - [x] 43. 〔BE〕`POST`／`DELETE /pipelines`、任務建立的 `pipeline`；測試。— done when: 通過。
-- [ ] F16. 〔FE〕樓層（一條線一層、手機分頁切換、有動靜的分頁圓點）、同一 agent 多層分身、便條牆依線分段、3×8 桌版面（AC10 d）。— done when: 測試與 e2e 通過。
+- [x] F16. 〔FE〕樓層（一條線一層、手機分頁切換、有動靜的分頁圓點）、同一 agent 多層分身、便條牆依線分段、3×8 桌版面（AC10 d）。— done when: 測試與 e2e 通過。
 
 > **QA 關卡 G**。
 

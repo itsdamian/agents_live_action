@@ -6,6 +6,7 @@ import { ApiRequestError } from "../net/api";
 import { useToasts } from "../components/panels/Toasts";
 import { fakeCreateAgent, fakeDeleteAgent, fakeSetSeats, finalSeats, MAIN_PIPELINE, pendingEvent, type NewAgentInput } from "../lib/fakeServer";
 import { deferUntilTaskEnds } from "../lib/replayDeferred";
+import { seatOf } from "../state/deskKey";
 import { selectCurrentTaskId } from "../state/selectors";
 import { validateSeats } from "../lib/validation";
 import { useFactoryEnv, useFactoryState } from "../state/FactoryProvider";
@@ -177,7 +178,7 @@ export function useLineup() {
         }
       }
       // Deleting someone on the bench changes no desk, so only the toast can say it.
-      notify(result, `${name} 已刪除。`, id in state.desks);
+      notify(result, `${name} 已刪除。`, Object.keys(state.desks).some((key) => seatOf(key) === id));
       return result;
     });
 

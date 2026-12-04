@@ -12,3 +12,9 @@
   /* A zero-height full-width item closes the tray row, so a desk never slips in beside the trays. */
   .floor::after { content: ""; order: -1; flex: 0 0 100%; height: 0; }
 }
+
+/* Several floors on a wide screen: the line's name heads its own row. */
+.name {
+  flex: 0 0 100%; margin: 0; order: -3; text-align: left;
+  font-size: var(--fs-sm, 13px); font-weight: 700; color: var(--ink-soft); letter-spacing: .04em;
+}

@@ -24,7 +24,7 @@ export function statusText(view: DeskView): string {
 }
 
 export function bubbleText(view: DeskView): string {
-  const name = view.agent?.display_name ?? view.id;
+  const name = view.agent?.display_name ?? view.seat;
   const duty = view.agent?.duty ?? "";
   switch (view.desk.state) {
     case "hello":

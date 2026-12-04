@@ -10,8 +10,10 @@ import { Tray } from "./Tray";
 
 export interface FloorProps {
   pipelineId: string;
-  /** Shown as the floor's accessible name when several floors exist. */
+  /** The floor's accessible name when several floors exist. */
   name?: string;
+  /** Also show the name as a heading above the desks (several floors on a wide screen). */
+  showName?: boolean;
   views: DeskView[];
   metrics: DeskMetrics;
   queue: number;
@@ -26,7 +28,7 @@ export interface FloorProps {
   cardInline?: boolean;
 }
 
-export function Floor({ pipelineId, name, views, metrics, queue, done, failed, onRemoveAgent, onOpenInbox, onOpenOutbox, onToggleCard, cardDesk = null, cardInline = true }: FloorProps) {
+export function Floor({ pipelineId, name, showName = false, views, metrics, queue, done, failed, onRemoveAgent, onOpenInbox, onOpenOutbox, onToggleCard, cardDesk = null, cardInline = true }: FloorProps) {
   return (
     <div
       className={styles.floor}
@@ -36,6 +38,7 @@ export function Floor({ pipelineId, name, views, metrics, queue, done, failed, o
       role="group"
       aria-label={name}
     >
+      {showName && name && <h3 className={styles.name}>{name}</h3>}
       <Tray kind="inbox" count={queue} onOpen={onOpenInbox} />
       {views.map((v) => (
         <Desk key={v.id} view={v} onRemove={onRemoveAgent} compact={metrics.compact} onToggleCard={onToggleCard} cardOpen={cardDesk === v.id} cardInline={cardInline} />

@@ -16,12 +16,14 @@ import type {
   LlmInfo,
   RunnerStatus,
   PipelineView,
+  StationSnapshot,
   ServerEvent,
   Snapshot,
   TaskSummary,
   UsageSummary,
 } from "../types/events";
 import { deskStep, isGone, newDesk, type DeskInput, type DeskState } from "./deskMachine";
+import { defaultLineId, deskKey, lineOf, seatOf as seatOfKey } from "./deskKey";
 import { pruneRecent, pushRecent, recentFromEvent, type RecentByDesk } from "./recent";
 
 // ---- state -----------------------------------------------------------------
@@ -41,6 +43,9 @@ export type NoteAt = "inbox" | "outbox" | string;
 export interface NoteState {
   taskId: string;
   title: string;
+  /** The floor the note is on (its task's line); inbox / outbox are that floor's trays. */
+  pipelineId: string;
+  /** "inbox", "outbox" or a desk key (see deskKey.ts). */
   at: NoteAt;
   tone: "normal" | "bad" | "ok";
   reworks: number;
@@ -51,6 +56,8 @@ export interface NoteState {
 export interface Gate {
   taskId: string;
   title: string;
+  /** The line of the gate's desk (several lines, plan 10.1). */
+  pipelineId: string;
   station: string;
   approval: "none" | "after_swe" | "after_qa";
 }
@@ -113,7 +120,7 @@ export interface FactoryState {
   /** Number of alerts the user has already seen (drives the DevOps red dot). */
   alertsSeen: number;
   alertSeq: number;
-  /** Last actions of each desk, newest first (plan §11.7 desk card). */
+  /** Last actions of each desk (by desk key), newest first (plan §11.7 desk card). */
   recent: RecentByDesk;
   /** Passes of execution seats seen since the snapshot, by task id (replay has no task detail to ask). */
   executions: Record<string, RunExecution[]>;
@@ -212,15 +219,23 @@ function setDesk(state: FactoryState, id: string, input: DeskInput, now: number)
   return next === desk ? state : { ...state, desks: { ...state.desks, [id]: next } };
 }
 
-function mapDesks(state: FactoryState, input: DeskInput, now: number): FactoryState {
+function mapDesks(state: FactoryState, input: DeskInput, now: number, only?: Set<string>): FactoryState {
   let changed = false;
   const desks: Record<string, DeskState> = {};
   for (const [id, desk] of Object.entries(state.desks)) {
-    const next = deskStep(desk, input, now);
+    const next = only && !only.has(id) ? desk : deskStep(desk, input, now);
     if (next !== desk) changed = true;
     desks[id] = next;
   }
   return changed ? { ...state, desks } : state;
+}
+
+/** The desk keys of one floor. */
+function floorKeys(state: FactoryState, pipelineId: string): Set<string> {
+  const def = defaultLineId(state.pipelines);
+  const keys = new Set<string>();
+  for (const id of Object.keys(state.desks)) if (lineOf(id, def) === pipelineId) keys.add(id);
+  return keys;
 }
 
 function setNote(state: FactoryState, taskId: string, patch: Partial<NoteState>, base?: NoteState): FactoryState {
@@ -229,15 +244,27 @@ function setNote(state: FactoryState, taskId: string, patch: Partial<NoteState>,
   return { ...state, notes: { ...state.notes, [taskId]: { ...prev, ...patch } } };
 }
 
-function allSeatIds(pipelines: PipelineView[]): string[] {
+/** The desk key of every seat of every line (a desk per line and seat, plan 10.2a E-e). */
+function allDeskKeys(pipelines: PipelineView[]): string[] {
+  const def = defaultLineId(pipelines);
   const seen = new Set<string>();
-  for (const p of pipelines) for (const id of p.seats) seen.add(id);
+  for (const p of pipelines) for (const id of p.seats) seen.add(deskKey(p.id, id, def));
   return [...seen];
+}
+
+/** The line an event belongs to: the envelope's, else the default one (a recording from before). */
+function lineOfEvent(state: FactoryState, action: ServerAction): string {
+  return action.pipeline_id ?? defaultLineId(state.pipelines);
+}
+
+/** The desk key of `seat` on the event's line. */
+function keyFor(state: FactoryState, action: ServerAction, seat: string): string {
+  return deskKey(lineOfEvent(state, action), seat, defaultLineId(state.pipelines));
 }
 
 /** Make sure every seated agent has a desk; desks for seats that left are set to `leaving`. */
 function syncDesks(state: FactoryState, now: number): FactoryState {
-  const seated = new Set(allSeatIds(state.pipelines));
+  const seated = new Set(allDeskKeys(state.pipelines));
   const desks = { ...state.desks };
   for (const id of seated) if (!desks[id]) desks[id] = newDesk(id, now);
   for (const [id, desk] of Object.entries(desks)) {
@@ -248,12 +275,14 @@ function syncDesks(state: FactoryState, now: number): FactoryState {
 
 /** Flag desks whose seat is not in the pending lineup ("這張做完就離開"). */
 function markPendingExit(state: FactoryState): Pick<FactoryState, "desks"> {
+  const def = defaultLineId(state.pipelines);
   const desks: Record<string, DeskState> = {};
   for (const [id, desk] of Object.entries(state.desks)) {
     let exiting = false;
     for (const p of state.pipelines) {
       const pending = state.pendingPipelines[p.id];
-      if (pending && p.seats.includes(id) && !pending.seats.includes(id)) exiting = true;
+      const seat = p.seats.find((s) => deskKey(p.id, s, def) === id);
+      if (pending && seat !== undefined && !pending.seats.includes(seat)) exiting = true;
     }
     desks[id] = desk.pendingExit === exiting ? desk : { ...desk, pendingExit: exiting };
   }
@@ -266,8 +295,8 @@ function mergeAgents(prev: Record<string, AgentView>, list: AgentView[]): Record
   return next;
 }
 
-function noteFor(taskId: string, title: string, at: NoteAt, reworks: number): NoteState {
-  return { taskId, title, at, tone: "normal", reworks, failed: false };
+function noteFor(taskId: string, title: string, at: NoteAt, reworks: number, pipelineId: string): NoteState {
+  return { taskId, title, pipelineId, at, tone: "normal", reworks, failed: false };
 }
 
 // ---- snapshot --------------------------------------------------------------
@@ -316,38 +345,51 @@ function applySnapshot(prev: FactoryState, snap: Snapshot, now: number): Factory
   state.alertSeq = state.alerts.length;
   state.alertsSeen = state.alerts.length;
 
-  // Desks: every seat of every pipeline, plus stations the backend reports.
+  // Desks: every seat of every line, plus stations the backend reports for the default line.
+  const def = defaultLineId(state.pipelines);
   const desks: Record<string, DeskState> = {};
-  for (const id of allSeatIds(state.pipelines)) desks[id] = newDesk(id, now);
+  for (const id of allDeskKeys(state.pipelines)) desks[id] = newDesk(id, now);
   for (const id of Object.keys(snap.pipeline.stations)) if (!desks[id]) desks[id] = newDesk(id, now);
   state.desks = desks;
 
-  // Gates (E5: rebuilt from the snapshot, never re-emitted after a restart).
-  const awaiting: Record<string, Gate> = {};
-  for (const g of snap.pipeline.awaiting_approval) {
-    awaiting[g.task.id] = { taskId: g.task.id, title: g.task.title, station: g.station, approval: g.approval };
-    state.tasks[g.task.id] = toSummary(g.task, "awaiting_approval");
-  }
-  state.awaiting = awaiting;
+  // Each line's stations: `pipelines[].stations` (Task 42), else `pipeline.stations` for the default line.
+  const stationsByLine: [string, Record<string, StationSnapshot>][] = [[def, snap.pipeline.stations]];
+  for (const p of snap.pipelines) if (p.id !== def && p.stations) stationsByLine.push([p.id, p.stations]);
 
   // Station occupancy → desk state and the notes in flight.
   const notes: Record<string, NoteState> = {};
-  for (const [id, st] of Object.entries(snap.pipeline.stations)) {
-    if (!st.task_id) continue;
-    const title = st.task_title ?? state.tasks[st.task_id]?.title ?? st.task_id;
-    const reworks = state.tasks[st.task_id]?.rework_count ?? 0;
-    if (st.status === "working") {
-      state = setDesk(state, id, { type: "working", taskId: st.task_id }, now);
-      notes[st.task_id] = noteFor(st.task_id, title, id, reworks);
-    } else if (st.status === "awaiting_approval") {
-      state = setDesk(state, id, { type: "awaiting", taskId: st.task_id }, now);
-      notes[st.task_id] = noteFor(st.task_id, title, id, reworks);
+  const gateLine: Record<string, string> = {};
+  for (const [line, stations] of stationsByLine) {
+    for (const [seat, st] of Object.entries(stations)) {
+      if (!st.task_id) continue;
+      const id = deskKey(line, seat, def);
+      const title = st.task_title ?? state.tasks[st.task_id]?.title ?? st.task_id;
+      const reworks = state.tasks[st.task_id]?.rework_count ?? 0;
+      if (st.status === "working") {
+        state = setDesk(state, id, { type: "working", taskId: st.task_id }, now);
+        notes[st.task_id] = noteFor(st.task_id, title, id, reworks, line);
+      } else if (st.status === "awaiting_approval") {
+        state = setDesk(state, id, { type: "awaiting", taskId: st.task_id }, now);
+        notes[st.task_id] = noteFor(st.task_id, title, id, reworks, line);
+        gateLine[st.task_id] = line;
+      }
     }
   }
+
+  // Gates (E5: rebuilt from the snapshot, never re-emitted after a restart). The line of a gate is
+  // the one whose station shows it waiting; the default line otherwise.
+  const awaiting: Record<string, Gate> = {};
+  for (const g of snap.pipeline.awaiting_approval) {
+    const line = gateLine[g.task.id] ?? def;
+    awaiting[g.task.id] = { taskId: g.task.id, title: g.task.title, pipelineId: line, station: g.station, approval: g.approval };
+    state.tasks[g.task.id] = toSummary(g.task, "awaiting_approval");
+  }
+  state.awaiting = awaiting;
   for (const g of Object.values(awaiting)) {
     if (!notes[g.taskId]) {
-      notes[g.taskId] = noteFor(g.taskId, g.title, g.station, state.tasks[g.taskId]?.rework_count ?? 0);
-      state = setDesk(state, g.station, { type: "awaiting", taskId: g.taskId }, now);
+      const id = deskKey(g.pipelineId, g.station, def);
+      notes[g.taskId] = noteFor(g.taskId, g.title, id, state.tasks[g.taskId]?.rework_count ?? 0, g.pipelineId);
+      state = setDesk(state, id, { type: "awaiting", taskId: g.taskId }, now);
     }
   }
   state.notes = notes;
@@ -355,8 +397,9 @@ function applySnapshot(prev: FactoryState, snap: Snapshot, now: number): Factory
   // Recent desk actions are client-side history: a reconnect to the same project keeps them.
   if (state.projectId === prev.projectId) state.recent = pruneRecent(prev.recent, Object.keys(state.desks));
 
-  // Bubble text of in-flight phases.
-  for (const [id, live] of Object.entries(snap.live)) {
+  // Bubble text of in-flight phases (keyed by station: the desk of that seat working on that task).
+  for (const [seat, live] of Object.entries(snap.live)) {
+    const id = Object.keys(state.desks).find((k) => seatOfKey(k) === seat && state.desks[k]!.taskId === live.task_id) ?? seat;
     const desk = state.desks[id];
     if (desk && desk.state === "working") {
       state = {
@@ -422,7 +465,8 @@ function reduceUi(state: FactoryState, action: UiAction): FactoryState {
 
 function reduceServer(state: FactoryState, action: ServerAction): FactoryState {
   const next = reduceEvent(state, action);
-  const hit = recentFromEvent(action, action.now);
+  const found = recentFromEvent(action, action.now);
+  const hit = found && { ...found, desk: keyFor(next, action, found.desk) };
   if (!hit || !(hit.desk in next.desks)) return next;
   const task = next.tasks[hit.action.taskId];
   const entry = {
@@ -445,7 +489,7 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       // Finished notes from earlier tasks are no longer needed.
       const notes: Record<string, NoteState> = {};
       for (const [id, n] of Object.entries(s.notes)) if (n.at !== "outbox") notes[id] = n;
-      notes[task.id] = noteFor(task.id, task.title, "inbox", task.rework_count);
+      notes[task.id] = noteFor(task.id, task.title, "inbox", task.rework_count, lineOfEvent(state, action));
       s = {
         ...s,
         notes,
@@ -457,22 +501,24 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
 
     case "station:update": {
       const d = action.data;
+      const id = keyFor(state, action, d.station);
+      const line = lineOfEvent(state, action);
       if (d.status === "working") {
         let s = upsertTask(state, d.task, "in_progress");
-        s = setDesk(s, d.station, { type: "working", taskId: d.task.id }, now);
-        return setNote(s, d.task.id, { at: d.station, tone: "normal", reworks: d.task.rework_count },
-          noteFor(d.task.id, d.task.title, d.station, d.task.rework_count));
+        s = setDesk(s, id, { type: "working", taskId: d.task.id }, now);
+        return setNote(s, d.task.id, { at: id, tone: "normal", reworks: d.task.rework_count, pipelineId: line },
+          noteFor(d.task.id, d.task.title, id, d.task.rework_count, line));
       }
       if (d.status === "rework") {
         let s = upsertTask(state, d.task, "in_progress");
-        s = setDesk(s, d.station, { type: "rework", taskId: d.task.id }, now);
+        s = setDesk(s, id, { type: "rework", taskId: d.task.id }, now);
         s = { ...s, counters: { ...s.counters, reworks: s.counters.reworks + 1 } };
-        return setNote(s, d.task.id, { at: d.station, tone: "bad", reworks: d.task.rework_count },
-          noteFor(d.task.id, d.task.title, d.station, d.task.rework_count));
+        return setNote(s, d.task.id, { at: id, tone: "bad", reworks: d.task.rework_count, pipelineId: line },
+          noteFor(d.task.id, d.task.title, id, d.task.rework_count, line));
       }
       // done | error
       const s = upsertTask(state, d.task, state.tasks[d.task.id]?.status ?? "in_progress");
-      return setDesk(s, d.station, { type: "done", taskId: d.task.id }, now);
+      return setDesk(s, id, { type: "done", taskId: d.task.id }, now);
     }
 
     case "task:completed": {
@@ -480,9 +526,10 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       let s = upsertTask(state, task, "done");
       s = { ...s, counters: { ...s.counters, completed: done_count } };
       s = setNote(s, task.id, { at: "outbox", tone: "ok", reworks: task.rework_count, failed: false },
-        noteFor(task.id, task.title, "outbox", task.rework_count));
+        noteFor(task.id, task.title, "outbox", task.rework_count, lineOfEvent(state, action)));
       s = removeGate(s, task.id);
-      return mapDesks(s, { type: "completed" }, now);
+      // The idle desks of the task's floor cheer.
+      return mapDesks(s, { type: "completed" }, now, floorKeys(s, lineOfEvent(state, action)));
     }
 
     case "task:failed": {
@@ -490,20 +537,22 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       let s = upsertTask(state, task, "failed");
       s = { ...s, counters: { ...s.counters, failed: failed_count } };
       s = setNote(s, task.id, { at: "outbox", tone: "bad", reworks: task.rework_count, failed: true },
-        noteFor(task.id, task.title, "outbox", task.rework_count));
+        noteFor(task.id, task.title, "outbox", task.rework_count, lineOfEvent(state, action)));
       s = removeGate(s, task.id);
       return mapDesks(s, { type: "task_ended", taskId: task.id }, now);
     }
 
     case "task:awaiting_approval": {
       const { task, station, approval } = action.data;
+      const line = lineOfEvent(state, action);
+      const id = keyFor(state, action, station);
       let s = upsertTask(state, task, "awaiting_approval");
       s = {
         ...s,
-        awaiting: { ...s.awaiting, [task.id]: { taskId: task.id, title: task.title, station, approval } },
+        awaiting: { ...s.awaiting, [task.id]: { taskId: task.id, title: task.title, pipelineId: line, station, approval } },
       };
-      s = setNote(s, task.id, { at: station }, noteFor(task.id, task.title, station, task.rework_count));
-      return setDesk(s, station, { type: "awaiting", taskId: task.id }, now);
+      s = setNote(s, task.id, { at: id }, noteFor(task.id, task.title, id, task.rework_count, line));
+      return setDesk(s, id, { type: "awaiting", taskId: task.id }, now);
     }
 
     case "task:approved":
@@ -511,7 +560,7 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       const { task, station } = action.data;
       let s = upsertTask(state, task, "in_progress");
       s = removeGate(s, task.id);
-      return setDesk(s, station, { type: "gate_resolved" }, now);
+      return setDesk(s, keyFor(state, action, station), { type: "gate_resolved" }, now);
     }
 
     case "usage:update": {
@@ -535,7 +584,7 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
 
     case "agent:phase": {
       const d = action.data;
-      return setDesk(state, d.station, { type: "phase", taskId: d.task_id, phase: d.phase, text: d.text, last: d.step >= d.of }, now);
+      return setDesk(state, keyFor(state, action, d.station), { type: "phase", taskId: d.task_id, phase: d.phase, text: d.text, last: d.step >= d.of }, now);
     }
 
     case "run:executed": {
@@ -565,7 +614,7 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       }
       let s: FactoryState = { ...state, agents, pipelines };
       s = syncDesks(s, now);
-      return setDesk(s, agent.id, { type: "joined" }, now);
+      return setDesk(s, deskKey(pipeline_id, agent.id, defaultLineId(s.pipelines)), { type: "joined" }, now);
     }
 
     case "agent:left": {
@@ -581,11 +630,15 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       const { pipeline, agents } = action.data;
       const prevView = state.pipelines.find((p) => p.id === pipeline.id);
       const view: PipelineView = {
+        // A new line is never the default one; an existing one keeps what it was.
+        is_default: prevView ? prevView.is_default : state.pipelines.length === 0 || undefined,
+        route: prevView?.route ?? null,
         id: pipeline.id,
         name: pipeline.name,
         seats: [...pipeline.seats],
         pending_seats: null,
       };
+      if (view.is_default === undefined) delete view.is_default;
       const pipelines = prevView
         ? state.pipelines.map((p) => (p.id === pipeline.id ? view : p))
         : [...state.pipelines, view];
@@ -611,6 +664,19 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
         pipelines: state.pipelines.map((p) => (p.id === d.pipeline_id ? { ...p, pending_seats: [...d.seats] } : p)),
       };
       return { ...s, ...markPendingExit(s) };
+    }
+
+    case "pipeline:removed": {
+      const { pipeline_id } = action.data;
+      if (!state.pipelines.some((p) => p.id === pipeline_id)) return state;
+      const pending = { ...state.pendingPipelines };
+      delete pending[pipeline_id];
+      const s: FactoryState = {
+        ...state,
+        pipelines: state.pipelines.filter((p) => p.id !== pipeline_id),
+        pendingPipelines: pending,
+      };
+      return syncDesks(s, now);
     }
 
     case "llm:updated": {

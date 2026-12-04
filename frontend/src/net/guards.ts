@@ -153,11 +153,20 @@ const agentView = obj({
   effective_llm: effectiveLlm,
 });
 
+const stationSnapshotCheck = obj({
+  status: literal("idle", "working", "awaiting_approval"),
+  task_id: nullable(str),
+  task_title: nullable(str),
+});
+
 const pipelineView = obj({
   id: str,
   name: str,
   seats: arr(str),
   pending_seats: nullable(arr(str)),
+  is_default: optional(bool),
+  route: optional(nullable(obj({ title_regex: optional(str), priority_in: optional(arr(str)) }))),
+  stations: optional(record(stationSnapshotCheck)),
 });
 const pipelineCore = obj({ id: str, name: str, seats: arr(str) });
 
@@ -309,6 +318,7 @@ const EVENT_CHECKS: Record<EventName, Check> = {
   "agent:left": obj({ agent_id: str, pipeline_id: str }),
   "pipeline:updated": obj({ pipeline: pipelineCore, agents: arr(agentView) }),
   "pipeline:pending": obj({ pipeline_id: str, seats: arr(str), reason: str, task_id: str }),
+  "pipeline:removed": obj({ pipeline_id: str }),
   "llm:updated": obj({
     project_llm: llmChoice,
     agents: arr(agentView),

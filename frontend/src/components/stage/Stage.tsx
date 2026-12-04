@@ -1,12 +1,15 @@
 // The shop floor. Reads the factory state and lays one Floor per pipeline inside the
 // prototype's rounded `.stage` panel. The note layer (F6) is positioned against this element.
+// Several lines (plan §11.5, 10.1): one floor each, stacked with their names on wide screens; on a
+// phone one floor at a time, picked with tabs, a dot on a tab whose floor has something going on.
 
 import { useCallback, useState } from "react";
 import { deskMetrics } from "../../lib/layout";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import { useViewportWidth } from "../../hooks/useViewport";
 import { useFactoryState } from "../../state/FactoryProvider";
-import { selectDeskViews, selectNotes, selectSeatIds, selectStats } from "../../state/selectors";
+import { defaultLineId, seatOf } from "../../state/deskKey";
+import { selectBusyFloors, selectDeskKeys, selectDeskViews, selectNotes, selectStats } from "../../state/selectors";
 import { SHEET_BREAKPOINT, Sheet } from "../panels/Sheet";
 import { RecentList, deskCardTitle } from "./DeskCard";
 import { Floor } from "./Floor";
@@ -36,7 +39,14 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
   // A callback ref in state: notes mount only once the stage element exists, because a child's
   // layout effect runs before the parent's ref would be attached.
   const [stage, setStage] = useState<HTMLElement | null>(null);
-  const seatIds = selectSeatIds(state);
+  // Phone with several floors: one at a time (the default line until another tab is picked).
+  const [picked, setPicked] = useState<string | null>(null);
+  const tabbed = many && width <= SHEET_BREAKPOINT;
+  const shown = tabbed
+    ? (state.pipelines.find((p) => p.id === picked) ?? state.pipelines.find((p) => p.id === defaultLineId(state.pipelines)))?.id
+    : undefined;
+  const busy = selectBusyFloors(state);
+  const floors = tabbed ? state.pipelines.filter((p) => p.id === shown) : state.pipelines;
   // Desk card (plan §11.7): one open at a time; a popover on wide screens, a Sheet on phones.
   const [cardDesk, setCardDesk] = useState<string | null>(null);
   const toggleCard = useCallback((id: string) => setCardDesk((cur) => (cur === id ? null : id)), []);
@@ -47,13 +57,37 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
   return (
     <section ref={setStage} className={styles.stage} aria-label="工廠現場" data-reduced-motion={reduced || undefined}>
       {state.pipelines.length === 0 && <p className={styles.empty}>{emptyText(state)}</p>}
-      {state.pipelines.map((p) => {
+      {tabbed && (
+        <div role="tablist" aria-label="樓層" className={styles.tabs}>
+          {state.pipelines.map((p) => {
+            const active = p.id === shown;
+            const dot = !active && busy.has(p.id);
+            return (
+              <button
+                key={p.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-label={dot ? `${p.name}（有動靜）` : p.name}
+                className={styles.tab}
+                data-floor-tab={p.id}
+                onClick={() => setPicked(p.id)}
+              >
+                {p.name}
+                {dot && <i className={styles.dot} data-testid="floor-dot" aria-hidden="true" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {floors.map((p) => {
         const views = selectDeskViews(state, p.id);
         return (
           <Floor
             key={p.id}
             pipelineId={p.id}
             name={many ? p.name : undefined}
+            showName={many && !tabbed}
             views={views}
             metrics={deskMetrics(width, views.length)}
             queue={stats.queue}
@@ -68,11 +102,13 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
           />
         );
       })}
-      {stage && selectNotes(state).map((n) => (
-        <Note key={n.taskId} note={n} stage={stage} seatIds={seatIds} />
-      ))}
+      {stage && selectNotes(state)
+        .filter((n) => !tabbed || n.pipelineId === shown)
+        .map((n) => (
+          <Note key={n.taskId} note={n} stage={stage} seatIds={selectDeskKeys(state, n.pipelineId)} />
+        ))}
       {openCard && !cardInline && (
-        <Sheet title={deskCardTitle(state.agents[openCard]?.display_name ?? openCard)} onClose={closeCard}>
+        <Sheet title={deskCardTitle(state.agents[seatOf(openCard)]?.display_name ?? seatOf(openCard))} onClose={closeCard}>
           <RecentList deskId={openCard} />
         </Sheet>
       )}

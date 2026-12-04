@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
+import { defaultLineId } from "../../state/deskKey";
 import type { Gate } from "../../state/reducer";
 import type { AgentView, ServerEvent, TaskSummary } from "../../types/events";
 import { useOptionalToasts } from "../panels/Toasts";
@@ -79,13 +80,16 @@ export function GateControls({ gate }: GateControlsProps) {
             {
               event: "station:update",
               data: {
-                station: reworkTarget(Object.values(state.pipelines).flatMap((p) => p.seats), state.agents, gate.station),
+                station: reworkTarget(state.pipelines.find((p) => p.id === gate.pipelineId)?.seats ?? state.pipelines[0]?.seats ?? [],
+                  state.agents, gate.station),
                 status: "rework",
                 task: summary("in_progress", 1),
               },
             },
           ];
-    events.forEach((e) => replay.emit(e));
+    // A gate on another line puts its line on the envelope, so the desks of its floor move (plan 10.1).
+    const line = gate.pipelineId !== defaultLineId(state.pipelines) ? { pipeline_id: gate.pipelineId } : {};
+    events.forEach((e) => replay.emit({ ...e, ...line } as ServerEvent));
   };
 
   const send = async (decision: "approve" | "reject", text = "") => {

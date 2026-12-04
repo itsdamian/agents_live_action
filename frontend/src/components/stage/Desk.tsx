@@ -48,7 +48,7 @@ function ModelBadge({ view }: { view: DeskView }) {
 
 export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen = false, cardInline = true }: DeskProps) {
   const { desk, agent } = view;
-  const name = agent?.display_name ?? view.id;
+  const name = agent?.display_name ?? view.seat;
   const status = statusText(view);
   const cls = [styles.desk, desk.state === "hello" ? styles.enter : "", desk.state === "leaving" ? styles.leave : ""]
     .filter(Boolean)
@@ -70,16 +70,16 @@ export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen =
           data-desk-button={view.id}
           onClick={() => onToggleCard(view.id)}
         >
-          <Avatar look={agent?.look ?? "cap"} color={agentColor(view.id)} state={desk.state} />
+          <Avatar look={agent?.look ?? "cap"} color={agentColor(view.seat)} state={desk.state} />
         </button>
       ) : (
-        <Avatar look={agent?.look ?? "cap"} color={agentColor(view.id)} state={desk.state} />
+        <Avatar look={agent?.look ?? "cap"} color={agentColor(view.seat)} state={desk.state} />
       )}
       <div className={styles.plate}>
         <b>{name}</b>
         <ModelBadge view={view} />
         {onRemove && (
-          <button type="button" className={styles.x} aria-label={`請 ${name} 離開`} onClick={() => onRemove(view.id)}>
+          <button type="button" className={styles.x} aria-label={`請 ${name} 離開`} onClick={() => onRemove(view.seat)}>
             <span aria-hidden="true">×</span>
           </button>
         )}

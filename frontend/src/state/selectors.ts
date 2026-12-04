@@ -3,12 +3,17 @@
 import type { HistoryItem } from "../types/api";
 import type { AgentView, EffectiveLlm, TaskStatus } from "../types/events";
 import type { DeskState } from "./deskMachine";
+import { defaultLineId, deskKey, seatOf } from "./deskKey";
 import type { FactoryState, Gate, NoteState } from "./reducer";
 
-export const DEFAULT_PIPELINE_ID = "main";
+export { DEFAULT_PIPELINE_ID } from "./deskKey";
 
 export interface DeskView {
+  /** Desk key (the seat id on the default line, "<line>/<seat>" on another, see deskKey.ts). */
   id: string;
+  /** The agent sitting there. */
+  seat: string;
+  pipelineId: string;
   /** Undefined only while an event for an unknown agent is in flight. */
   agent: AgentView | undefined;
   desk: DeskState;
@@ -16,29 +21,51 @@ export interface DeskView {
   gate: Gate | null;
 }
 
-/** Seat ids of a pipeline in order (`main` by default, else the first pipeline). */
+/** Seat ids of a pipeline in order (the default line when not named). */
 export function selectSeatIds(state: FactoryState, pipelineId?: string): string[] {
-  const p =
-    state.pipelines.find((x) => x.id === (pipelineId ?? DEFAULT_PIPELINE_ID)) ??
-    (pipelineId === undefined ? state.pipelines[0] : undefined);
-  return p ? p.seats : [];
+  const id = pipelineId ?? defaultLineId(state.pipelines);
+  return state.pipelines.find((x) => x.id === id)?.seats ?? [];
+}
+
+/** Desk keys of a pipeline in seat order (the default line when not named). */
+export function selectDeskKeys(state: FactoryState, pipelineId?: string): string[] {
+  const def = defaultLineId(state.pipelines);
+  const id = pipelineId ?? def;
+  return selectSeatIds(state, id).map((seat) => deskKey(id, seat, def));
 }
 
 /** Desks of one pipeline in seat order, with their agent and gate. */
 export function selectDeskViews(state: FactoryState, pipelineId?: string): DeskView[] {
+  const def = defaultLineId(state.pipelines);
+  const line = pipelineId ?? def;
   const gates = Object.values(state.awaiting);
   const views: DeskView[] = [];
-  for (const id of selectSeatIds(state, pipelineId)) {
+  for (const seat of selectSeatIds(state, line)) {
+    const id = deskKey(line, seat, def);
     const desk = state.desks[id];
     if (!desk) continue;
     views.push({
       id,
-      agent: state.agents[id],
+      seat,
+      pipelineId: line,
+      agent: state.agents[seat],
       desk,
-      gate: gates.find((g) => g.station === id) ?? null,
+      gate: gates.find((g) => g.station === seat && (g.pipelineId ?? def) === line) ?? null,
     });
   }
   return views;
+}
+
+/** Floors with something going on (a desk not idle), for the dots on the floor tabs. */
+export function selectBusyFloors(state: FactoryState): Set<string> {
+  const busy = new Set<string>();
+  for (const p of state.pipelines) {
+    for (const id of selectDeskKeys(state, p.id)) {
+      const d = state.desks[id];
+      if (d && d.state !== "idle" && d.state !== "leaving") busy.add(p.id);
+    }
+  }
+  return busy;
 }
 
 /** Agents that are in the roster but not seated in any pipeline (the bench). */
@@ -51,7 +78,7 @@ export function selectBench(state: FactoryState): AgentView[] {
 export function selectDeskModels(state: FactoryState): Record<string, EffectiveLlm> {
   const out: Record<string, EffectiveLlm> = {};
   for (const id of Object.keys(state.desks)) {
-    const agent = state.agents[id];
+    const agent = state.agents[seatOf(id)];
     if (agent) out[id] = agent.effective_llm;
   }
   return out;
@@ -101,12 +128,17 @@ export function selectStats(state: FactoryState): Stats {
   };
 }
 
-export type NoteAnchor = { kind: "inbox" } | { kind: "outbox" } | { kind: "desk"; id: string };
+/** A tray is named with its floor when the note knows it (each floor has its own trays). */
+export type NoteAnchor =
+  | { kind: "inbox"; floor?: string }
+  | { kind: "outbox"; floor?: string }
+  | { kind: "desk"; id: string };
 
 /** Where a note should sit (the target of its next flight). */
 export function noteAnchor(note: NoteState): NoteAnchor {
-  if (note.at === "inbox") return { kind: "inbox" };
-  if (note.at === "outbox") return { kind: "outbox" };
+  const floor = note.pipelineId ? { floor: note.pipelineId } : {};
+  if (note.at === "inbox") return { kind: "inbox", ...floor };
+  if (note.at === "outbox") return { kind: "outbox", ...floor };
   return { kind: "desk", id: note.at };
 }
 

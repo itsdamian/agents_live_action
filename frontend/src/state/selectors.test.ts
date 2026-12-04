@@ -90,10 +90,11 @@ describe("stats and alerts", () => {
 
 describe("notes and history", () => {
   it("noteAnchor maps `at` to a target", () => {
-    const n = { taskId: "t", title: "x", tone: "normal" as const, reworks: 0, failed: false };
-    expect(noteAnchor({ ...n, at: "inbox" })).toEqual({ kind: "inbox" });
-    expect(noteAnchor({ ...n, at: "outbox" })).toEqual({ kind: "outbox" });
+    const n = { taskId: "t", title: "x", tone: "normal" as const, reworks: 0, failed: false, pipelineId: "main" };
+    expect(noteAnchor({ ...n, at: "inbox" })).toEqual({ kind: "inbox", floor: "main" });
+    expect(noteAnchor({ ...n, at: "outbox" })).toEqual({ kind: "outbox", floor: "main" });
     expect(noteAnchor({ ...n, at: "swe" })).toEqual({ kind: "desk", id: "swe" });
+    expect(noteAnchor({ ...n, pipelineId: "bugs", at: "bugs/swe" })).toEqual({ kind: "desk", id: "bugs/swe" });
   });
 
   const item = (id: string, status: HistoryItem["status"], pipeline: string | null): HistoryItem => ({

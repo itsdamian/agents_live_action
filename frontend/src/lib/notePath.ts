@@ -23,10 +23,14 @@ export function anchorKey(a: NoteAnchor): string {
   return a.kind === "desk" ? `desk:${a.id}` : a.kind;
 }
 
-/** Selector of the `.spot` element a note lands on (see Desk / Tray `data-spot`). */
+const clean = (s: string) => s.replace(/["\\]/g, "");
+
+/** Selector of the `.spot` element a note lands on (see Desk / Tray `data-spot`); a tray is looked
+ * up on the note's floor when it has one. */
 export function spotSelector(a: NoteAnchor): string {
-  const id = a.kind === "desk" ? a.id : a.kind;
-  return `[data-spot="${id.replace(/["\\]/g, "")}"]`;
+  if (a.kind === "desk") return `[data-spot="${clean(a.id)}"]`;
+  const spot = `[data-spot="${a.kind}"]`;
+  return a.floor ? `[data-floor="${clean(a.floor)}"] ${spot}` : spot;
 }
 
 /**

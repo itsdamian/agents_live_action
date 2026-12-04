@@ -84,11 +84,22 @@ export interface AgentView {
   effective_llm: EffectiveLlm;
 }
 
+/** A line's rule (plan 10.1): every key given has to match. */
+export interface PipelineRoute {
+  title_regex?: string;
+  priority_in?: Priority[];
+}
+
 export interface PipelineView {
   id: string;
   name: string;
   seats: string[];
   pending_seats: string[] | null;
+  /** Several lines (Task 43); absent in recordings from before them (the first line is the default). */
+  is_default?: boolean;
+  route?: PipelineRoute | null;
+  /** Snapshot only (Task 42): this line's stations, keyed by seat id. */
+  stations?: Record<string, StationSnapshot>;
 }
 
 /** `{id, name, seats}` as carried by `pipeline:updated`. */
@@ -335,6 +346,10 @@ export interface PipelinePendingData {
   task_id: string;
 }
 
+export interface PipelineRemovedData {
+  pipeline_id: string;
+}
+
 export interface LlmUpdatedData {
   project_llm: LlmChoice;
   agents: AgentView[];
@@ -359,6 +374,7 @@ export interface EventDataMap {
   "agent:left": AgentLeftData;
   "pipeline:updated": PipelineUpdatedData;
   "pipeline:pending": PipelinePendingData;
+  "pipeline:removed": PipelineRemovedData;
   "llm:updated": LlmUpdatedData;
 }
 
@@ -382,6 +398,7 @@ export const EVENT_NAMES: readonly EventName[] = [
   "agent:left",
   "pipeline:updated",
   "pipeline:pending",
+  "pipeline:removed",
   "llm:updated",
 ];
 
