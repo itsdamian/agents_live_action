@@ -20,6 +20,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 from agents.base_agent import BaseAgent
+from core.budget_guard import ProjectBudgetGuard
 from core.pipeline import EVENT_PIPELINE_REMOVED, PipelineOrchestrator
 from core.stores import PipelineRecord
 from models.lineup import Lineup, select_pipeline
@@ -37,6 +38,8 @@ class ProjectPipelines:
         self.project_id = project_id
         self._factory = factory
         self._run_lock = asyncio.Lock() if serial else None
+        # One budget for the project: every line shares the pause and only one alert goes out (Task 46).
+        self.budget_guard = ProjectBudgetGuard()
         self.default_pipeline_id = default_pipeline_id
         self._routes: dict[str, dict | None] = {}
         self._checkpointer = None
@@ -50,6 +53,7 @@ class ProjectPipelines:
         orch = self._factory(pipeline_id)
         orch._fixed_line = True
         orch._run_lock = self._run_lock
+        orch.budget_guard = self.budget_guard
         if self._checkpointer is not None:
             orch.use_checkpointer(self._checkpointer)
         if self._on_lineup_applied is not None:

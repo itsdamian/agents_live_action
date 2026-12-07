@@ -125,3 +125,33 @@ def test_the_row_is_in_the_database_when_usage_update_is_emitted(tmp_path, monke
             await runtime.shutdown()
 
     assert asyncio.run(second_life()) == first  # the spend survived the restart
+
+
+def test_usage_writes_of_one_project_wait_for_its_advisory_lock(store, migrated_db_url):
+    """Plan 10.2: a project's usage writes are serialised with pg_advisory_xact_lock; another
+    project's are not held up."""
+
+    import threading
+    import time
+
+    from core.stores.usage_store import usage_lock_key
+
+    def record(project_id: str) -> UsageRecord:
+        return UsageRecord(project_id=project_id, task_id="t", provider="mock", model="m",
+                           input_tokens=1, output_tokens=1, cost=0.0, timestamp=datetime(2026, 12, 7))
+
+    with psycopg.connect(migrated_db_url, autocommit=True) as holder:
+        holder.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (usage_lock_key("p1"),))
+        done = threading.Event()
+        writer = threading.Thread(target=lambda: (store.add(record("p1")), done.set()))
+        writer.start()
+        store.add(record("p2"))  # another project: not held up
+        assert not done.wait(0.5)  # p1 waits for the lock
+        assert [r.project_id for r in store.list_records()] == ["p2"]
+        holder.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (usage_lock_key("p1"),))
+        assert done.wait(5)
+        writer.join(5)
+    started = time.monotonic()
+    store.add(record("p1"))  # the transaction lock went with the commit: nothing left held
+    assert time.monotonic() - started < 2
+    assert sorted(r.project_id for r in store.list_records()) == ["p1", "p1", "p2"]

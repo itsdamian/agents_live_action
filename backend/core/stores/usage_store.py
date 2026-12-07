@@ -10,11 +10,17 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, text
 from sqlalchemy.engine import Engine
 
 from core.usage_tracker import UsageRecord
 from db.models import UsageRecordRow
+
+
+def usage_lock_key(project_id: str) -> str:
+    """The text whose hash is the advisory lock of a project's usage writes."""
+
+    return f"usage:{project_id}"
 
 
 class InMemoryUsageStore:
@@ -38,6 +44,11 @@ class PgUsageStore:
 
     def add(self, record: UsageRecord) -> None:
         with self._engine.begin() as conn:
+            # One writer per project at a time (plan 10.2 budget): the lock is the transaction's and
+            # goes with its commit, so several lines (and, later, several processes) storing usage
+            # for one project never interleave a row with another's read of the total.
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                         {"key": usage_lock_key(record.project_id)})
             conn.execute(
                 insert(UsageRecordRow).values(
                     project_id=record.project_id,

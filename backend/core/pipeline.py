@@ -38,6 +38,7 @@ import config
 from agents.base_agent import AgentResult, BaseAgent
 from agents.devops_agent import EVENT_DEVOPS_ALERT, AlertLevel
 from agents.qa_agent import QAAgent
+from core.budget_guard import ProjectBudgetGuard
 from core.deliverables import write_deliverable
 from core.stores import LineupRepository, PipelineRecord, TaskRepository
 from core.task_watcher import write_task_status
@@ -143,6 +144,7 @@ class PipelineOrchestrator:
         on_live_event: EventCallback | None = None,
         fixed_line: bool = False,
         run_lock: asyncio.Lock | None = None,
+        budget_guard: ProjectBudgetGuard | None = None,
     ) -> None:
         self.project_id = project_id
         # One line of a ProjectPipelines (plan 10.2): every task given to it runs on its line (the
@@ -165,8 +167,9 @@ class PipelineOrchestrator:
         self._usage_tracker = usage_tracker
         # Set once a budget ceiling is crossed; blocks further enqueueing until
         # cleared. A dedicated critical devops:alert is emitted only on the
-        # transition into the paused state (task 16).
-        self._budget_paused = False
+        # transition into the paused state (task 16). The guard is the project's, shared by its
+        # lines (Task 46): one pause, one alert for the whole project.
+        self.budget_guard = budget_guard if budget_guard is not None else ProjectBudgetGuard()
 
         self.engine = (
             config.get_pipeline_engine()
@@ -710,6 +713,14 @@ class PipelineOrchestrator:
             raise ValueError("the legacy engine has no graph, so it can not use a checkpointer")
         self._graph_runner.use_checkpointer(checkpointer)
 
+    @property
+    def _budget_paused(self) -> bool:
+        return self.budget_guard.paused
+
+    @_budget_paused.setter
+    def _budget_paused(self, value: bool) -> None:
+        self.budget_guard.paused = value
+
     def is_budget_paused(self) -> bool:
         """Whether enqueueing is currently paused due to a budget ceiling.
 
@@ -1188,12 +1199,9 @@ class PipelineOrchestrator:
         spam identical alerts (task 16).
         """
 
-        if self._usage_tracker is None or self._budget_paused:
+        status = self.budget_guard.trip(self._usage_tracker, self.project_id)
+        if status is None:  # not crossed, or another line of the project already paused it
             return
-        status = self._usage_tracker.budget_status(self.project_id)
-        if not status.exceeded:
-            return
-        self._budget_paused = True
         logger.warning(
             "Budget ceiling crossed for project %s: %s",
             self.project_id,
