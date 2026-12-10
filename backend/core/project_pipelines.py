@@ -51,6 +51,9 @@ class ProjectPipelines:
 
     def _make(self, pipeline_id: str) -> PipelineOrchestrator:
         orch = self._factory(pipeline_id)
+        if orch.default_pipeline_id != pipeline_id:
+            # A fixed line runs its own default line: built for another, it would run the wrong seats.
+            raise ValueError(f"the orchestrator for line {pipeline_id!r} was built for {orch.default_pipeline_id!r}")
         orch._fixed_line = True
         orch._run_lock = self._run_lock
         orch.budget_guard = self.budget_guard

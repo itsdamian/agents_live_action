@@ -101,6 +101,20 @@ def test_each_line_has_its_own_orchestrator_and_queue(tmp_path):
     assert snap["queue_size"] == 4 and set(snap["stations"]) == {"pm", "swe", "qa"}
 
 
+def test_an_orchestrator_built_for_another_line_is_refused(tmp_path):
+    project = make_project(tmp_path, [])
+    a = _agents()
+
+    def factory(pipeline_id: str) -> PipelineOrchestrator:
+        # Always the default line, whatever line was asked for.
+        return PipelineOrchestrator(project.name, project, a["pm"], a["swe"], a["qa"],
+                                    write_deliverables=False, engine="langgraph", lineup=DEFAULT_LINEUP)
+
+    pipes = ProjectPipelines(project.name, factory)  # main for main is fine
+    with pytest.raises(ValueError, match="'fast' was built for 'main'"):
+        pipes.adopt_lines([DEFAULT_LINEUP, FAST], {}, routes={"fast": {"priority_in": ["critical"]}})
+
+
 def test_tasks_run_on_their_lines_and_the_gate_is_answered_where_it_waits(tmp_path):
     gated = make_task("t-gate", approval=Approval.AFTER_SWE, pipeline_id="fast")
     plain = make_task("t-plain")
