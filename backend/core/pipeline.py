@@ -150,6 +150,10 @@ class PipelineOrchestrator:
         # One line of a ProjectPipelines (plan 10.2): every task given to it runs on its line (the
         # facade chose it), and a task naming another line is no warning here.
         self._fixed_line = fixed_line
+        # pipeline_id -> the extra keys ``pipeline:updated`` carries for that line (``route``,
+        # ``is_default``), or None to send none. A ProjectPipelines sets it on each of its lines (it
+        # holds the rules and the default); left unset, the orchestrator answers from its own lines.
+        self.line_meta: Callable[[str], dict | None] | None = None
         # Held while a task runs, when the lines of a project still share their agent instances
         # (one task at a time for the project, Task 44; each line gets its own agents in Task 45).
         self._run_lock = run_lock
@@ -429,11 +433,26 @@ class PipelineOrchestrator:
             raise KeyError(pipeline_id)
         self._routes[pipeline_id] = route
 
+    def _own_line_meta(self, pipeline_id: str) -> dict | None:
+        if len(self._lines) < 2:
+            return None
+        return {"route": self._routes.get(pipeline_id), "is_default": pipeline_id == self.default_pipeline_id}
+
+    def _pipeline_payload(self, pipeline_id: str, name: str, seats: Sequence[str]) -> dict:
+        """The ``pipeline`` of ``pipeline:updated``. With several lines it also carries the line's
+        ``route`` and ``is_default`` (Task 43b); a project with one line sends it exactly as before."""
+
+        payload = {"id": pipeline_id, "name": name, "seats": list(seats)}
+        meta = self.line_meta(pipeline_id) if self.line_meta is not None else self._own_line_meta(pipeline_id)
+        if meta:
+            payload.update(meta)
+        return payload
+
     async def announce_line(self, pipeline_id: str, name: str, roster: Sequence[dict] | None = None) -> None:
         """``pipeline:updated`` for a line whose name or rule changed (its seats did not)."""
 
         await self._emit_live(EVENT_PIPELINE_UPDATED, {
-            "pipeline": {"id": pipeline_id, "name": name, "seats": list(self._lines[pipeline_id].ids)},
+            "pipeline": self._pipeline_payload(pipeline_id, name, self._lines[pipeline_id].ids),
             "agents": [dict(view) for view in (roster if roster is not None else self._fallback_roster())],
         })
 
@@ -471,7 +490,7 @@ class PipelineOrchestrator:
         self._set_lineup(lineup, known)
         self._routes[lineup.pipeline_id] = route
         await self._emit_live(EVENT_PIPELINE_UPDATED, {
-            "pipeline": {"id": lineup.pipeline_id, "name": name, "seats": list(lineup.ids)},
+            "pipeline": self._pipeline_payload(lineup.pipeline_id, name, lineup.ids),
             "agents": [dict(view) for view in (roster if roster is not None else self._fallback_roster())],
         })
 
@@ -641,7 +660,7 @@ class PipelineOrchestrator:
         await self._emit_live(
             EVENT_PIPELINE_UPDATED,
             {
-                "pipeline": {"id": after.pipeline_id, "name": name, "seats": list(after.ids)},
+                "pipeline": self._pipeline_payload(after.pipeline_id, name, after.ids),
                 "agents": [dict(view) for view in views],
             },
         )

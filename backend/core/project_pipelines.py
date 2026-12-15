@@ -55,6 +55,7 @@ class ProjectPipelines:
             # A fixed line runs its own default line: built for another, it would run the wrong seats.
             raise ValueError(f"the orchestrator for line {pipeline_id!r} was built for {orch.default_pipeline_id!r}")
         orch._fixed_line = True
+        orch.line_meta = self._line_meta
         orch._run_lock = self._run_lock
         orch.budget_guard = self.budget_guard
         if self._checkpointer is not None:
@@ -99,6 +100,12 @@ class ProjectPipelines:
 
     def pending_lineup_of(self, pipeline_id: str) -> Lineup | None:
         return self._orchs[pipeline_id].pending_lineup
+
+    def _line_meta(self, pipeline_id: str) -> dict | None:
+        # Each line's orchestrator knows only its own line: the rules and the default are here.
+        if len(self._orchs) < 2:
+            return None
+        return {"route": self._routes.get(pipeline_id), "is_default": pipeline_id == self.default_pipeline_id}
 
     def route_of(self, pipeline_id: str) -> dict | None:
         return self._routes.get(pipeline_id)
