@@ -702,7 +702,14 @@ class PipelineOrchestrator:
 
         item = (PRIORITY_ORDER[task.priority], next(self._seq), task)
         loop = self._loop
-        if loop is not None and loop.is_running():
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        # From another thread (the watcher, a sync endpoint) the put has to go through the loop; on
+        # the loop itself it happens now, so the task is in the queue before anything else runs
+        # (a line removed right after still finds it and hands it on: QA gate H, F1).
+        if loop is not None and loop.is_running() and current is not loop:
             loop.call_soon_threadsafe(self._queue.put_nowait, item)
         else:
             self._queue.put_nowait(item)

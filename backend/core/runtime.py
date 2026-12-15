@@ -1296,8 +1296,22 @@ class FactoryRuntime:
             busy = orchestrator.busy_lines().get(pipeline_id)
             if busy is not None:
                 raise LineupRequestError(409, f"任務 {busy} 正在這條線上，做完之後再刪")
-            await self.lineup_repo.delete_pipeline(project_id, pipeline_id)
-            await orchestrator.remove_line(pipeline_id)
+            # The running line goes first: its busy check and its removal happen with no await in
+            # between, so a task its worker picks up meanwhile either keeps it busy (409, nothing
+            # deleted) or is handed to another line. Deleting the row first left a window in which
+            # the row was gone while a task started on the line (QA gate H, F1).
+            try:
+                await orchestrator.remove_line(pipeline_id)
+            except ValueError:
+                busy = orchestrator.busy_lines().get(pipeline_id)
+                detail = f"任務 {busy} 正在這條線上，做完之後再刪" if busy else "這條線有任務正在開始，做完之後再刪"
+                raise LineupRequestError(409, detail) from None
+            try:
+                await self.lineup_repo.delete_pipeline(project_id, pipeline_id)
+            except Exception:
+                # The line no longer runs; its row comes back with it at the next start.
+                logger.exception("Project %s: line %s stopped but its row could not be deleted", project_id, pipeline_id)
+                raise
             self._pipeline_names.get(project_id, {}).pop(pipeline_id, None)
             self._line_agents.get(project_id, {}).pop(pipeline_id, None)
             await self._finish_leaving(project_id)  # an agent leaving that only sat here goes now

@@ -235,6 +235,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 - [x] 44. 〔BE〕`ProjectPipelines` 外觀物件：每條線一個 orchestrator（各自佇列與 worker）、`enqueue` 選線、`approve`／`reject` 找持有閘門的線、合併 snapshot（`pipeline` 仍為 default 線）。測試（InMemory）：既有介面行為不變。— done when: 通過；`test_api.py` 綠。
 - [x] 45. 〔BE〕每線獨立 agent 實例、watcher／importer 的 callback 改走外觀物件、啟動恢復依 `pipeline_id` 分派、`_refresh_from_store` 在各線 worker 都生效。— done when: 測試通過。
+  - 禁改例外（QA 關卡 H F2 補記，2026-12-15 使用者同意）：Task 44、45 修改了既有測試 `backend/tests/test_api_pipelines.py` 3 處期望值（202 → 200）並補斷言——每條線的編制調整只等**自己那條線**的任務，另一條線有任務在跑時不再延後；屬語意隨規格更新，當時應先停下來問而未記錄，此處補記。
 - [x] 46. 〔BE〕`ProjectBudgetGuard`（sticky、只發一次 critical）；用量寫入以 `pg_advisory_xact_lock` 序列化。— done when: 兩線同時超標只一則 alert 的測試通過。
 - [x] 47. 〔BE〕整合測試：兩線各一個閘門任務同時停住並分別 approve；兩線 50 個任務無狀態遺失；同一條線同時只有一張在跑；共用 `AsyncPostgresSaver` 的併發（§10.2 待驗證項）。— done when: 連跑 5 次通過。
   - 結果：`tests/integration/test_pipelines_parallel_pg.py`（2 個測試）與 `test_pipelines_parallel_real.py`（兩線同時跑 sandbox，歸 execution job）以 `CI=true` 各連跑 5 次全過；共用 `AsyncPostgresSaver` 的併發驗證無誤、結束後無殘留 thread。`ProjectPipelines._make` 加檢查：orchestrator 建錯線時拋 `ValueError`（單元測試覆蓋）。
@@ -260,6 +261,8 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
   - 結果：分流與每層的便條定位在 F16 已就緒（`lineOfEvent`、`deskKey`、`spotSelector` 以 `data-floor` 限定托盤）；本任務補：(1) 修正 `task:created` 會清掉**所有**樓層已完成的便條——平行時主線派新任務會把快線剛落進完成匣、還在歡呼的便條掃掉；改成只清同一層（單線／舊錄製檔行為不變）。(2) `backend/scripts/record_ws.py` 保留 envelope 的 `pipeline_id`（有才寫，舊錄製逐字不變；新測試 `tests/test_record_ws_lines.py`）。(3) 以真實後端（Docker、`FORCE_MOCK=true`）錄下兩線平行：`public/replay/recorded-parallel.jsonl`（快線 critical、主線 medium 交錯；每個任務事件都帶線）。(4) 測試 `state/parallelNotes.test.tsx`：錄製檔逐筆經 reducer——兩個 PM 同時工作各在自己樓層、同一個 SWE 兩張桌子各做不同任務（AC-MP3）、執行站紀錄只在主線任務、結束時各自落進自己樓層的完成匣；另一層的新任務不清本層完成便條（未修正時失敗）；兩張便條在同一次 render 各自從本層待辦匣飛到本層桌子。e2e `lines.spec.ts` 播 `recorded-parallel`：兩層便條同時在各自桌上、同一 SWE 兩層同時工作、都落地、console 乾淨；AC10 a 的無橫向捲軸清單加入此錄製檔。typecheck 綠、vitest 55 檔 657 個、e2e 57 個、後端單元 1989 全綠。
 
 > **QA 關卡 H**。
+>
+> 結果（2026-12-15）：CONCERN → 已處理。F1（刪線與同線新任務同時發生：先刪 DB 再停線，中間有 await，任務開跑後停線失敗回 500、DB 與記憶體不一致）——改為先停線（忙碌檢查與移除之間無 await）再刪 DB，仍忙碌回 409；`PipelineOrchestrator.enqueue` 在事件迴圈本身呼叫時直接入列（跨執行緒才經 `call_soon_threadsafe`），刪線時一定找得到剛排進來的任務並轉走。回歸測試 `tests/test_line_removal_race.py`（DB 延遲 0／0.01／0.05 秒、enqueue 後立即刪線；修正前 3 個失敗）。F4（snapshot `live` 的 `<line>/<seat>` 鍵無測試，mutation B8 存活）——`tests/test_live_keys_lines.py`，B8 現在會被抓到。F2 補記於 Task 45 下的禁改例外。F3（commit 帶 `Co-Authored-By`）使用者決定維持現狀。修正後：單元 1994（langgraph）／1738（legacy）、pg 整合 142、真 runner 執行整合 24 全綠（第一次跑 `test_execution_restart_real.py` 的 `containers.list` 未用 `sparse=True`，碰到自行移除的沙盒而 NotFound——既有的測試競態，單獨與整套重跑皆過）。
 
 ## M10 階段 6：拆程序＋Redis（使用者定案保留、排最後；開始前 Lead 依當時程式碼展開任務）
 
