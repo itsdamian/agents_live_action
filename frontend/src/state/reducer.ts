@@ -486,10 +486,12 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
     case "task:created": {
       const { task, queue_size } = action.data;
       let s = upsertTask(state, task, "in_progress");
-      // Finished notes from earlier tasks are no longer needed.
+      const line = lineOfEvent(state, action);
+      // Finished notes from earlier tasks on this floor are no longer needed. Another floor's stay:
+      // the lines run at once (F17), and its note may still be resting in its outbox.
       const notes: Record<string, NoteState> = {};
-      for (const [id, n] of Object.entries(s.notes)) if (n.at !== "outbox") notes[id] = n;
-      notes[task.id] = noteFor(task.id, task.title, "inbox", task.rework_count, lineOfEvent(state, action));
+      for (const [id, n] of Object.entries(s.notes)) if (n.at !== "outbox" || n.pipelineId !== line) notes[id] = n;
+      notes[task.id] = noteFor(task.id, task.title, "inbox", task.rework_count, line);
       s = {
         ...s,
         notes,

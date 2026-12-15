@@ -58,7 +58,7 @@ const overflow = (page: Page) => page.evaluate(() => document.documentElement.sc
 
 test.describe("AC10 a: no horizontal scrollbar", () => {
   for (const [label, viewport] of VIEWPORTS) {
-    for (const replay of ["default-run", "crowded", "crowded-3x8", "gate", "recorded-mvp"]) {
+    for (const replay of ["default-run", "crowded", "crowded-3x8", "gate", "recorded-mvp", "recorded-parallel"]) {
       test(`${replay} at ${label}`, async ({ page }) => {
         await page.setViewportSize(viewport);
         await open(page, replay);

@@ -78,3 +78,34 @@ test("add a fast line, take a seat off its floor, delete it again", async ({ pag
 
   expect(errors).toEqual([]);
 });
+
+test("recorded-parallel (real backend): a note flies on each floor at the same time, both land, clean console", async ({ page }) => {
+  const problems: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error" || m.type() === "warning") problems.push(`${m.type()}: ${m.text()}`);
+  });
+  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+  await page.setViewportSize(DESKTOP);
+  await page.goto("/?replay=recorded-parallel&speed=2"); // 16 s recorded → about 8 s
+  await page.locator("[data-desk]").first().waitFor();
+  await expect(page.locator("[data-floor]")).toHaveCount(2);
+
+  // While both lines work, 快線's note sits at one of its desks and 主線's at one of its own.
+  const fastNote = page.locator('[data-task="task-012"]');
+  const mainNote = page.locator('[data-task="task-013"]');
+  await expect
+    .poll(async () => {
+      const [fast, main] = [await fastNote.getAttribute("data-at"), await mainNote.getAttribute("data-at")];
+      return Boolean(fast?.startsWith("fast/") && main && !main.includes("/") && main !== "inbox" && main !== "outbox");
+    }, { timeout: 10_000 })
+    .toBe(true);
+  // The same agent works on both floors at once.
+  await expect(page.locator('[data-floor="fast"] [data-desk="fast/swe"][data-state="working"]')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('[data-floor="main"] [data-desk="swe"][data-state="working"]')).toBeVisible();
+
+  // Both land in their own floor's outbox; nothing is left working.
+  await expect(fastNote).toHaveAttribute("data-at", "outbox", { timeout: 20_000 });
+  await expect(mainNote).toHaveAttribute("data-at", "outbox", { timeout: 30_000 });
+  await expect(page.getByTestId("stat-in-flight")).toHaveText("0");
+  expect(problems).toEqual([]);
+});

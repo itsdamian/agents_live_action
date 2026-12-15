@@ -8,8 +8,10 @@ Usage::
 
 1. Connect to ``ws://<host>/ws/<project>`` (through the frontend's Nginx, plan §2) and wait
    for the first ``snapshot``.
-2. Write every frame as one JSONL line ``{"t", "event", "data"}``; ``t`` is milliseconds since
-   the snapshot arrived, so the raw file is already in the replay format (first line snapshot).
+2. Write every frame as one JSONL line ``{"t", "event", "data"}``, plus the envelope's
+   ``pipeline_id`` when the frame has one (a project with several lines; F17); ``t`` is
+   milliseconds since the snapshot arrived, so the raw file is already in the replay format
+   (first line snapshot).
 3. Gates: the first ``task:awaiting_approval`` of each task is REST-rejected with a note, any
    later one is approved (``--no-gate-actions`` leaves every gate alone).
 4. Stop after ``--expect-terminal`` ``task:completed`` / ``task:failed`` events (exit 0), or
@@ -53,9 +55,19 @@ def to_replay(lines: list[dict], min_gap_ms: int) -> list[dict]:
             t = 0
         else:
             t = max(t, previous + min_gap_ms)
-        out.append({"t": t, "event": line["event"], "data": line["data"]})
+        out.append(_frame(t, line))
         previous = t
     return out
+
+
+def _frame(t: int, message: dict) -> dict:
+    """``{"t", "event", "data"}``, with the envelope's ``pipeline_id`` when the frame names a line (the
+    HUD puts the event on that line's floor; without it, on the default floor)."""
+
+    frame = {"t": t, "event": message["event"], "data": message["data"]}
+    if message.get("pipeline_id") is not None:
+        frame["pipeline_id"] = message["pipeline_id"]
+    return frame
 
 
 def gate_action(task_id: str, rejected: set[str]) -> str:
@@ -97,7 +109,7 @@ async def record(args: argparse.Namespace) -> tuple[int, list[dict]]:
                         print("the first frame was not a snapshot", file=sys.stderr)
                         return 2, lines
                     started = now
-                line = {"t": int((now - started) * 1000), "event": message["event"], "data": message["data"]}
+                line = _frame(int((now - started) * 1000), message)
                 lines.append(line)
                 out.write(json.dumps(line, ensure_ascii=False) + "\n")
                 out.flush()

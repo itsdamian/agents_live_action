@@ -253,7 +253,8 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
   - — done when: typecheck、vitest、e2e 全綠；`FORCE_MOCK=true` 的 Docker 下在畫面上完成「新增快線（critical 規則）→ 派一張 critical、一張 medium → 兩層各一張同時跑 → 刪除快線」，全程不用 curl。
   - 結果：新面板 `components/panels/LinesPanel.tsx`（列表、新增、編輯、刪除；編輯也可改座位——板凳只列「哪條線都沒坐」的同事，要把主線的 QA 也排進快線只能在這裡）；`useLineup` 全部動作帶線（`seatsOf`／`defaultLine`，新增 `createPipeline`／`updatePipeline`（座位、名稱、規則一次送）／`deletePipeline`）；replay 改依線：某線的座位調整只等該線的任務（`selectLineTaskId`）。派任務表單有「依規則自動選」並預覽會走哪條線（`lib/lines.ts` 鏡像後端 `select_pipeline`）；任務詳情顯示「X（指定）」或「依規則（這次跑在「X」）」。typecheck 綠、vitest 54 檔 644 個全綠（新增 `lib/lines.test.ts`、`state/linesReducer.test.ts`、`LinesPanel.test.tsx`、`lineChoice.test.tsx`）、e2e 55 個全綠（新增 `tests/e2e/lines.spec.ts`；「panels stay inside the screen」加入生產線面板）。Docker（`FORCE_MOCK=true`）只用畫面：刪除忙碌中的快線 → 409 提示「任務 task-006 正在這條線上」；在桌上 approve 兩個閘門 → 刪除快線 → 新增快線（緊急規則）→ 派一張緊急（預覽「會走快線」）、一張中 → 兩層同時工作（進行中 2）→ 詳情「依規則（這次跑在「快線」）」→ 刪除快線，回到一層。
 
-- [ ] F17. 〔FE〕多張便條同時飛（每層一張）、reducer 依 envelope `pipeline_id` 分流的測試。— done when: 通過。
+- [x] F17. 〔FE〕多張便條同時飛（每層一張）、reducer 依 envelope `pipeline_id` 分流的測試。— done when: 通過。
+  - 結果：分流與每層的便條定位在 F16 已就緒（`lineOfEvent`、`deskKey`、`spotSelector` 以 `data-floor` 限定托盤）；本任務補：(1) 修正 `task:created` 會清掉**所有**樓層已完成的便條——平行時主線派新任務會把快線剛落進完成匣、還在歡呼的便條掃掉；改成只清同一層（單線／舊錄製檔行為不變）。(2) `backend/scripts/record_ws.py` 保留 envelope 的 `pipeline_id`（有才寫，舊錄製逐字不變；新測試 `tests/test_record_ws_lines.py`）。(3) 以真實後端（Docker、`FORCE_MOCK=true`）錄下兩線平行：`public/replay/recorded-parallel.jsonl`（快線 critical、主線 medium 交錯；每個任務事件都帶線）。(4) 測試 `state/parallelNotes.test.tsx`：錄製檔逐筆經 reducer——兩個 PM 同時工作各在自己樓層、同一個 SWE 兩張桌子各做不同任務（AC-MP3）、執行站紀錄只在主線任務、結束時各自落進自己樓層的完成匣；另一層的新任務不清本層完成便條（未修正時失敗）；兩張便條在同一次 render 各自從本層待辦匣飛到本層桌子。e2e `lines.spec.ts` 播 `recorded-parallel`：兩層便條同時在各自桌上、同一 SWE 兩層同時工作、都落地、console 乾淨；AC10 a 的無橫向捲軸清單加入此錄製檔。typecheck 綠、vitest 55 檔 657 個、e2e 57 個、後端單元 1989 全綠。
 
 > **QA 關卡 H**。
 
