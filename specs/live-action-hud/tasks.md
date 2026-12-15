@@ -238,6 +238,9 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 - [x] 46. 〔BE〕`ProjectBudgetGuard`（sticky、只發一次 critical）；用量寫入以 `pg_advisory_xact_lock` 序列化。— done when: 兩線同時超標只一則 alert 的測試通過。
 - [x] 47. 〔BE〕整合測試：兩線各一個閘門任務同時停住並分別 approve；兩線 50 個任務無狀態遺失；同一條線同時只有一張在跑；共用 `AsyncPostgresSaver` 的併發（§10.2 待驗證項）。— done when: 連跑 5 次通過。
   - 結果：`tests/integration/test_pipelines_parallel_pg.py`（2 個測試）與 `test_pipelines_parallel_real.py`（兩線同時跑 sandbox，歸 execution job）以 `CI=true` 各連跑 5 次全過；共用 `AsyncPostgresSaver` 的併發驗證無誤、結束後無殘留 thread。`ProjectPipelines._make` 加檢查：orchestrator 建錯線時拋 `ValueError`（單元測試覆蓋）。
+- [x] 47b. 〔BE＋runner〕E-b 沙盒容量（plan §10.2a E-b；2026-12-04 須知已列、當時漏寫成任務，2026-12-15 補）：runner `RUNNER_MAX_WORKSPACES` 預設改 3（＝線數上限）；`RemoteRunner` 建立工作區的逾時大於 runner 排隊上限；AC-MP2 的測試。— done when: 三線同時進執行站都成功；容量 1 時第二個排隊後成功、不失敗（真 runner 整合測試）。
+  - 結果：預設 2 → 3（`runner/app.py`、`runner/sandbox.py`、`compose.runner.yml`、`.env.example`、README）；`CREATE_TIMEOUT_S`（1200 s）本來就大於排隊上限（900 s），以測試釘住。新檔 `tests/integration/test_pipelines_capacity_real.py`（歸 execution job）：三線同時各跑一張、三個沙盒同時存在（peak 3，舊預設會是 2 而失敗）、全通過、無殘留；容量 1 時兩線都通過且同時最多一個沙盒（第二個排隊）。runner 自己的測試改為驗新預設（第 4 個排隊）。AC-MP2 已由 Task 42 的 `test_pipeline_lines.py` 覆蓋。runner 測試 65、capacity 測試 3 全綠。
+
 > **2026-12-13 追加（使用者 2026-12-15 確認，不拆分；依規則選到的線不回寫 DB）**：plan §10.1／§10.2 只排了「一條線一層樓」的顯示，漏了管理線的畫面——後端 `POST`／`PUT`／`DELETE /pipelines` 與任務的 `pipeline` 欄位都有，前端卻只能改 `main`。以下 43b、F16b 補上，排在 F17 之前。
 
 - [x] 43b. 〔BE〕補前端需要的欄位：(1) `pipeline:updated` 的 `pipeline` 帶 `route` 與 `is_default`（現在只有 `id／name／seats`，改 route 前端收不到）；(2) 任務的線：前端要看得出任務屬於哪條線。不改選線邏輯、不回寫依規則選到的線。— done when: 單元測試＋pg 整合測試；`test_api.py`、`test_ws_manager.py` 未改且綠。

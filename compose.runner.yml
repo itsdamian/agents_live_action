@@ -34,7 +34,7 @@ services:
       # Comma-separated sandbox images the runner may start (default: filled in by the
       # execution templates).
       - RUNNER_IMAGE_ALLOWLIST=${RUNNER_IMAGE_ALLOWLIST:-}
-      - RUNNER_MAX_WORKSPACES=${RUNNER_MAX_WORKSPACES:-2}
+      - RUNNER_MAX_WORKSPACES=${RUNNER_MAX_WORKSPACES:-3}
     # No "ports": the API is reachable from the compose network only.
     networks:
       - runner-net

@@ -186,7 +186,7 @@ def validate_env(env: Any) -> dict[str, str]:
 
 class SandboxManager:
     def __init__(self, client: Any, allowlist: list[str], runtime: str | None = None,
-                 max_workspaces: int = 2, queue_timeout_s: float = 900) -> None:
+                 max_workspaces: int = 3, queue_timeout_s: float = 900) -> None:
         self.client = client
         self.allowlist = list(allowlist)
         self.runtime = runtime or None

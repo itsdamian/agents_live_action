@@ -228,20 +228,23 @@ def test_exec_truncates_huge_output_keeping_head_and_tail(real_app):
     assert len(x["output"].encode()) < 100_000 + 200
 
 
-def test_third_workspace_waits_for_a_free_slot(real_app, docker_client):
-    app, client = real_app  # RUNNER_MAX_WORKSPACES defaults to 2
+def test_fourth_workspace_waits_for_a_free_slot(real_app, docker_client):
+    # RUNNER_MAX_WORKSPACES defaults to 3, one per line a project can have (live-action-hud E-b).
+    app, client = real_app
+    assert app.state.max_workspaces == 3
     first = create_ws(client).json()["id"]
+    create_ws(client)
     create_ws(client)
     result = {}
 
-    def third():
+    def fourth():
         result["r"] = create_ws(client)
 
-    t = threading.Thread(target=third)
+    t = threading.Thread(target=fourth)
     t.start()
     t.join(timeout=2)
-    assert t.is_alive(), "third workspace should be queued, not rejected or created"
-    assert len(docker_client.containers.list(filters={"label": "ala.runner=1"})) == 2
+    assert t.is_alive(), "the fourth workspace should be queued, not rejected or created"
+    assert len(docker_client.containers.list(filters={"label": "ala.runner=1"})) == 3
     assert client.delete(f"/v1/workspaces/{first}").status_code == 204
     t.join(timeout=15)
     assert not t.is_alive() and result["r"].status_code == 201

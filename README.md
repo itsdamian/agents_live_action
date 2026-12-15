@@ -228,7 +228,7 @@ FORCE_MOCK=true RUNNER_MODE=fake FAKE_RUNNER_FAIL_FIRST=1 MOCK_RUN_FAIL_FIRST=1 
 | `RUNNER_MODE` | `off` | `off`、`remote`（連 runner 服務；`compose.runner.yml` 已設好）、`fake` |
 | `RUNNER_URL`、`RUNNER_TOKEN_FILE` | 由 compose 設定 | `remote` 時 backend 連線的位址與密鑰檔 |
 | `RUNNER_IMAGE_ALLOWLIST` | 空 | 在內建映像檔之外額外允許的映像檔（逗號分隔） |
-| `RUNNER_MAX_WORKSPACES` | `2` | runner 同時存在的沙盒數上限 |
+| `RUNNER_MAX_WORKSPACES` | `3` | runner 同時存在的沙盒數上限（＝一個專案最多 3 條線，三線同時進執行站不必排隊；滿了的請求排隊等候，最多 `RUNNER_QUEUE_TIMEOUT_S`） |
 | `RUNNER_TTL_MARGIN_S` | `120` | backend 沒來得及刪除（當機、重啟）的沙盒，在總逾時之後再多活幾秒就自動消失；只有測試會調小 |
 | `FAKE_RUNNER_FAIL_FIRST`、`MOCK_RUN_FAIL_FIRST`、`MOCK_STEP_DELAY_MS` | 關／關／0 | 見上，只用於示範與測試 |
 
