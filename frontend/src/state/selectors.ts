@@ -185,6 +185,21 @@ export function groupHistory(items: HistoryItem[], by: "pipeline" | "status"): H
 }
 
 /** The task that is running now (or waiting at a gate), if any: the one to open from the stats bar. */
+/**
+ * The task a line is busy with (waiting at its gate, or in progress on it), or null. A lineup change
+ * on that line waits for it; another line's task does not count (plan 10.2: lines run apart).
+ */
+export function selectLineTaskId(state: FactoryState, pipelineId: string): string | null {
+  if (state.pipelines.length < 2) return selectCurrentTaskId(state);
+  const def = defaultLineId(state.pipelines);
+  const gate = Object.values(state.awaiting).find((g) => (g.pipelineId ?? def) === pipelineId);
+  if (gate) return gate.taskId;
+  const note = Object.values(state.notes).find(
+    (n) => n.pipelineId === pipelineId && state.tasks[n.taskId]?.status === "in_progress",
+  );
+  return note ? note.taskId : null;
+}
+
 export function selectCurrentTaskId(state: FactoryState): string | null {
   const gate = Object.values(state.awaiting)[0];
   if (gate) return gate.taskId;

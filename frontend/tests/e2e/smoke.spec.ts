@@ -69,7 +69,7 @@ test.describe("AC10 a: no horizontal scrollbar", () => {
     test(`panels stay inside the screen at ${label}`, async ({ page }) => {
       await page.setViewportSize(viewport);
       await open(page, "default-run");
-      for (const name of ["派一張任務", "新增 agent", "機房"]) {
+      for (const name of ["派一張任務", "新增 agent", "生產線", "機房"]) {
         await page.getByRole("button", { name: new RegExp(`^${name}`) }).click();
         expect(await overflow(page), name).toBeLessThanOrEqual(0);
         await closePanel(page);

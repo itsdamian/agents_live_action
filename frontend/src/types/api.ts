@@ -13,6 +13,7 @@ import type {
   LlmChoice,
   LlmModelOption,
   Look,
+  PipelineRoute,
   PipelineView,
   Priority,
   TaskRecord,
@@ -78,6 +79,8 @@ export interface NewTaskRequest {
   description?: string;
   priority?: Priority;
   approval?: Approval;
+  /** The line to run on; omitted = chosen by the lines' rules, else the default line. */
+  pipeline?: string;
 }
 
 export interface NewTaskResponse {
@@ -322,8 +325,31 @@ export interface PipelinesResponse {
   pipelines: PipelineView[];
 }
 
+/** `PUT /pipelines/{id}`: at least one of the three. */
 export interface PutPipelineRequest {
+  seats?: string[];
+  name?: string;
+  route?: PipelineRoute | null;
+}
+
+/** `POST /pipelines`: a new line (never the default); without `id` the server makes one. */
+export interface NewPipelineRequest {
+  id?: string;
+  name: string;
   seats: string[];
+  route?: PipelineRoute | null;
+}
+
+/** 201: the new line runs at once. */
+export interface NewPipelineResponse {
+  pipeline: PipelineView;
+  effective: "now";
+}
+
+/** 200; its queued tasks go to the default line. */
+export interface DeletePipelineResponse {
+  pipeline_id: string;
+  effective: "now";
 }
 
 export interface PutPipelineResponse {

@@ -629,10 +629,17 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
     case "pipeline:updated": {
       const { pipeline, agents } = action.data;
       const prevView = state.pipelines.find((p) => p.id === pipeline.id);
+      // With several lines the event names the line's rule and whether it is the default (Task 43b);
+      // a project with one line sends neither: a new line is then never the default one, and an
+      // existing one keeps what it was.
       const view: PipelineView = {
-        // A new line is never the default one; an existing one keeps what it was.
-        is_default: prevView ? prevView.is_default : state.pipelines.length === 0 || undefined,
-        route: prevView?.route ?? null,
+        is_default:
+          pipeline.is_default !== undefined
+            ? pipeline.is_default
+            : prevView
+              ? prevView.is_default
+              : state.pipelines.length === 0 || undefined,
+        route: pipeline.route !== undefined ? pipeline.route : (prevView?.route ?? null),
         id: pipeline.id,
         name: pipeline.name,
         seats: [...pipeline.seats],

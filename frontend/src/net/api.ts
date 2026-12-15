@@ -24,6 +24,9 @@ import type {
   NewAgentResponse,
   NewTaskRequest,
   NewTaskResponse,
+  NewPipelineRequest,
+  NewPipelineResponse,
+  DeletePipelineResponse,
   PipelinesResponse,
   ProjectsResponse,
   PutPipelineRequest,
@@ -160,6 +163,10 @@ export function createApi(fetchImpl?: ApiFetch) {
     pipelines: (project: string) => get<PipelinesResponse>(`${p(project)}/pipelines`),
     putPipeline: (project: string, pipelineId: string, req: PutPipelineRequest) =>
       send<PutPipelineResponse>("PUT", `${p(project)}/pipelines/${enc(pipelineId)}`, req),
+    createPipeline: (project: string, req: NewPipelineRequest) =>
+      send<NewPipelineResponse>("POST", `${p(project)}/pipelines`, req),
+    deletePipeline: (project: string, pipelineId: string) =>
+      request<DeletePipelineResponse>("DELETE", `${p(project)}/pipelines/${enc(pipelineId)}`),
 
     settings: (project: string) => get<SettingsResponse>(`${p(project)}/settings`),
     putSettings: (project: string, req: PutSettingsRequest) =>

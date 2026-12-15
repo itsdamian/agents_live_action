@@ -88,7 +88,7 @@ describe("Stage", () => {
     const onRemove = vi.fn();
     renderStage(lineup(["pm", "swe"]), { onRemoveAgent: onRemove });
     await userEvent.click(screen.getByRole("button", { name: "請 SWE 離開" }));
-    expect(onRemove).toHaveBeenCalledWith("swe");
+    expect(onRemove).toHaveBeenCalledWith("swe", "main");
   });
 
   it("marks the floor compact for 8 seats and for a 375 px viewport", () => {

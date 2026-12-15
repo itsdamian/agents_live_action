@@ -6,12 +6,13 @@ import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } f
 import { approvalLabel, priorityLabel, STATUS_LABELS } from "../../lib/approval";
 import { commandLine, commandStatus, commandVerdict, durationText } from "../../lib/execution";
 import { formatBytes, formatCost, formatTime } from "../../lib/format";
+import { lineText } from "../../lib/lines";
 import { logAgentName, synthesizeFromHistory, synthesizeTaskDetail } from "../../lib/taskDetail";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
 import type { TaskDetailResponse, TaskRun } from "../../types/api";
-import type { AgentView } from "../../types/events";
+import type { AgentView, PipelineView } from "../../types/events";
 import { GateControls } from "../stage/GateControls";
 import { useToasts } from "./Toasts";
 import styles from "./TaskDetail.module.css";
@@ -133,7 +134,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
           <p className={ui.hint}>找不到這張任務。</p>
         ) : (
           <>
-            {tab === "overview" && <Overview detail={detail} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} />}
+            {tab === "overview" && <Overview detail={detail} lines={state.pipelines} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} />}
             {tab === "logs" && <Logs detail={detail} agents={state.agents} />}
             {tab === "files" && <Files detail={detail} />}
             {tab === "execution" && <ExecutionReport runs={detail.runs} />}
@@ -146,7 +147,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
   );
 }
 
-function Overview({ detail, replay, gate, liveStatus, onStart, starting, startError }: { detail: TaskDetailResponse; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null }) {
+function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, startError }: { detail: TaskDetailResponse; lines: readonly PipelineView[]; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null }) {
   const t = detail.task;
   const status = liveStatus ?? t.status;
   return (
@@ -154,6 +155,11 @@ function Overview({ detail, replay, gate, liveStatus, onStart, starting, startEr
       <dl className={styles.facts}>
         <dt>狀態</dt><dd data-testid="detail-status">{STATUS_LABELS[status]}</dd>
         <dt>優先序</dt><dd>{priorityLabel(t.priority)}</dd>
+        {(lines.length > 1 || t.pipeline_id) && (
+          <>
+            <dt>生產線</dt><dd data-testid="detail-line">{lineText(t, detail.runs, lines)}</dd>
+          </>
+        )}
         <dt>核准時機</dt><dd>{approvalLabel(t.approval)}</dd>
         <dt>重做次數</dt><dd>{t.rework_count}</dd>
         <dt>用量</dt>

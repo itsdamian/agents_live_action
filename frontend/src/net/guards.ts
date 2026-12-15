@@ -159,16 +159,17 @@ const stationSnapshotCheck = obj({
   task_title: nullable(str),
 });
 
+const pipelineRoute = nullable(obj({ title_regex: optional(str), priority_in: optional(arr(str)) }));
 const pipelineView = obj({
   id: str,
   name: str,
   seats: arr(str),
   pending_seats: nullable(arr(str)),
   is_default: optional(bool),
-  route: optional(nullable(obj({ title_regex: optional(str), priority_in: optional(arr(str)) }))),
+  route: optional(pipelineRoute),
   stations: optional(record(stationSnapshotCheck)),
 });
-const pipelineCore = obj({ id: str, name: str, seats: arr(str) });
+const pipelineCore = obj({ id: str, name: str, seats: arr(str), is_default: optional(bool), route: optional(pipelineRoute) });
 
 const devopsAlert = obj({
   level: literal("info", "warning", "critical"),

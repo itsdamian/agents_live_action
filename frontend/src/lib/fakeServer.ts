@@ -2,13 +2,20 @@
 // server would have broadcast instead (same approach as the approval gate in GateControls).
 
 import type { FactoryState } from "../state/reducer";
-import type { Effective } from "../types/api";
-import type { AgentKind, AgentView, EffectiveLlm, LlmChoice, Look, ServerEvent } from "../types/events";
+import { defaultLineId } from "../state/deskKey";
+import type { Effective, NewPipelineRequest, PutPipelineRequest } from "../types/api";
+import type { AgentKind, AgentView, EffectiveLlm, LlmChoice, Look, PipelineView, ServerEvent } from "../types/events";
 import { ApiRequestError } from "../net/api";
-import { deriveAgentId, insertSeat } from "./validation";
+import { deriveAgentId, insertSeat, LIMITS } from "./validation";
 import { resolveLlmLocal } from "./llmChoice";
 
 export const MAIN_PIPELINE = "main";
+
+/** The line a fake change is about: the one named, else the default line. */
+const lineId = (state: FactoryState, pipelineId?: string): string => pipelineId ?? defaultLineId(state.pipelines);
+
+const seatsOf = (state: FactoryState, pipelineId: string): string[] =>
+  state.pipelines.find((p) => p.id === pipelineId)?.seats ?? [];
 
 /** What an execution seat shows as its "model" in replay (mirror of the server's `sandbox_effective_llm`). */
 const REPLAY_SANDBOX: EffectiveLlm = { provider: "sandbox", model: "golang:1.27-bookworm", source: "execution", mock_reason: null };
@@ -23,12 +30,27 @@ function project(state: FactoryState): LlmChoice {
   return state.llm?.project ?? "mock";
 }
 
-function pipelineEvent(state: FactoryState, seats: string[], agents: AgentView[]): ServerEvent {
-  const p = state.pipelines.find((x) => x.id === MAIN_PIPELINE);
+function pipelineEvent(
+  state: FactoryState,
+  seats: string[],
+  agents: AgentView[],
+  pipelineId: string = lineId(state),
+  change: Pick<PutPipelineRequest, "name" | "route"> = {},
+): ServerEvent {
+  const p = state.pipelines.find((x) => x.id === pipelineId);
+  // Like the server (Task 43b): with several lines the event names the line's rule and default.
+  const lines = new Set([...state.pipelines.map((x) => x.id), pipelineId]).size;
+  const meta =
+    lines >= 2
+      ? {
+          route: change.route !== undefined ? change.route : (p?.route ?? null),
+          is_default: pipelineId === defaultLineId(state.pipelines),
+        }
+      : {};
   return {
     event: "pipeline:updated",
-    pipeline_id: MAIN_PIPELINE,
-    data: { pipeline: { id: MAIN_PIPELINE, name: p?.name ?? "主線", seats }, agents },
+    pipeline_id: pipelineId,
+    data: { pipeline: { id: pipelineId, name: change.name ?? p?.name ?? "主線", seats, ...meta }, agents },
   };
 }
 
@@ -46,8 +68,13 @@ export interface NewAgentInput {
  * `POST /agents` while idle: the agent is created and seated at once. Like the server, an
  * `after` that is not on the line is refused with 422 (thrown as `ApiRequestError`).
  */
-export function fakeCreateAgent(state: FactoryState, input: NewAgentInput): { agent: AgentView; events: ServerEvent[] } {
-  const seats = state.pipelines.find((p) => p.id === MAIN_PIPELINE)?.seats ?? [];
+export function fakeCreateAgent(
+  state: FactoryState,
+  input: NewAgentInput,
+  pipelineId?: string,
+): { agent: AgentView; events: ServerEvent[] } {
+  const line = lineId(state, pipelineId);
+  const seats = seatsOf(state, line);
   if (input.after !== null && !seats.includes(input.after)) {
     throw new ApiRequestError(422, "新增 agent 的內容不合格", [
       { field: "after", message: `「${input.after}」不在這條線上` },
@@ -69,41 +96,83 @@ export function fakeCreateAgent(state: FactoryState, input: NewAgentInput): { ag
   return {
     agent,
     events: [
-      { event: "agent:joined", pipeline_id: MAIN_PIPELINE, data: { agent, pipeline_id: MAIN_PIPELINE, position: next.indexOf(id) } },
-      pipelineEvent(state, next, [...roster(state), agent]),
+      { event: "agent:joined", pipeline_id: line, data: { agent, pipeline_id: line, position: next.indexOf(id) } },
+      pipelineEvent(state, next, [...roster(state), agent], line),
     ],
   };
 }
 
-/** `PUT /pipelines/main`: who left, who joined, then the new lineup. */
-export function fakeSetSeats(state: FactoryState, seats: string[]): ServerEvent[] {
-  const before = state.pipelines.find((p) => p.id === MAIN_PIPELINE)?.seats ?? [];
+/** `PUT /pipelines/{id}` with seats: who left, who joined, then the new lineup. */
+export function fakeSetSeats(state: FactoryState, seats: string[], pipelineId?: string): ServerEvent[] {
+  const line = lineId(state, pipelineId);
+  const before = seatsOf(state, line);
   const events: ServerEvent[] = [];
   for (const id of before) {
     if (!seats.includes(id)) {
-      events.push({ event: "agent:left", pipeline_id: MAIN_PIPELINE, data: { agent_id: id, pipeline_id: MAIN_PIPELINE } });
+      events.push({ event: "agent:left", pipeline_id: line, data: { agent_id: id, pipeline_id: line } });
     }
   }
   seats.forEach((id, position) => {
     const agent = state.agents[id];
     if (agent && !before.includes(id)) {
-      events.push({ event: "agent:joined", pipeline_id: MAIN_PIPELINE, data: { agent, pipeline_id: MAIN_PIPELINE, position } });
+      events.push({ event: "agent:joined", pipeline_id: line, data: { agent, pipeline_id: line, position } });
     }
   });
-  events.push(pipelineEvent(state, seats, roster(state)));
+  events.push(pipelineEvent(state, seats, roster(state), line));
   return events;
 }
 
-/** `DELETE /agents/{id}`: leaves every lineup, then the roster no longer lists it. */
+/** `DELETE /agents/{id}`: leaves every line, then the roster no longer lists it. */
 export function fakeDeleteAgent(state: FactoryState, id: string): ServerEvent[] {
-  const seats = state.pipelines.find((p) => p.id === MAIN_PIPELINE)?.seats ?? [];
   const rest = roster(state).filter((a) => a.id !== id);
   const events: ServerEvent[] = [];
-  if (seats.includes(id)) {
-    events.push({ event: "agent:left", pipeline_id: MAIN_PIPELINE, data: { agent_id: id, pipeline_id: MAIN_PIPELINE } });
+  const lines = state.pipelines.filter((p) => p.seats.includes(id));
+  for (const p of lines) {
+    events.push({ event: "agent:left", pipeline_id: p.id, data: { agent_id: id, pipeline_id: p.id } });
   }
-  events.push(pipelineEvent(state, seats.filter((s) => s !== id), rest));
+  // On the bench it changes no line: the default line's event still carries the new roster.
+  for (const p of lines.length ? lines : [{ id: lineId(state), seats: seatsOf(state, lineId(state)) }]) {
+    events.push(pipelineEvent(state, p.seats.filter((s) => s !== id), rest, p.id));
+  }
   return events;
+}
+
+/** `PUT /pipelines/{id}` with a name or rule only (its seats do not change). */
+export function fakeUpdatePipeline(state: FactoryState, pipelineId: string, change: Pick<PutPipelineRequest, "name" | "route">): ServerEvent[] {
+  if (!state.pipelines.some((p) => p.id === pipelineId)) throw new ApiRequestError(404, `找不到這條線：${pipelineId}`, []);
+  return [pipelineEvent(state, seatsOf(state, pipelineId), roster(state), pipelineId, change)];
+}
+
+/** `POST /pipelines`: a new line (never the default), running at once. Refusals as the server's. */
+export function fakeCreatePipeline(state: FactoryState, req: NewPipelineRequest): { pipeline: PipelineView; events: ServerEvent[] } {
+  const taken = new Set(state.pipelines.map((p) => p.id));
+  const id = req.id ?? Array.from({ length: 98 }, (_, n) => `line-${n + 2}`).find((x) => !taken.has(x))!;
+  if (taken.has(id)) throw new ApiRequestError(409, `線的 id「${id}」已經有了`, []);
+  if (state.pipelines.length >= LIMITS.pipelines) {
+    throw new ApiRequestError(409, `一個專案最多 ${LIMITS.pipelines} 條線，請先刪掉一條`, []);
+  }
+  const pipeline: PipelineView = { id, name: req.name.trim(), seats: [...req.seats], pending_seats: null, is_default: false, route: req.route ?? null };
+  return {
+    pipeline,
+    events: [
+      {
+        event: "pipeline:updated",
+        pipeline_id: id,
+        data: { pipeline: { id, name: pipeline.name, seats: pipeline.seats, route: pipeline.route, is_default: false }, agents: roster(state) },
+      },
+    ],
+  };
+}
+
+/**
+ * `DELETE /pipelines/{id}`: not the default line, nor one with a task on it (409). `busyTask` is
+ * the task the caller sees on that line, if any.
+ */
+export function fakeDeletePipeline(state: FactoryState, pipelineId: string, busyTask: string | null): ServerEvent[] {
+  if (!state.pipelines.some((p) => p.id === pipelineId)) throw new ApiRequestError(404, `找不到這條線：${pipelineId}`, []);
+  if (pipelineId === defaultLineId(state.pipelines)) throw new ApiRequestError(409, "預設的線不能刪除", []);
+  if (busyTask) throw new ApiRequestError(409, `這條線正在處理 ${busyTask}，等它結束再刪`, []);
+  return [{ event: "pipeline:removed", pipeline_id: pipelineId, data: { pipeline_id: pipelineId } }];
 }
 
 /** `PUT /settings`: every agent's effective model is recomputed; `effective` says when it applies. */
@@ -114,11 +183,11 @@ export function fakeSetProjectLlm(state: FactoryState, choice: LlmChoice, effect
 }
 
 /** `pipeline:pending` for a lineup change that waits for the task in flight (§6.3). */
-export function pendingEvent(seats: string[], taskId: string): ServerEvent {
+export function pendingEvent(seats: string[], taskId: string, pipelineId: string = MAIN_PIPELINE): ServerEvent {
   return {
     event: "pipeline:pending",
-    pipeline_id: MAIN_PIPELINE,
-    data: { pipeline_id: MAIN_PIPELINE, seats: [...seats], reason: "task_in_flight", task_id: taskId },
+    pipeline_id: pipelineId,
+    data: { pipeline_id: pipelineId, seats: [...seats], reason: "task_in_flight", task_id: taskId },
   };
 }
 
@@ -129,4 +198,13 @@ export function finalSeats(events: ServerEvent[]): string[] {
     if (e.event === "pipeline:updated") return [...e.data.pipeline.seats];
   }
   return [];
+}
+
+/** Line of the last `pipeline:updated` among `events`, if any. */
+export function finalLine(events: ServerEvent[]): string | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.event === "pipeline:updated") return e.data.pipeline.id;
+  }
+  return null;
 }

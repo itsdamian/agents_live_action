@@ -19,7 +19,7 @@ export interface FloorProps {
   queue: number;
   done: number;
   failed: number;
-  onRemoveAgent?: (id: string) => void;
+  onRemoveAgent?: (id: string, pipelineId: string) => void;
   onOpenInbox?: () => void;
   onOpenOutbox?: () => void;
   onToggleCard?: (id: string) => void;

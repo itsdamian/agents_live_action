@@ -33,6 +33,8 @@ export interface TaskSummary {
 export interface TaskRecord extends TaskSummary {
   description: string;
   approval: Approval;
+  /** The line the task asked for (Task 43); absent when chosen by the lines' rules. */
+  pipeline_id?: string;
   max_reworks: number;
   created_at: string;
   updated_at: string;
@@ -102,8 +104,11 @@ export interface PipelineView {
   stations?: Record<string, StationSnapshot>;
 }
 
-/** `{id, name, seats}` as carried by `pipeline:updated`. */
-export type PipelineCore = Pick<PipelineView, "id" | "name" | "seats">;
+/**
+ * `{id, name, seats}` as carried by `pipeline:updated`; with several lines also the line's `route`
+ * and `is_default` (Task 43b; a project with one line sends neither).
+ */
+export type PipelineCore = Pick<PipelineView, "id" | "name" | "seats"> & Pick<PipelineView, "is_default" | "route">;
 
 export type DevOpsLevel = "info" | "warning" | "critical";
 

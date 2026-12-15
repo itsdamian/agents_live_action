@@ -12,8 +12,8 @@ import styles from "./Desk.module.css";
 
 export interface DeskProps {
   view: DeskView;
-  /** Shows the "×" on the name plate (wired to `PUT /pipelines/main` in F8). */
-  onRemove?: (id: string) => void;
+  /** Shows the "×" on the name plate: takes the seat off this desk's line (`PUT /pipelines/{id}`, F16b). */
+  onRemove?: (id: string, pipelineId: string) => void;
   /** Compact floors (many seats / narrow screens) overlay the badge on the name plate. */
   compact?: boolean;
   /** Clicking the desk (the character at it) toggles the recent-actions card (plan §11.7). */
@@ -79,7 +79,7 @@ export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen =
         <b>{name}</b>
         <ModelBadge view={view} />
         {onRemove && (
-          <button type="button" className={styles.x} aria-label={`請 ${name} 離開`} onClick={() => onRemove(view.seat)}>
+          <button type="button" className={styles.x} aria-label={`請 ${name} 離開`} onClick={() => onRemove(view.seat, view.pipelineId)}>
             <span aria-hidden="true">×</span>
           </button>
         )}

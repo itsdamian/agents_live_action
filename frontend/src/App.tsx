@@ -2,6 +2,7 @@ import { Bench } from "./components/roster/Bench";
 import { AddAgentForm } from "./components/roster/AddAgentForm";
 import { ConnectionBanner } from "./components/panels/ConnectionBanner";
 import { ExecutionPanel } from "./components/panels/ExecutionPanel";
+import { LinesPanel } from "./components/panels/LinesPanel";
 import { DevOpsButton, DevOpsDrawer } from "./components/panels/DevOpsDrawer";
 import { Header } from "./components/panels/Header";
 import { NoteWall } from "./components/panels/NoteWall";
@@ -65,6 +66,12 @@ function PanelHost() {
           <ExecutionPanel />
         </Sheet>
       );
+    case "lines":
+      return (
+        <Sheet key={key} title="生產線" onClose={close}>
+          <LinesPanel />
+        </Sheet>
+      );
     default:
       return null;
   }
@@ -89,6 +96,9 @@ function AppBody() {
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "add-agent"} onClick={() => panels.toggle({ kind: "add-agent" })}>
           新增 agent
         </button>
+        <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "lines"} onClick={() => panels.toggle({ kind: "lines" })}>
+          生產線
+        </button>
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "execution"} onClick={() => panels.toggle({ kind: "execution" })}>
           執行環境
         </button>
@@ -99,7 +109,7 @@ function AppBody() {
       <PendingNotice />
       <Stage
         deskCards
-        onRemoveAgent={(id) => void lineup.removeSeat(id)}
+        onRemoveAgent={(id, pipelineId) => void lineup.removeSeat(id, pipelineId)}
         onOpenInbox={() => panels.open({ kind: "note-wall", initial: "inbox" })}
         onOpenOutbox={() => panels.open({ kind: "note-wall", initial: "outbox" })}
       />

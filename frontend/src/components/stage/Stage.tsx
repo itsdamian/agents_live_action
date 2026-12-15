@@ -17,7 +17,7 @@ import { Note } from "./Note";
 import styles from "./Stage.module.css";
 
 export interface StageProps {
-  onRemoveAgent?: (id: string) => void;
+  onRemoveAgent?: (id: string, pipelineId: string) => void;
   onOpenInbox?: () => void;
   onOpenOutbox?: () => void;
   /** Desks open their recent-actions card when clicked (plan §11.7). */

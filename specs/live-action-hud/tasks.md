@@ -242,7 +242,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 - [x] 43b. 〔BE〕補前端需要的欄位：(1) `pipeline:updated` 的 `pipeline` 帶 `route` 與 `is_default`（現在只有 `id／name／seats`，改 route 前端收不到）；(2) 任務的線：前端要看得出任務屬於哪條線。不改選線邏輯、不回寫依規則選到的線。— done when: 單元測試＋pg 整合測試；`test_api.py`、`test_ws_manager.py` 未改且綠。
   - 結果：(1) 只在專案有 2 條以上的線時加 `route`／`is_default`（單線時與以前逐字相同——`test_live_events.py` 以完全相等斷言單線的 payload，屬禁改檔；與 envelope `pipeline_id` 同一慣例）。`PipelineOrchestrator._pipeline_payload` 統一三處發送點；`ProjectPipelines` 經 `line_meta` 提供各線的規則與預設。(2) 不需改後端：`task.pipeline_id` 在明確指定時已存在（未指定時沒有這個 key），`GET /tasks/{id}` 的 `runs[].pipeline_id` 已是實際跑的線——原訂的 `ran_on` 取消，以測試釘住此契約。新檔 `tests/test_pipeline_line_meta.py`（4 個）；單元 1988（langgraph）／1737（legacy）、pg 整合 142 全綠。
-- [ ] F16b. 〔FE〕線的管理（依 43b）：
+- [x] F16b. 〔FE〕線的管理（依 43b）：
   - `net/api.ts`：`createPipeline`（POST，201 `{pipeline, effective}`）、`deletePipeline`（DELETE，200 `{pipeline_id, effective}`）；`PutPipelineRequest` 改成 `{seats?, name?, route?}` 至少一項；`NewTaskRequest.pipeline?`；`LIMITS.pipelines = 3`；`stubApi` 名單補上。
   - reducer：`pipeline:updated` 採用事件帶的 `route`／`is_default`（單線時事件不帶，沿用舊值）。
   - 新面板「生產線」（`Panel` 加 `lines`，工具列一個按鈕，沿用 `Sheet` 與 `ExecutionPanel` 的 200／202／409／422 處理）：列出各線（名稱、座位、規則、預設標記）；新增線（名稱、可選 id、從現有 agent 依序挑座位、規則：優先級多選＋標題正規式）；改名、改規則；刪除（`ConfirmDialog`，預設線不給刪，忙碌中顯示 409 原因，刪除後說明「排隊中的任務改走預設線」）；滿 3 條時新增按鈕停用並說明。本地驗證沿用 `validateSeats`，另加名稱必填、id 規則、正規式可編譯。
@@ -251,6 +251,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
   - replay 模式：`fakeServer` 的 `fakeSetSeats`／`fakeCreateAgent`／`fakeDeleteAgent`／`pendingEvent` 改成依線，另加假的新增／刪除線（`pipeline:updated`、`pipeline:removed`）。
   - 測試：api、reducer、fakeServer、各元件（含 422 欄位錯誤、409、滿 3 條、預設線不可刪、單線時不出現選線下拉）；e2e（replay、離線）一段「新增快線 → 出現第二層 → 在快線移除一位 → 刪除快線 → 回到一層」。
   - — done when: typecheck、vitest、e2e 全綠；`FORCE_MOCK=true` 的 Docker 下在畫面上完成「新增快線（critical 規則）→ 派一張 critical、一張 medium → 兩層各一張同時跑 → 刪除快線」，全程不用 curl。
+  - 結果：新面板 `components/panels/LinesPanel.tsx`（列表、新增、編輯、刪除；編輯也可改座位——板凳只列「哪條線都沒坐」的同事，要把主線的 QA 也排進快線只能在這裡）；`useLineup` 全部動作帶線（`seatsOf`／`defaultLine`，新增 `createPipeline`／`updatePipeline`（座位、名稱、規則一次送）／`deletePipeline`）；replay 改依線：某線的座位調整只等該線的任務（`selectLineTaskId`）。派任務表單有「依規則自動選」並預覽會走哪條線（`lib/lines.ts` 鏡像後端 `select_pipeline`）；任務詳情顯示「X（指定）」或「依規則（這次跑在「X」）」。typecheck 綠、vitest 54 檔 644 個全綠（新增 `lib/lines.test.ts`、`state/linesReducer.test.ts`、`LinesPanel.test.tsx`、`lineChoice.test.tsx`）、e2e 55 個全綠（新增 `tests/e2e/lines.spec.ts`；「panels stay inside the screen」加入生產線面板）。Docker（`FORCE_MOCK=true`）只用畫面：刪除忙碌中的快線 → 409 提示「任務 task-006 正在這條線上」；在桌上 approve 兩個閘門 → 刪除快線 → 新增快線（緊急規則）→ 派一張緊急（預覽「會走快線」）、一張中 → 兩層同時工作（進行中 2）→ 詳情「依規則（這次跑在「快線」）」→ 刪除快線，回到一層。
 
 - [ ] F17. 〔FE〕多張便條同時飛（每層一張）、reducer 依 envelope `pipeline_id` 分流的測試。— done when: 通過。
 
