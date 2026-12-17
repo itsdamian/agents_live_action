@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -43,12 +44,22 @@ from tenacity import (
     wait_exponential,
 )
 
-from core.llm_client import FILE_MANIFEST_MARKER_PREFIX, LLMClient, get_llm_client
+from core.llm_client import FILE_MANIFEST_MARKER_PREFIX, STREAM_RESET, LLMClient, get_llm_client
 from core.project_scanner import DEFAULT_PROJECTS_DIR
 from models.agent import AgentConfig
 from models.task import Status, Task
 
 logger = logging.getLogger(__name__)
+
+# What a token sink receives (plan D15; live-action-hud Task 30): ``on_token(kind, value)``.
+#   TOKEN_ATTEMPT, n   -- an LLM attempt starts (n counts every attempt of the run: 1, 2, ...);
+#   TOKEN_TEXT, piece  -- a piece of the answer as the model streams it;
+#   TOKEN_RESET, None  -- drop what this attempt streamed so far (a server-side fallback, Task 29).
+# The sink is called from the thread that runs the agent; a sink that raises is logged and ignored.
+TOKEN_ATTEMPT = "attempt"
+TOKEN_TEXT = "text"
+TOKEN_RESET = "reset"
+TokenSink = Callable[[str, object], None]
 
 # Subdirectory (relative to a project root) where per-task logs are written.
 LOGS_DIRNAME = "logs"
@@ -198,6 +209,9 @@ class BaseAgent(ABC):
         # Token usage accumulated across the current run's LLM calls (task 16).
         self._input_tokens = 0
         self._output_tokens = 0
+        # The current run's token sink (None: plain call(), as before) and its attempt count.
+        self._token_sink: TokenSink | None = None
+        self._attempt = 0
 
     # -- subclass contract ---------------------------------------------------
 
@@ -303,12 +317,44 @@ class BaseAgent(ABC):
         if hasattr(self.llm_client, "last_usage"):
             self.llm_client.last_usage = None
         try:
-            response = self.llm_client.call(prompt, system_prompt)
+            if self._token_sink is None:
+                response = self.llm_client.call(prompt, system_prompt)
+            else:
+                response = self._stream_attempt(prompt, system_prompt)
         finally:
             usage = getattr(self.llm_client, "last_usage", None)
             if usage is not None:
                 self._add_usage(usage)
         return response
+
+    def _stream_attempt(self, prompt: str, system_prompt: str | None) -> str:
+        """One attempt through ``llm_client.stream``, every piece to the sink (plan D15).
+
+        The answer is the pieces after the last ``STREAM_RESET`` joined (what ``call`` returns);
+        an error raised by the stream (also after some pieces) goes to the retry loop as ``call``'s
+        would.
+        """
+
+        self._attempt += 1
+        self._notify(TOKEN_ATTEMPT, self._attempt)
+        pieces: list[str] = []
+        for piece in self.llm_client.stream(prompt, system_prompt):
+            if piece is STREAM_RESET:
+                pieces.clear()
+                self._notify(TOKEN_RESET, None)
+            else:
+                pieces.append(piece)
+                self._notify(TOKEN_TEXT, piece)
+        return "".join(pieces)
+
+    def _notify(self, kind: str, value: object) -> None:
+        sink = self._token_sink
+        if sink is None:
+            return
+        try:
+            sink(kind, value)
+        except Exception:  # the live view never decides the station's outcome
+            logger.exception("Token sink of agent %s failed on %s", self.name, kind)
 
     def _add_usage(self, usage) -> None:
         self._input_tokens += usage.input_tokens
@@ -321,6 +367,8 @@ class BaseAgent(ABC):
         task: Task,
         context: dict | None = None,
         project_path: str | Path | None = None,
+        *,
+        on_token: TokenSink | None = None,
     ) -> AgentResult:
         """Process ``task`` end-to-end: time it, log it, and handle failures.
 
@@ -337,11 +385,23 @@ class BaseAgent(ABC):
             project_path: Project root under which the ``logs/`` directory
                 lives. Falls back to ``<projects_dir>/<project inferred from
                 nothing>`` — callers (the pipeline) should pass this explicitly.
+            on_token: Optional token sink (plan D15): every LLM attempt then goes
+                through ``llm_client.stream`` and reports ``TOKEN_ATTEMPT`` / ``TOKEN_TEXT``
+                / ``TOKEN_RESET`` to it. ``None`` keeps the plain ``call`` path; the result
+                is the same either way.
 
         Returns:
             An :class:`AgentResult` describing the outcome.
         """
 
+        self._token_sink = on_token
+        self._attempt = 0
+        try:
+            return self._run(task, context, project_path)
+        finally:
+            self._token_sink = None
+
+    def _run(self, task: Task, context: dict | None, project_path: str | Path | None) -> AgentResult:
         self._interactions = []
         self._input_tokens = 0
         self._output_tokens = 0

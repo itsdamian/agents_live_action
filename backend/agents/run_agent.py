@@ -53,7 +53,9 @@ class RunAgent:
 
     # -- public --
 
-    def run(self, task: Task, context: dict | None = None, project_path: str | Path | None = None) -> AgentResult:
+    def run(self, task: Task, context: dict | None = None, project_path: str | Path | None = None, *,
+            on_token=None) -> AgentResult:
+        # ``on_token`` (plan D15) is accepted for the station runner's sake; an execution seat calls no model.
         context = context or {}
         manifest: Manifest = context.get("manifest") or Manifest()
         on_progress = context.get("on_progress")

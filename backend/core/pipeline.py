@@ -1144,9 +1144,13 @@ class PipelineOrchestrator:
         return await self._complete_task(task, deliverables)
 
     async def _run_station(
-        self, station: str, task: Task, context: dict | None
+        self, station: str, task: Task, context: dict | None, *, on_token=None
     ) -> AgentResult:
-        """Run one agent station in a thread and report its state transitions."""
+        """Run one agent station in a thread and report its state transitions.
+
+        ``on_token`` (plan D15) is handed to ``agent.run`` only when given, so an agent (or a test
+        double) without the parameter is called exactly as before.
+        """
 
         agent = self._agents[station]
         self._set_station(station, "working", task)
@@ -1160,9 +1164,10 @@ class PipelineOrchestrator:
         )
 
         # Agent.run is synchronous (blocking LLM I/O): run it off-loop.
-        result = await asyncio.to_thread(
-            agent.run, task, context, self.project_path
-        )
+        if on_token is None:
+            result = await asyncio.to_thread(agent.run, task, context, self.project_path)
+        else:
+            result = await asyncio.to_thread(agent.run, task, context, self.project_path, on_token=on_token)
 
         self._set_station(station, "idle", None)
         await self._emit(
