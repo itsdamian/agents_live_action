@@ -170,6 +170,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 - 已讀 anthropic 2.8.0 原始碼確認：`resources/messages/messages.py` 第 1282 行與 `resources/beta/messages/messages.py` 第 1894 行都有 `stream(...)`；beta 版的參數包含 `fallbacks`、`output_config`、`betas`；`lib/streaming/_messages.py` 的 `MessageStream` 有 `text_stream`、`get_final_message()`、`get_final_text()`、`until_done()`，`MessageStreamManager.__enter__` 回傳 `MessageStream`。**細節以安裝的 SDK 原始碼為準**；待執行者驗證：`text_stream` 是否只含 text delta（不含 thinking）、server-side fallback 發生時串流中是否有額外事件、stream 中途的例外型別（Task 29 讀原始碼並以假 SDK 物件測試，不連網）。
 - `BaseAgent.run(..., *, on_token=None)`、`_run_station(..., *, on_token=None)`：有 sink 時每次重試嘗試走 `stream`；sink 先收到 `attempt` 遞增訊號；`on_token is None` 時呼叫路徑不變。
 - 部分輸出後才遇到 refusal／max_tokens：已送出的 token 照留，接著 `station:update error`；前端在 error 時把泡泡標成「中斷」。
+- **Server-side fallback 在串流中**（2026-12-17 Task 29 實測 SDK 原始碼與 refusals-and-fallback 指南後，使用者裁定「在 fallback 處重設」）：非串流回應會省略被拒模型的部分輸出（`fallback` block 在最前面），但串流時被拒模型的部分輸出已經送出，接著才是 `fallback` block（只有 `content_block_start`／`content_block_stop`、沒有 delta），再來是 fallback 模型從頭的回答；指南要求把部分輸出當不完整而丟棄。因此 `stream` 除了文字還會 yield 哨兵 `STREAM_RESET`（`core.llm_client`）：**最後一個 reset 之後的文字拼起來才是答案**（等於 `call` 的結果）；`AnthropicClient.stream` 直接讀事件（不用 `text_stream`），`fallback` block 開始時送 reset，只轉送 `text_delta`；最終答案取最後一個 `fallback` block 之後的 text block（`_text_after_fallback`；`call` 的 `_text_from` 不改，非串流本來就沒有 fallback 前的輸出，且有既有測試釘住）。Mock 永遠不送 reset。Task 30 的 sink、Task 31 的 pump、F13 的 `liveText` 都要處理 reset：視同新的嘗試，清空已顯示的文字（pump 送一則帶 `reset` 的 `agent:token`）。
 
 **D16 `agent:phase` 與 `agent:token` 走 LangGraph custom stream**
 - seat node 外包 `with_phases`；driver 在有 `on_live_event` 時用 `stream_mode=["updates", "custom"]`；token 由 node 內 pump 自 thread-safe queue 取出，節流（100 ms／160 字、每次執行最多 40 則、`final`、`truncated`）後才 `writer(...)`；writer 只在 event loop 上呼叫。
@@ -664,7 +665,7 @@ web/
 | interrupt 後立即關閉，重開後 `aget_state().interrupts` 仍在（`durability="async"`） | 待執行者驗證 | Task 14 整合測試 |
 | `astream(..., durability=...)` 參數 | 已讀 docstring | `pregel/main.py` astream（sync／async／exit） |
 | anthropic 2.8.0：`messages.stream`、`beta.messages.stream`（含 `fallbacks`、`output_config`、`betas`）、`MessageStream.text_stream`／`get_final_message()` | 已讀原始碼 | `resources/messages/messages.py` 第 1282 行、`resources/beta/messages/messages.py` 第 1894 行、`lib/streaming/_messages.py` |
-| `text_stream` 只含 text delta、fallback 在串流中的表現、中途例外型別 | 待執行者驗證 | Task 29（讀 SDK 原始碼＋假物件測試） |
+| `text_stream` 只含 text delta、fallback 在串流中的表現、中途例外型別 | 已驗證（Task 29） | `lib/streaming/_messages.py` 第 158 行、`_beta_messages.py` 第 168、528 行（`fallback` block）、`_streaming.py` 第 99 行（`error` 事件 → `_make_status_error`，串流 HTTP 200 故仍可重試）；refusals-and-fallback 指南（部分輸出要丟棄）；與原假設不同處見 D15 |
 
 ## 16. 風險
 

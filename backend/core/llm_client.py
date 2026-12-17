@@ -33,6 +33,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from config import (
     _is_set,
@@ -103,6 +104,30 @@ class LLMUnexpectedStopError(LLMCallError):
     """Unexpected ``stop_reason`` (or no text at all) in a response."""
 
 
+class StreamReset:
+    """Yielded by :meth:`LLMClient.stream` in place of text: drop every piece received so far.
+
+    Claude's server-side fallback (live-action-hud Task 29): when the requested model declines
+    partway through a streamed answer, its partial output has already been streamed, then a
+    ``fallback`` block hands over to another model, which answers from the start. That partial
+    output is incomplete and must be discarded (refusals-and-fallback guide), so the stream says
+    so here. Only the pieces after the last reset make up the answer.
+    """
+
+    _instance: StreamReset | None = None
+
+    def __new__(cls) -> StreamReset:
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __repr__(self) -> str:
+        return "STREAM_RESET"
+
+
+STREAM_RESET = StreamReset()
+
+
 class LLMClient(ABC):
     """Abstract base class for all LLM clients.
 
@@ -134,12 +159,14 @@ class LLMClient(ABC):
         """
         raise NotImplementedError
 
-    def stream(self, prompt: str, system_prompt: str | None = None) -> Iterator[str]:
+    def stream(self, prompt: str, system_prompt: str | None = None) -> Iterator[str | StreamReset]:
         """Yield the response in pieces as the model produces it (plan D15).
 
-        Joined, the pieces are exactly what :meth:`call` returns, and :attr:`last_usage` is set
-        the same way once the last piece has been yielded. This default yields the whole
-        :meth:`call` result as one piece; a client that can stream overrides it.
+        The pieces after the last :data:`STREAM_RESET` (all of them when there is none), joined,
+        are the answer: what :meth:`call` would return. :attr:`last_usage` is set the same way
+        once the stream has ended. A refusal or truncation found at the end is raised after the
+        pieces already yielded. This default yields the whole :meth:`call` result as one piece; a
+        client that can stream overrides it.
         """
 
         yield self.call(prompt, system_prompt)
@@ -210,7 +237,7 @@ class MockLLMClient(LLMClient):
     # Characters per piece of a streamed Mock answer (plan D15).
     STREAM_CHUNK_CHARS = 8
 
-    def stream(self, prompt: str, system_prompt: str | None = None) -> Iterator[str]:
+    def stream(self, prompt: str, system_prompt: str | None = None) -> Iterator[str | StreamReset]:
         """:meth:`call`'s answer in pieces of :attr:`STREAM_CHUNK_CHARS` characters (plan D15).
 
         Goes through ``self.call`` (not the renderers directly), so a test client that overrides
@@ -422,7 +449,7 @@ ANTHROPIC_RETRYABLE_4XX = frozenset({408, 409, 429})
 
 
 class AnthropicClient(_RealProviderClient):
-    """Claude via the official ``anthropic`` SDK (non-streaming).
+    """Claude via the official ``anthropic`` SDK (:meth:`call`, and :meth:`stream` for the HUD).
 
     Request shape (D3/D4): ``max_tokens=16000`` and a single user message; for
     models in :data:`SERVER_SIDE_FALLBACK_MODELS` also ``output_config={"effort":
@@ -508,6 +535,76 @@ class AnthropicClient(_RealProviderClient):
         raise LLMUnexpectedStopError(
             f"Unexpected stop_reason {stop_reason!r} from Claude (model {self.model})."
         )
+
+    def stream(self, prompt: str, system_prompt: str | None = None) -> Iterator[str | StreamReset]:
+        """Stream Claude's answer (plan D15, live-action-hud Task 29).
+
+        The same request as :meth:`call` through ``messages.stream`` (``beta.messages.stream``
+        for the server-side fallback models). Only ``text_delta`` pieces are yielded (never
+        thinking, as ``text_stream`` does); a ``fallback`` block yields :data:`STREAM_RESET` (the
+        declined model's partial output is discarded, the fallback model answers from the
+        start). At the end the final message gets :meth:`call`'s checks: usage first, then
+        ``stop_reason`` -- a refusal or truncation is raised after the pieces already sent. A
+        failure mid-stream (an ``error`` event becomes the SDK's ``APIStatusError``; a dropped
+        connection, an ``httpx`` error) is raised as it is, tagged like :meth:`call`'s.
+        """
+
+        self.last_usage = None
+        request = self._build_request(prompt, system_prompt)
+        try:
+            if self.supports_server_side_fallback:
+                manager = self._sdk.beta.messages.stream(**request)
+            else:
+                manager = self._sdk.messages.stream(**request)
+            with manager as events:
+                for event in events:
+                    kind = getattr(event, "type", None)
+                    if kind == "content_block_start":
+                        if getattr(getattr(event, "content_block", None), "type", None) == "fallback":
+                            yield STREAM_RESET
+                    elif kind == "content_block_delta":
+                        delta = getattr(event, "delta", None)
+                        if getattr(delta, "type", None) == "text_delta":
+                            yield delta.text
+                final = events.get_final_message()
+        except Exception as exc:
+            self._mark_non_retryable(exc)
+            raise
+
+        self.last_usage = self._usage_from(final)
+        logger.debug(
+            "Anthropic stream model=%s stop_reason=%s usage=%s",
+            self.model,
+            getattr(final, "stop_reason", None),
+            self.last_usage,
+        )
+        stop_reason = getattr(final, "stop_reason", None)
+        if stop_reason in ("end_turn", "stop_sequence"):
+            self._text_after_fallback(final)  # no text at all is an error, as for call()
+            return
+        if stop_reason == "refusal":
+            details = getattr(final, "stop_details", None)
+            category = getattr(details, "category", None) or "unspecified"
+            raise LLMRefusalError(
+                f"Claude refused the request (model {self.model}, category: {category})."
+            )
+        if stop_reason == "max_tokens":
+            raise LLMTruncatedError(
+                f"Claude's output was truncated at max_tokens={ANTHROPIC_MAX_TOKENS} "
+                f"(model {self.model}); shorten the task or split it up."
+            )
+        raise LLMUnexpectedStopError(
+            f"Unexpected stop_reason {stop_reason!r} from Claude (model {self.model})."
+        )
+
+    @classmethod
+    def _text_after_fallback(cls, message) -> str:
+        """The answer of a streamed message: the text blocks after the last ``fallback`` block
+        (a non-streamed response never has output before it, so :meth:`_text_from` joins all)."""
+
+        content = list(getattr(message, "content", None) or [])
+        last = max((i for i, b in enumerate(content) if getattr(b, "type", None) == "fallback"), default=-1)
+        return cls._text_from(SimpleNamespace(content=content[last + 1:]))
 
     @staticmethod
     def _mark_non_retryable(exc: Exception) -> None:
