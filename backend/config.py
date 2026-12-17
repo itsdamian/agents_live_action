@@ -170,6 +170,27 @@ def is_fake_runner_fail_first() -> bool:
 
 MOCK_STEP_DELAY_MS_ENV = "MOCK_STEP_DELAY_MS"
 _warned_mock_step_delay: set[str] = set()
+MOCK_STREAM_CHUNK_DELAY_MS_ENV = "MOCK_STREAM_CHUNK_DELAY_MS"
+_warned_mock_stream_chunk_delay: set[str] = set()
+
+
+def _non_negative_ms(env: str, warned: set[str]) -> int:
+    """``env`` as a non-negative integer; unset is 0, anything else counts as 0 with one warning per
+    distinct value."""
+
+    raw = (os.environ.get(env) or "").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        if raw not in warned:
+            warned.add(raw)
+            logging.getLogger(__name__).warning("%s=%r is not a non-negative integer; using 0.", env, raw)
+        return 0
+    return value
 
 
 def get_mock_step_delay_ms() -> int:
@@ -180,21 +201,17 @@ def get_mock_step_delay_ms() -> int:
     warning per distinct value.
     """
 
-    raw = (os.environ.get(MOCK_STEP_DELAY_MS_ENV) or "").strip()
-    if not raw:
-        return 0
-    try:
-        value = int(raw)
-    except ValueError:
-        value = -1
-    if value < 0:
-        if raw not in _warned_mock_step_delay:
-            _warned_mock_step_delay.add(raw)
-            logging.getLogger(__name__).warning(
-                "%s=%r is not a non-negative integer; using 0.", MOCK_STEP_DELAY_MS_ENV, raw
-            )
-        return 0
-    return value
+    return _non_negative_ms(MOCK_STEP_DELAY_MS_ENV, _warned_mock_step_delay)
+
+
+def get_mock_stream_chunk_delay_ms() -> int:
+    """Milliseconds a streaming Mock LLM waits between two chunks (plan D15; live-action-hud Task 28).
+
+    Default 0. Only the Mock's ``stream`` waits, between chunks (not before the first), on top of
+    its ``MOCK_STEP_DELAY_MS``; a real LLM is never slowed. Same parsing as ``MOCK_STEP_DELAY_MS``.
+    """
+
+    return _non_negative_ms(MOCK_STREAM_CHUNK_DELAY_MS_ENV, _warned_mock_stream_chunk_delay)
 
 
 def is_mock_mode() -> bool:

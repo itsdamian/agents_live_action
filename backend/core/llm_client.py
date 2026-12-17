@@ -31,11 +31,13 @@ import os
 import re
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from config import (
     _is_set,
     get_mock_step_delay_ms,
+    get_mock_stream_chunk_delay_ms,
     is_force_mock,
     is_mock_check_fail_first,
     is_mock_run_fail_first,
@@ -132,6 +134,16 @@ class LLMClient(ABC):
         """
         raise NotImplementedError
 
+    def stream(self, prompt: str, system_prompt: str | None = None) -> Iterator[str]:
+        """Yield the response in pieces as the model produces it (plan D15).
+
+        Joined, the pieces are exactly what :meth:`call` returns, and :attr:`last_usage` is set
+        the same way once the last piece has been yielded. This default yields the whole
+        :meth:`call` result as one piece; a client that can stream overrides it.
+        """
+
+        yield self.call(prompt, system_prompt)
+
     @property
     def is_mock(self) -> bool:
         """Whether this client produces simulated (mock) output."""
@@ -194,6 +206,25 @@ class MockLLMClient(LLMClient):
         if delay_ms:
             time.sleep(delay_ms / 1000)
         return response
+
+    # Characters per piece of a streamed Mock answer (plan D15).
+    STREAM_CHUNK_CHARS = 8
+
+    def stream(self, prompt: str, system_prompt: str | None = None) -> Iterator[str]:
+        """:meth:`call`'s answer in pieces of :attr:`STREAM_CHUNK_CHARS` characters (plan D15).
+
+        Goes through ``self.call`` (not the renderers directly), so a test client that overrides
+        ``call`` streams its own answer, and ``last_usage`` is the call's. With
+        ``MOCK_STREAM_CHUNK_DELAY_MS`` it waits that long between pieces (like ``call``'s own
+        delay, inside the worker thread that runs the station, never on the event loop).
+        """
+
+        text = self.call(prompt, system_prompt)
+        delay_ms = get_mock_stream_chunk_delay_ms()
+        for start in range(0, len(text), self.STREAM_CHUNK_CHARS):
+            if start and delay_ms:
+                time.sleep(delay_ms / 1000)
+            yield text[start:start + self.STREAM_CHUNK_CHARS]
 
     def _manifest_body(self, prompt: str, system_prompt: str | None) -> str | None:
         """The file manifest a Mock make/SWE hands to the sandbox (execution-station plan E9).

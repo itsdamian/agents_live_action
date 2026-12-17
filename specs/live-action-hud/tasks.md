@@ -184,7 +184,8 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 ## M6 階段 2：token 串流（Mock＋Anthropic）
 
-- [ ] 28. 〔BE〕`LLMClient.stream` 基底與 `MockLLMClient.stream`（D15；經過 `self.call`、8 字元一塊、`MOCK_STREAM_CHUNK_DELAY_MS`）。測試：拼回等於 `call`、`last_usage` 相同、覆寫 `call` 的 scripted client 經 stream 仍生效。— done when: 通過；特徵化綠。
+- [x] 28. 〔BE〕`LLMClient.stream` 基底與 `MockLLMClient.stream`（D15；經過 `self.call`、8 字元一塊、`MOCK_STREAM_CHUNK_DELAY_MS`）。測試：拼回等於 `call`、`last_usage` 相同、覆寫 `call` 的 scripted client 經 stream 仍生效。— done when: 通過；特徵化綠。
+  - 結果：`LLMClient.stream` 基底（`yield self.call(...)`）、`MockLLMClient.stream`（經 `self.call`、`STREAM_CHUNK_CHARS = 8`、只在兩塊之間等 `MOCK_STREAM_CHUNK_DELAY_MS`）；`config.get_mock_stream_chunk_delay_ms`（與 `MOCK_STEP_DELAY_MS` 共用解析 `_non_negative_ms`，原函式行為與警告文字不變）；`.env.example`、README 各一行。新檔 `tests/test_llm_stream.py`（13）：五種角色拼回等於 `call`、`last_usage` 相同、每塊 8 字；覆寫 `call` 的 `ScriptedClient` 經 stream 仍生效、例外在第一塊前拋出；基底一塊；塊間等待次數；`MOCK_STEP_DELAY_MS` 仍只等一次；不合格值為 0 且只警告一次。單元 2007（langgraph）／1751（legacy）全綠，特徵化與禁改檔未動。
 - [ ] 29. 〔BE〕`AnthropicClient.stream`（D15）：**先讀已安裝 anthropic SDK 的原始碼**，把 `messages.stream`／`beta.messages.stream` 的參數、`text_stream` 的內容（是否排除 thinking）、`get_final_message()`、fallback 在串流中的表現、串流中途的例外型別寫進「結果：」，與 plan §15 不符就停下來問。實作沿用 `_build_request`、stop_reason 檢查、`_usage_from`。測試用假 SDK 物件：參數逐 key、refusal／max_tokens 在部分輸出後拋出、usage 加總、不連網。— done when: 通過。
 - [ ] 30. 〔BE〕`BaseAgent.run(..., *, on_token=None)`、`_run_station(..., *, on_token=None)`（只在非 None 時傳）。測試：有／無 sink 的 `AgentResult` 相同；第一次嘗試失敗時 sink 收到 attempt 1、2。— done when: 通過。
 - [ ] 31. 〔BE〕token pump 與 `agent:token`（D16）：thread-safe queue、可注入時鐘、節流、上限、`final`／`truncated`。`tests/test_token_events.py`：事件數 ≤40、`seq` 遞增、`final` 恰一、拼接等於輸出（未截斷）、`on_event` 不變；Mock 與假 Anthropic 各一。— done when: 通過。
