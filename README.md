@@ -71,7 +71,7 @@ docker compose down
 重做都算）回答前先等這麼多毫秒；`docker compose` 預設 `1500`（便條約每 1.5 秒移一站），直接跑後端時預設 `0`。
 設 `MOCK_STEP_DELAY_MS=0` 關掉；不是非負整數時視為 `0` 並記一筆警告。等待不會卡住伺服器，真實 LLM 也不受影響。
 **即時文字**（階段 2）：`LIVE_TOKENS=true` 時 agent 一邊產生回答一邊顯示在桌上（`agent:token`）；`docker compose` 預設開、直接跑後端時預設關。真實 LLM 費用不變（同一個請求，只是邊收邊讀）。
-串流時（階段 2）Mock 的回答每 8 個字一塊，`MOCK_STREAM_CHUNK_DELAY_MS`（預設 `0`）是兩塊之間的等待，規則同上。
+串流時（階段 2）Mock 的回答每 8 個字一塊，`MOCK_STREAM_CHUNK_DELAY_MS` 是兩塊之間的等待（`docker compose` 預設 `10`，畫面看得到逐段出字；直接跑後端時預設 `0`），規則同上。
 
 要接上真實模型，複製環境變數範本、填入 `ANTHROPIC_API_KEY` 後重啟，再到畫面上選模型（見下一節）：
 

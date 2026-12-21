@@ -326,6 +326,8 @@ export interface AgentTokenData {
   text: string;
   final: boolean;
   truncated: boolean;
+  /** Drop what this attempt streamed so far (a server-side fallback, Task 29); absent in older data. */
+  reset?: boolean;
 }
 
 export interface AgentJoinedData {

@@ -45,6 +45,7 @@ services:
       # by station; 0 turns it off. Real LLM calls never wait.
       - MOCK_STEP_DELAY_MS=${MOCK_STEP_DELAY_MS:-1500}
       - LIVE_TOKENS=${LIVE_TOKENS:-true}
+      - MOCK_STREAM_CHUNK_DELAY_MS=${MOCK_STREAM_CHUNK_DELAY_MS:-10}
       # Spend ceilings (USD). Passed through explicitly so that a value typed on the command line
       # (`PROJECT_BUDGET_USD=2 docker compose up`) beats the one in .env; without this only .env
       # reached the container (env_file) and a shell value was silently ignored. Order: shell, then

@@ -7,13 +7,40 @@ import type { AgentTokenData } from "../types/events";
 
 type Listener = () => void;
 
+/** What a desk has streamed so far (`agent:token`, plan D16; F13). Replaced, never mutated. */
+export interface TokenView {
+  taskId: string;
+  attempt: number;
+  seq: number;
+  /** The text since the attempt began or the last reset. */
+  text: string;
+  /** The final event has arrived. */
+  final: boolean;
+  /** The final event says text past the cap was dropped. */
+  truncated: boolean;
+  /** The station failed after this text (refusal, truncation, error): the HUD marks it 中斷. */
+  interrupted: boolean;
+}
+
 export interface LiveTextStore {
-  /** Current text of a station ("" when none). The string is stable between changes. */
+  /** Current typewriter text of a desk ("" when none). The string is stable between changes. */
   get(stationId: string): string;
   set(stationId: string, text: string): void;
   append(stationId: string, text: string): void;
-  /** Apply an `agent:token` event: a new `attempt` starts the text over; stale `seq` is dropped. */
+  /**
+   * Apply an `agent:token` event to its desk's token text (kept apart from the typewriter's): a
+   * new `attempt` or a `reset` starts it over; a duplicate or late `seq` is dropped.
+   */
   applyToken(token: AgentTokenData): void;
+  /** The desk's token text, or null. The object is stable between changes. */
+  tokens(stationId: string): TokenView | null;
+  /** The station failed: keep its token text, marked interrupted (no-op without text). */
+  interruptTokens(stationId: string): void;
+  /**
+   * A station starts working on `taskId`: drop token text left from another task or a finished
+   * visit (text of this very visit, which can arrive first on the live channel, is kept).
+   */
+  startTokens(stationId: string, taskId: string): void;
   clear(stationId: string): void;
   clearAll(): void;
   subscribe(listener: Listener): () => void;
@@ -21,7 +48,7 @@ export interface LiveTextStore {
 
 export function createLiveText(): LiveTextStore {
   const texts = new Map<string, string>();
-  const meta = new Map<string, { attempt: number; seq: number }>();
+  const tokenViews = new Map<string, TokenView>();
   const listeners = new Set<Listener>();
   const emit = () => listeners.forEach((l) => l());
 
@@ -34,26 +61,42 @@ export function createLiveText(): LiveTextStore {
 
   return {
     get: (id) => texts.get(id) ?? "",
-    set: (id, text) => {
-      meta.delete(id);
-      write(id, text);
-    },
+    set: (id, text) => write(id, text),
     append: (id, text) => write(id, (texts.get(id) ?? "") + text),
     applyToken: (t) => {
-      const m = meta.get(t.station);
-      if (m && t.attempt === m.attempt && t.seq <= m.seq) return; // duplicate or late
-      const restart = !m || t.attempt !== m.attempt;
-      meta.set(t.station, { attempt: t.attempt, seq: t.seq });
-      write(t.station, (restart ? "" : (texts.get(t.station) ?? "")) + t.text);
+      const m = tokenViews.get(t.station);
+      const sameRun = m !== undefined && m.taskId === t.task_id && m.attempt === t.attempt;
+      if (sameRun && t.seq <= m.seq) return; // duplicate or late
+      const restart = !sameRun || t.reset === true;
+      tokenViews.set(t.station, {
+        taskId: t.task_id,
+        attempt: t.attempt,
+        seq: t.seq,
+        text: (restart ? "" : m.text) + t.text,
+        final: t.final,
+        truncated: t.final && t.truncated,
+        interrupted: false,
+      });
+      emit();
     },
-    clear: (id) => {
-      meta.delete(id);
-      write(id, "");
+    tokens: (id) => tokenViews.get(id) ?? null,
+    interruptTokens: (id) => {
+      const m = tokenViews.get(id);
+      if (!m || m.text === "" || m.interrupted) return;
+      tokenViews.set(id, { ...m, interrupted: true });
+      emit();
     },
+    startTokens: (id, taskId) => {
+      const m = tokenViews.get(id);
+      if (!m || (m.taskId === taskId && !m.final && !m.interrupted)) return;
+      tokenViews.delete(id);
+      emit();
+    },
+    clear: (id) => write(id, ""),
     clearAll: () => {
-      meta.clear();
-      if (texts.size === 0) return;
+      if (texts.size === 0 && tokenViews.size === 0) return;
       texts.clear();
+      tokenViews.clear();
       emit();
     },
     subscribe: (l) => {
@@ -68,4 +111,9 @@ export function createLiveText(): LiveTextStore {
 /** Subscribe one component to one station's live text. */
 export function useLiveText(store: LiveTextStore, stationId: string): string {
   return useSyncExternalStore(store.subscribe, () => store.get(stationId), () => "");
+}
+
+/** Subscribe one component to one desk's token text. */
+export function useTokens(store: LiveTextStore, stationId: string): TokenView | null {
+  return useSyncExternalStore(store.subscribe, () => store.tokens(stationId), () => null);
 }

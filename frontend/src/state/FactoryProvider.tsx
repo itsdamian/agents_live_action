@@ -124,8 +124,12 @@ export function FactoryProvider({
       if (ev.event === "agent:token") {
         const key = deskKey(ev.pipeline_id, ev.data.station, defaultLineId(pipelinesRef.current));
         liveText.applyToken({ ...ev.data, station: key });
-      }
-      else if (ev.event === "snapshot") liveText.clearAll();
+      } else if (ev.event === "station:update") {
+        // A new visit drops the desk's old token text; a failed one keeps it, marked 中斷 (F13).
+        const key = deskKey(ev.pipeline_id, ev.data.station, defaultLineId(pipelinesRef.current));
+        if (ev.data.status === "working") liveText.startTokens(key, ev.data.task.id);
+        else if (ev.data.status === "error") liveText.interruptTokens(key);
+      } else if (ev.event === "snapshot") liveText.clearAll();
       dispatch({ ...ev, now: clockRef.current() });
     };
 

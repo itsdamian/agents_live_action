@@ -314,6 +314,7 @@ const EVENT_CHECKS: Record<EventName, Check> = {
     text: str,
     final: bool,
     truncated: bool,
+    reset: optional(bool),
   }),
   "agent:joined": obj({ agent: agentView, pipeline_id: str, position: int }),
   "agent:left": obj({ agent_id: str, pipeline_id: str }),

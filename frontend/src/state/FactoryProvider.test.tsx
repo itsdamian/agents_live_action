@@ -177,14 +177,14 @@ describe("live mode", () => {
       sock.fire("message", { data: JSON.stringify({ event: "agent:token", data: { task_id: "t1", station: "swe", attempt: 1, seq: 1, text: "Hi", final: false, truncated: false } }) });
     });
     expect(screen.getByTestId("gate").textContent).toBe("1");
-    expect(live.get("swe")).toBe("Hi");
+    expect(live.tokens("swe")?.text).toBe("Hi");
  
     // A token of another line goes to that floor's desk (plan 10.2a E-e), not the default floor's.
     act(() => {
       sock.fire("message", { data: JSON.stringify({ event: "agent:token", pipeline_id: "bugs", data: { task_id: "t2", station: "swe", attempt: 1, seq: 1, text: "Yo", final: false, truncated: false } }) });
     });
-    expect(live.get("bugs/swe")).toBe("Yo");
-    expect(live.get("swe")).toBe("Hi");
+    expect(live.tokens("bugs/swe")?.text).toBe("Yo");
+    expect(live.tokens("swe")?.text).toBe("Hi");
   });
 
   it("closes the socket on unmount", async () => {
