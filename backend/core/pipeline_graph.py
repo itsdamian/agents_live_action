@@ -26,7 +26,8 @@ from langgraph.types import Command, interrupt
 from agents.custom_agent import parse_verdict
 from agents.qa_agent import QAAgent
 from core.execution.manifest import parse_manifest
-from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, STATION_PM, STATION_QA, STATION_SWE
+from core.pipeline import EVENT_AGENT_PHASE, EVENT_AGENT_TOKEN, EVENT_RUN_EXECUTED, STATION_PM, STATION_QA, STATION_SWE
+from core.token_pump import TokenPump
 from models.lineup import DEFAULT_LINEUP, Lineup, Seat
 from models.task import Status, Task
 
@@ -338,6 +339,10 @@ class PipelineGraphRunner:
         # Progress channel of a running run seat, by task id: the RunAgent's worker thread puts
         # command progress here and with_phases drains it on the event loop (thread-safe queue).
         self._progress: dict[str, queue.SimpleQueue] = {}
+        # Token sink of the seat running for a task (plan D16, Task 31): with_phases registers a
+        # TokenPump's sink here while a live listener is attached; the seat node hands it to
+        # _run_station. Absent: the agent calls its LLM exactly as before.
+        self._token_sinks: dict[str, object] = {}
         self._lineup = DEFAULT_LINEUP
         self._graph = self._compiled(DEFAULT_LINEUP)
 
@@ -381,6 +386,12 @@ class PipelineGraphRunner:
     def _task(self, state: PipelineState) -> Task:
         return self._live_tasks[state["task_id"]]
 
+    def _token_kw(self, task: Task) -> dict:
+        """``{"on_token": sink}`` while with_phases streams this task's seat, else nothing."""
+
+        sink = self._token_sinks.get(task.id)
+        return {} if sink is None else {"on_token": sink}
+
     # -- nodes ------------------------------------------------------------------
     # LangGraph 學習: node 是一個接收 state、回傳「state 更新」的函式；
     # 回傳的 dict 只含要改的欄位，其餘欄位不變。
@@ -412,7 +423,7 @@ class PipelineGraphRunner:
             for key in ("approval_feedback", "review_feedback"):
                 if state.get(key):
                     context[key] = state[key]
-        result = await self._orch._run_station(STATION_PM, task, context=context or None)
+        result = await self._orch._run_station(STATION_PM, task, context=context or None, **self._token_kw(task))
         if not result.success:
             return {"error": result.error or "PM agent failed"}
         task.pm_output = result.output
@@ -432,7 +443,7 @@ class PipelineGraphRunner:
         if review:
             # A custom check sent the work back: SWE gets its report too (plan 5.1).
             context["review_feedback"] = review
-        result = await self._orch._run_station(STATION_SWE, task, context)
+        result = await self._orch._run_station(STATION_SWE, task, context, **self._token_kw(task))
         if not result.success:
             return {"error": result.error or "SWE agent failed"}
         task.swe_output = result.output
@@ -463,7 +474,7 @@ class PipelineGraphRunner:
             context["execution_report"] = "\n\n".join(
                 f"## 執行站「{seat.display_name}」（{seat.id}）\n\n{report}" for seat, report in reports
             )
-        result = await self._orch._run_station(STATION_QA, task, context)
+        result = await self._orch._run_station(STATION_QA, task, context, **self._token_kw(task))
         if not result.success:
             return {"error": result.error or "QA agent failed"}
         task.qa_output = result.output
@@ -516,7 +527,7 @@ class PipelineGraphRunner:
                 context["feedback"] = (state.get("review_from") or "", state["review_feedback"])
             elif sent_back_here and state.get("approval_feedback"):
                 context["reviewer_note"] = state["approval_feedback"]
-            result = await orch._run_station(seat.id, task, context)
+            result = await orch._run_station(seat.id, task, context, **self._token_kw(task))
             if not result.success:
                 return {"error": result.error or f"{seat.id.upper()} agent failed"}
             paths = await orch._persist_deliverable(task, seat.id, result.output)
@@ -704,7 +715,10 @@ class PipelineGraphRunner:
                 getattr(agent, "config", None), "llm_model", "")
             emit(1, "intake", runner._intake_text(seat, state, task, lineup))
             emit(2, "thinking", phase_text("thinking", llm_model=model))
-            update = await node(state)
+            if runner._orch.has_live_listener and runner._orch.stream_tokens:
+                update = await runner._pumped(node, state, task, seat, writer)
+            else:
+                update = await node(state)
             if update.get("error"):
                 emit(3, "output", phase_text("output", error=update["error"]))
             elif seat.kind == "check":
@@ -720,6 +734,36 @@ class PipelineGraphRunner:
 
         phased.__name__ = seat.id
         return phased
+
+    async def _pumped(self, node, state: PipelineState, task: Task, seat: Seat, writer) -> dict:
+        """Run a seat node while its agent streams: ``agent:token`` events to the custom stream.
+
+        The agent's thread fills the pump through its sink; here, on the event loop, the pump is
+        drained every 50 ms (it throttles to 100 ms / 160 characters itself) and its events are
+        written; the final one once the node is done, before the seat's last ``agent:phase``.
+        """
+
+        pump = TokenPump(task.id, seat.id)
+        self._token_sinks[task.id] = pump.sink
+
+        def write(events: list[dict]) -> None:
+            for data in events:
+                writer({"event": EVENT_AGENT_TOKEN, "data": data})
+
+        node_task = asyncio.ensure_future(node(state))
+        try:
+            while True:
+                done, _ = await asyncio.wait({node_task}, timeout=0.05)
+                write(pump.drain())
+                if done:
+                    break
+        finally:
+            self._token_sinks.pop(task.id, None)
+            if not node_task.done():
+                node_task.cancel()
+        update = node_task.result()
+        write(pump.drain(final=True))
+        return update
 
     async def gate_enter(self, state: PipelineState) -> dict:
         await self._orch._gate_enter(self._task(state), state["gate_station"])

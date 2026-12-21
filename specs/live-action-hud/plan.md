@@ -174,6 +174,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 **D16 `agent:phase` 與 `agent:token` 走 LangGraph custom stream**
 - seat node 外包 `with_phases`；driver 在有 `on_live_event` 時用 `stream_mode=["updates", "custom"]`；token 由 node 內 pump 自 thread-safe queue 取出，節流（100 ms／160 字、每次執行最多 40 則、`final`、`truncated`）後才 `writer(...)`；writer 只在 event loop 上呼叫。
+- （2026-12-21 Task 31）token 串流是**每個 orchestrator 選用**（`PipelineOrchestrator(stream_tokens=...)`，預設關）：既有測試 `test_live_events.py` 斷言 live 通道只有 `agent:phase`，且 `test_llm_selection.py` 的假 SDK 只有 `messages.create`，兩者皆禁改。使用者裁定：runtime 依環境變數 `LIVE_TOKENS`（程式預設關、`docker-compose.yml` 預設 `true`，與 `MOCK_STEP_DELAY_MS` 同模式）。`agent:token` 的 data 另有 `reset`（bool，fallback 時為 `true`、`text` 為空，見 D15）。
 
 **D17 動態編制（儲存在 DB）**
 - `build_lineup_graph(runner, lineup)`；`build_graph = build_lineup_graph(DEFAULT_LINEUP)`；內建 seat 沿用現有 node；路由工廠；`Approval` 語意推廣（`after_swe` = 最後一個 make 之後、`after_qa` = 最後一個 check 通過之後，沒有 check 時為最後一個 seat）；check 退件回最近的前方 make、重工從目標起往後全部重跑；失敗原因 `f"{ID.upper()} still failing after {n} reworks"`、`f"Rejected at approval gate (after {ID.upper()})"`；`_enter_rework(..., station=STATION_SWE)`；`CustomAgent` 與 `parse_verdict`；`MockLLMClient(role_key=...)`；編制變更 `request_lineup`（閒置立即、否則下一張任務）。自訂 agent 使用 Anthropic 時不需額外處理（`get_llm_client` 依 agent 設定）。

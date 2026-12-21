@@ -74,6 +74,7 @@ EVENT_TASK_APPROVED = "task:approved"
 EVENT_TASK_REJECTED = "task:rejected"
 # Live channel (plan D16, section 6.3): sent through ``on_live_event`` only, never ``on_event``.
 EVENT_AGENT_PHASE = "agent:phase"
+EVENT_AGENT_TOKEN = "agent:token"
 EVENT_RUN_EXECUTED = "run:executed"
 EVENT_AGENT_JOINED = "agent:joined"
 EVENT_AGENT_LEFT = "agent:left"
@@ -145,8 +146,13 @@ class PipelineOrchestrator:
         fixed_line: bool = False,
         run_lock: asyncio.Lock | None = None,
         budget_guard: ProjectBudgetGuard | None = None,
+        stream_tokens: bool = False,
     ) -> None:
         self.project_id = project_id
+        # Stream the agents' tokens to the live channel as ``agent:token`` (plan D16, Task 31): the
+        # runtime turns it on; with it off (the default) the live channel carries only
+        # ``agent:phase`` and every agent calls its LLM without streaming, as before.
+        self.stream_tokens = stream_tokens
         # One line of a ProjectPipelines (plan 10.2): every task given to it runs on its line (the
         # facade chose it), and a task naming another line is no warning here.
         self._fixed_line = fixed_line

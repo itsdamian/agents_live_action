@@ -168,6 +168,18 @@ def is_fake_runner_fail_first() -> bool:
     return (os.environ.get("FAKE_RUNNER_FAIL_FIRST") or "").strip().lower() in _TRUTHY
 
 
+LIVE_TOKENS_ENV = "LIVE_TOKENS"
+
+
+def is_live_tokens() -> bool:
+    """``LIVE_TOKENS`` truthy: agents stream their answers and the HUD gets ``agent:token`` events
+    (live-action-hud plan D16, Task 31). Off by default (an agent then calls its LLM without
+    streaming, exactly as before); docker-compose turns it on, like ``MOCK_STEP_DELAY_MS``.
+    Streaming costs nothing extra: the same request, read as it arrives."""
+
+    return (os.environ.get(LIVE_TOKENS_ENV) or "").strip().lower() in _TRUTHY
+
+
 MOCK_STEP_DELAY_MS_ENV = "MOCK_STEP_DELAY_MS"
 _warned_mock_step_delay: set[str] = set()
 MOCK_STREAM_CHUNK_DELAY_MS_ENV = "MOCK_STREAM_CHUNK_DELAY_MS"

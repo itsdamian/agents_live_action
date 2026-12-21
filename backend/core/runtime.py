@@ -650,6 +650,7 @@ class FactoryRuntime:
                 lineup_repo=self.lineup_repo if self._lineup_in_db() else None,
                 on_live_event=self._make_live_forwarder(project_id, pipeline_id),
                 lineup=replace(DEFAULT_LINEUP, pipeline_id=pipeline_id),
+                stream_tokens=config.is_live_tokens(),
             )
 
         orchestrator = ProjectPipelines(project_id, line_orchestrator, default_pipeline_id=DEFAULT_PIPELINE_ID)
