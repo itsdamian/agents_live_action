@@ -739,7 +739,7 @@ class PipelineGraphRunner:
         """Run a seat node while its agent streams: ``agent:token`` events to the custom stream.
 
         The agent's thread fills the pump through its sink; here, on the event loop, the pump is
-        drained every 50 ms (it throttles to 100 ms / 160 characters itself) and its events are
+        drained every 50 ms (it throttles to 500 ms / 160 characters itself) and its events are
         written; the final one once the node is done, before the seat's last ``agent:phase``.
         """
 

@@ -72,6 +72,15 @@ describe("Bubble with streamed tokens", () => {
     expect(shown()).toBe("fallback answer");
   });
 
+  it("a reset on the final event (past the cap) clears the declined text too", () => {
+    const live = createLiveText();
+    mount(live);
+    tick(2000);
+    act(() => live.applyToken(tok(1, "declined start")));
+    act(() => live.applyToken(tok(40, "", { final: true, truncated: true, reset: true })));
+    expect(shown()).toBe("思考中…（mock-model）");
+  });
+
   it("a new attempt starts over", () => {
     const live = createLiveText();
     mount(live);

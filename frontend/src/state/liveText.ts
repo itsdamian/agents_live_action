@@ -34,8 +34,12 @@ export interface LiveTextStore {
   applyToken(token: AgentTokenData): void;
   /** The desk's token text, or null. The object is stable between changes. */
   tokens(stationId: string): TokenView | null;
-  /** The station failed: keep its token text, marked interrupted (no-op without text). */
-  interruptTokens(stationId: string): void;
+  /**
+   * The station failed on `taskId` (default: the task of the text shown): keep its token text,
+   * marked interrupted. Sticky for that visit: the failure is sent before the seat's last tokens,
+   * so text of that task arriving afterwards stays marked too, until the next `startTokens`.
+   */
+  interruptTokens(stationId: string, taskId?: string): void;
   /**
    * A station starts working on `taskId`: drop token text left from another task or a finished
    * visit (text of this very visit, which can arrive first on the live channel, is kept).
@@ -49,6 +53,8 @@ export interface LiveTextStore {
 export function createLiveText(): LiveTextStore {
   const texts = new Map<string, string>();
   const tokenViews = new Map<string, TokenView>();
+  // Desk → the task whose current visit failed (QA gate E F1: tokens can land after the error).
+  const failed = new Map<string, string>();
   const listeners = new Set<Listener>();
   const emit = () => listeners.forEach((l) => l());
 
@@ -75,18 +81,22 @@ export function createLiveText(): LiveTextStore {
         text: (restart ? "" : m.text) + t.text,
         final: t.final,
         truncated: t.final && t.truncated,
-        interrupted: false,
+        interrupted: failed.get(t.station) === t.task_id,
       });
       emit();
     },
     tokens: (id) => tokenViews.get(id) ?? null,
-    interruptTokens: (id) => {
+    interruptTokens: (id, taskId) => {
       const m = tokenViews.get(id);
-      if (!m || m.text === "" || m.interrupted) return;
+      const task = taskId ?? m?.taskId;
+      if (task === undefined) return;
+      failed.set(id, task);
+      if (!m || m.taskId !== task || m.text === "" || m.interrupted) return;
       tokenViews.set(id, { ...m, interrupted: true });
       emit();
     },
     startTokens: (id, taskId) => {
+      failed.delete(id); // a new visit: whatever failed before is over
       const m = tokenViews.get(id);
       if (!m || (m.taskId === taskId && !m.final && !m.interrupted)) return;
       tokenViews.delete(id);
@@ -94,7 +104,11 @@ export function createLiveText(): LiveTextStore {
     },
     clear: (id) => write(id, ""),
     clearAll: () => {
-      if (texts.size === 0 && tokenViews.size === 0) return;
+      if (texts.size === 0 && tokenViews.size === 0) {
+        failed.clear();
+        return;
+      }
+      failed.clear();
       texts.clear();
       tokenViews.clear();
       emit();

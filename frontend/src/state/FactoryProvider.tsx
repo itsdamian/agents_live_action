@@ -128,7 +128,7 @@ export function FactoryProvider({
         // A new visit drops the desk's old token text; a failed one keeps it, marked 中斷 (F13).
         const key = deskKey(ev.pipeline_id, ev.data.station, defaultLineId(pipelinesRef.current));
         if (ev.data.status === "working") liveText.startTokens(key, ev.data.task.id);
-        else if (ev.data.status === "error") liveText.interruptTokens(key);
+        else if (ev.data.status === "error") liveText.interruptTokens(key, ev.data.task.id);
       } else if (ev.event === "snapshot") liveText.clearAll();
       dispatch({ ...ev, now: clockRef.current() });
     };

@@ -128,6 +128,24 @@ def test_without_a_sink_stream_is_never_used_and_the_sink_ends_with_the_run(tmp_
     assert agent._token_sink is None
 
 
+def test_the_sink_is_cleared_as_soon_as_a_run_ends(tmp_path):
+    """QA gate E F5: the sink must not outlive its run (the HUD listener could be gone)."""
+
+    make = agents()
+    agent = make["swe"]()
+    assert agent.run(make_task(), {"pm_output": "規格"}, tmp_path, on_token=lambda k, v: None).success
+    assert agent._token_sink is None
+
+    class Boom(MockLLMClient):
+        def call(self, prompt, system_prompt=None):
+            raise RuntimeError("down")
+
+    failing = Echo(_make_config("Echo", "Echo").model_copy(update={"max_retries": 1}), llm_client=Boom(),
+                   retry_wait_multiplier=0)
+    assert not failing.run(make_task(), None, tmp_path, on_token=lambda k, v: None).success
+    assert failing._token_sink is None
+
+
 # -- the station runner ---------------------------------------------------------------
 
 

@@ -7,14 +7,18 @@ the LangGraph custom stream; the pump never touches the loop or the stream itsel
 
 Per execution of a seat (one ``_run_station``):
 
-* a text event goes out once 160 characters are waiting or 100 ms have passed since the last one,
-  carrying everything waiting;
+* a text event goes out once 160 characters are waiting or 500 ms have passed since the last one,
+  carrying everything waiting (500 ms, not plan D16's 100 ms: at 100 ms a real Claude answer used up
+  the 40 events in about 4 s and the bubble froze on 以下省略; QA gate E F3, user decision
+  2026-12-24);
 * at most 40 events in all, the last slot kept for the ``final`` one: text beyond the cap is
   dropped and the final event says ``truncated`` (it then carries no text);
 * a new attempt (a retry) drops whatever the failed attempt had not sent yet; the HUD clears on a
   new ``attempt`` number;
 * a reset (a server-side fallback, Task 29) goes out at once as an event with ``reset: true`` and
-  empty text: the HUD clears what it shows, and only the text after it makes up the answer;
+  empty text: the HUD clears what it shows, and only the text after it makes up the answer. Past
+  the cap the final event carries the reset instead, so the declined model's text never stays on
+  screen (QA gate E F4);
 * exactly one ``final`` event, with whatever was still waiting, once the seat has run (none when
   the agent never reached its LLM).
 
@@ -30,7 +34,7 @@ from collections.abc import Callable
 
 from agents.base_agent import TOKEN_ATTEMPT, TOKEN_RESET, TOKEN_TEXT
 
-THROTTLE_S = 0.1
+THROTTLE_S = 0.5
 THROTTLE_CHARS = 160
 MAX_EVENTS = 40
 
@@ -45,6 +49,7 @@ class TokenPump:
         self._seq = 0
         self._buffer = ""
         self._truncated = False
+        self._reset_pending = False  # a reset that found no slot left: the final event carries it
         self._last_emit = clock()
         self._finished = False
 
@@ -72,12 +77,13 @@ class TokenPump:
                 self._attempt = int(value)  # a retry: the failed attempt's unsent text is dropped
                 self._buffer = ""
                 self._truncated = False
+                self._reset_pending = False
             elif kind == TOKEN_RESET:
                 self._buffer = ""
-                self._truncated = False
                 if self._room():
                     events.append(self._event("", reset=True))
                 else:
+                    self._reset_pending = True  # what follows has no slot either: truncated
                     self._truncated = True
             elif kind == TOKEN_TEXT:
                 self._buffer += str(value)
@@ -85,7 +91,7 @@ class TokenPump:
             self._finished = True
             if self._attempt:
                 text = "" if self._truncated else self._buffer
-                events.append(self._event(text, final=True))
+                events.append(self._event(text, final=True, reset=self._reset_pending))
             return events
         if self._buffer and (len(self._buffer) >= THROTTLE_CHARS or self._clock() - self._last_emit >= THROTTLE_S):
             if self._room():

@@ -81,6 +81,40 @@ describe("liveText store", () => {
     expect(s.tokens("swe")).toBeNull();
   });
 
+  // QA gate E F1: the backend sends station:update error before the seat's last tokens (the final
+  // is written after the node returns), so the mark must survive tokens that land afterwards.
+  it.each([
+    ["error, then every token", ["error", 1, 2]],
+    ["a token, the error, then the final", [1, "error", 2]],
+    ["every token, then the error", [1, 2, "error"]],
+  ] as const)("中斷 sticks whatever the order: %s", (_name, order) => {
+    const s = createLiveText();
+    s.startTokens("swe", "t1");
+    for (const step of order) {
+      if (step === "error") s.interruptTokens("swe", "t1");
+      else s.applyToken(tok("swe", step, step === 1 ? "half " : "an answer", 1, { final: step === 2 }));
+    }
+    expect(s.tokens("swe")).toMatchObject({ text: "half an answer", final: true, interrupted: true });
+  });
+
+  it("a failure of one task never marks another task's text; the next visit starts clean", () => {
+    const s = createLiveText();
+    s.interruptTokens("swe", "t1");
+    s.applyToken(tok("swe", 1, "other", 1, { task_id: "t2" }));
+    expect(s.tokens("swe")?.interrupted).toBe(false);
+
+    s.startTokens("swe", "t1");
+    s.interruptTokens("swe", "t1");
+    s.startTokens("swe", "t1"); // a rework: a new visit of the same task
+    s.applyToken(tok("swe", 1, "retry"));
+    expect(s.tokens("swe")).toMatchObject({ text: "retry", interrupted: false });
+
+    s.interruptTokens("swe", "t1");
+    s.clearAll(); // a snapshot: forget the failure too
+    s.applyToken(tok("swe", 1, "after snapshot"));
+    expect(s.tokens("swe")?.interrupted).toBe(false);
+  });
+
   it("clearAll empties everything and notifies once", () => {
     const s = createLiveText();
     s.set("pm", "a");

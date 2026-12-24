@@ -1,6 +1,6 @@
 """The token pump and ``agent:token`` (live-action-hud plan D16; Task 31).
 
-The pump (``core/token_pump.py``) throttles what an agent's sink hears into events: 100 ms / 160
+The pump (``core/token_pump.py``) throttles what an agent's sink hears into events: 500 ms / 160
 characters, at most 40 per execution with ``final`` exactly once (and ``truncated`` past the cap),
 ``seq`` strictly increasing, a new attempt or a reset clears what the HUD shows. End to end, with a
 live listener and ``stream_tokens`` on: the events reach the live channel only, the texts joined are
@@ -22,7 +22,7 @@ from agents.qa_agent import QAAgent
 from agents.swe_agent import SWEAgent
 from core.llm_client import AnthropicClient, MockLLMClient
 from core.pipeline import PipelineOrchestrator
-from core.token_pump import MAX_EVENTS, THROTTLE_CHARS, TokenPump
+from core.token_pump import MAX_EVENTS, THROTTLE_CHARS, THROTTLE_S, TokenPump
 from tests.pipeline_harness import _make_config, make_project, make_task, signatures
 from tests.test_anthropic_client import FAKE_KEY, message, text, usage
 from tests.test_anthropic_stream import FakeSDK, FakeStream, delta, start
@@ -64,15 +64,15 @@ def joined_after_last_clear(events: list[dict]) -> str:
 # -- the pump ----------------------------------------------------------------------------
 
 
-def test_160_waiting_characters_go_out_at_once_and_fewer_wait_for_100_ms():
+def test_160_waiting_characters_go_out_at_once_and_fewer_wait_for_500_ms():
     pump, clock = pump_with_clock()
     pump.sink(TOKEN_ATTEMPT, 1)
     pump.sink(TOKEN_TEXT, "x" * THROTTLE_CHARS)
     assert [e["text"] for e in pump.drain()] == ["x" * THROTTLE_CHARS]
     pump.sink(TOKEN_TEXT, "short")
-    clock.now = 0.05
+    clock.now = 0.45
     assert pump.drain() == []
-    clock.now = 0.11
+    clock.now = 0.51
     (event,) = pump.drain()
     assert event == {"task_id": "t1", "station": "swe", "attempt": 1, "seq": 2, "text": "short",
                      "final": False, "truncated": False, "reset": False}
@@ -94,7 +94,7 @@ def test_at_most_40_events_the_last_final_and_truncated():
     events = []
     for i in range(100):
         pump.sink(TOKEN_TEXT, "y" * THROTTLE_CHARS)
-        clock.now += 0.2
+        clock.now += 0.6
         events += pump.drain()
     events += pump.drain(final=True)
     assert len(events) == MAX_EVENTS
@@ -126,6 +126,43 @@ def test_a_reset_goes_out_at_once_and_only_what_follows_counts():
     events += pump.drain(final=True)
     assert [(e["reset"], e["text"]) for e in events] == [(False, "x" * THROTTLE_CHARS), (True, ""), (False, "fallback answer")]
     assert joined_after_last_clear(events) == "fallback answer"
+
+
+def test_the_throttle_is_500_ms():
+    assert THROTTLE_S == 0.5  # QA gate E F3: 40 events last ~20 s of a real answer, not ~4 s
+
+
+def test_a_reset_past_the_cap_rides_on_the_final_event():
+    """QA gate E F4: with no slot left the reset is not lost; the HUD still clears the declined text."""
+
+    pump, clock = pump_with_clock()
+    pump.sink(TOKEN_ATTEMPT, 1)
+    events = []
+    for _ in range(MAX_EVENTS - 1):
+        pump.sink(TOKEN_TEXT, "d" * THROTTLE_CHARS)
+        events += pump.drain()
+    assert len(events) == MAX_EVENTS - 1  # only the final slot left
+    pump.sink(TOKEN_RESET, None)
+    pump.sink(TOKEN_TEXT, "fallback answer")
+    events += pump.drain()
+    events += pump.drain(final=True)
+    assert len(events) == MAX_EVENTS
+    final = events[-1]
+    assert (final["final"], final["reset"], final["truncated"], final["text"]) == (True, True, True, "")
+    assert joined_after_last_clear(events) == ""  # nothing of the declined model is left shown
+
+
+def test_a_new_attempt_after_a_reset_past_the_cap_does_not_reset_the_final():
+    pump, clock = pump_with_clock()
+    pump.sink(TOKEN_ATTEMPT, 1)
+    for _ in range(MAX_EVENTS - 1):
+        pump.sink(TOKEN_TEXT, "d" * THROTTLE_CHARS)
+        pump.drain()
+    pump.sink(TOKEN_RESET, None)
+    pump.sink(TOKEN_ATTEMPT, 2)
+    pump.sink(TOKEN_TEXT, "retry")
+    (final,) = pump.drain(final=True)
+    assert (final["attempt"], final["reset"], final["truncated"], final["text"]) == (2, False, False, "retry")
 
 
 def test_an_agent_that_never_reached_its_llm_sends_nothing():
