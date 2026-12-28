@@ -63,6 +63,7 @@ from core.stores import (
     LineupRepository,
     PipelineRecord,
     ProjectRepository,
+    ProposalRepository,
     RunRepository,
     TaskRepository,
     UsageRepository,
@@ -240,6 +241,7 @@ class FactoryRuntime:
         event_bus: EventBus | None = None,
         runner: Runner | None = None,
         import_repo: ImportRepository | None = None,
+        proposal_repo: ProposalRepository | None = None,
     ) -> None:
         """Args beyond ``projects_dir`` are for DB mode (``TASK_STORE=db``).
 
@@ -278,6 +280,9 @@ class FactoryRuntime:
         # Importing code as a new project (plan section 8); None until startup, and in file mode.
         self.import_repo = import_repo
         self.imports: ImportService | None = None
+        # Staffing proposals (plan section 8, D19); the service is built when it is first used.
+        self.proposal_repo = proposal_repo
+        self._staffing = None
         # DB mode with a lineup repository: the roster as stored, every agent instance by id and
         # the default pipeline's name, per project (kept current by every roster change).
         self._rosters: dict[str, list[AgentRecord]] = {}
@@ -407,6 +412,8 @@ class FactoryRuntime:
 
         if self.imports is not None:  # first: it may be about to start a project
             await self.imports.stop()
+        if self._staffing is not None:
+            await self._staffing.stop()
         for watcher in self.watchers.values():
             watcher.stop()
         self.watchers.clear()
@@ -724,6 +731,7 @@ class FactoryRuntime:
             PgImportRepository,
             PgLineupRepository,
             PgProjectRepository,
+            PgProposalRepository,
             PgRunRepository,
             PgTaskRepository,
             PgUsageRepository,
@@ -744,6 +752,8 @@ class FactoryRuntime:
             self.lineup_repo = PgLineupRepository(sessions)
         if self.import_repo is None:
             self.import_repo = PgImportRepository(sessions)
+        if self.proposal_repo is None:
+            self.proposal_repo = PgProposalRepository(sessions)
         if self._usage_store is None:
             # Creating an engine does not connect; the first query does (in _ensure_usage_loaded).
             self._sync_engine = create_sync_engine_for(config.get_database_url())
@@ -1689,6 +1699,67 @@ class FactoryRuntime:
                                                 roster=self.roster_views(project_id))
             await self._finish_leaving(project_id)
             return {"agents": self.roster_views(project_id), "pipelines": self.pipeline_views(project_id)}, effective
+
+    # -- staffing proposals (plan section 8, D19) -----------------------------------------------------
+
+    async def staffing_service(self, project_id: str):
+        """The staffing service, once the project is ready for roster changes (else 409)."""
+
+        await self._writable(project_id)
+        if self.proposal_repo is None:
+            raise LineupRequestError(409, "沒有提案資料表，不能評估編制")
+        if self._staffing is None:
+            # Imported here: it loads langgraph, which the legacy engine never does (AC23).
+            from core.staffing_ops import RuntimeStaffingOps
+            from core.staffing_service import StaffingService
+
+            self._staffing = StaffingService(
+                repo=self.proposal_repo, ops=RuntimeStaffingOps(self), publish=self.event_bus.publish,
+                checkpointer=self.checkpointer)
+        return self._staffing
+
+    def is_budget_paused(self, project_id: str) -> bool:
+        return self.orchestrators[project_id].is_budget_paused()
+
+    def custom_agent_ids(self, project_id: str) -> set[str]:
+        return {r.id for r in self._rosters.get(project_id, []) if not r.builtin}
+
+    async def apply_staffing(self, project_id: str, seats: list[dict]) -> str:
+        """Add a proposal's new agents (one transaction) and seat its line on the default pipeline.
+
+        ``seats`` passed ``models.staffing.validate_proposal``. Safe to repeat: when the agents and
+        the seats are already there, nothing changes. Agents that lose their seat stay on the bench.
+        """
+
+        orchestrator = await self._writable(project_id)
+        line = orchestrator.default_pipeline_id
+        seat_ids = [s["id"] for s in seats]
+        async with self._lock_for(project_id):
+            before = self._rosters[project_id]
+            known = {r.id: r for r in before}
+            new = [AgentRecord(s["id"], False, s["kind"], s["display_name"], s["duty"], s["look"], s["prompt"],
+                               llm=s.get("llm")) for s in seats if "kind" in s]
+            taken = [r.id for r in new if r.id in known]
+            if taken and len(taken) == len(new) and self._base_seats(orchestrator, line) == seat_ids:
+                return "now"
+            if taken:
+                raise LineupRequestError(409, "有 agent 的 id 已經有人用了", [
+                    {"field": f"seats[{seat_ids.index(i)}].id", "message": f"已經有「{i}」這個 agent 了，請換一個 id"}
+                    for i in taken])
+            llms = {s["id"]: s["llm"] for s in seats if "kind" not in s and "llm" in s}
+            after = [replace(r, llm=llms.get(r.id, r.llm)) for r in before] + new
+            pipelines = await self.lineup_repo.list_pipelines(project_id)
+            await self.lineup_repo.replace_all(project_id, after, pipelines)
+            try:
+                await self._refresh_roster(project_id)
+                errors = self._seat_errors(project_id, seat_ids)
+                if errors:
+                    raise LineupRequestError(422, "座位安排不合格", errors)
+                return await self._request_lineup(project_id, orchestrator, seat_ids, line)
+            except BaseException:
+                await self.lineup_repo.replace_all(project_id, before, pipelines)
+                await self._refresh_roster(project_id)
+                raise
 
     # -- AgentView / PipelineView (plan §6.3, §7.1a) -------------------------------------------------
 

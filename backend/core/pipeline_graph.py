@@ -6,7 +6,7 @@ Runs one task through the same PM -> SWE -> QA flow as the legacy loop in
 stay in the orchestrator's shared helpers; the graph only decides what runs
 next. See ``specs/langgraph-pipeline/plan.md``.
 
-This is the only production module that imports ``langgraph``.
+With ``checkpointing.py`` and ``staffing_graph.py`` the only production modules that import ``langgraph``.
 """
 
 from __future__ import annotations

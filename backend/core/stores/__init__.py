@@ -27,7 +27,7 @@ Conventions
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
@@ -283,6 +283,44 @@ class ImportRepository(Protocol):
 
     async def fail_unfinished(self, error: str, finished_at: datetime) -> int:
         """Mark every queued or copying import failed; returns how many."""
+
+
+PROPOSAL_STATUSES = ("running", "awaiting_review", "applied", "rejected", "failed")
+UNFINISHED_PROPOSAL = ("running", "awaiting_review")
+
+
+@dataclass
+class ProposalRecord:
+    """One staffing proposal (plan section 8)."""
+
+    id: str  # a UUID
+    project_id: str
+    status: str  # one of PROPOSAL_STATUSES
+    created_at: datetime
+    proposal: dict | None = None
+    errors: list[dict] = field(default_factory=list)
+    fallback: bool = False
+    decided_at: datetime | None = None
+
+    @property
+    def unfinished(self) -> bool:
+        return self.status in UNFINISHED_PROPOSAL
+
+
+@runtime_checkable
+class ProposalRepository(Protocol):
+    """The ``staffing_proposals`` table."""
+
+    async def create(self, record: ProposalRecord) -> bool:
+        """``False`` (nothing written) while the project has an unfinished proposal."""
+
+    async def get(self, proposal_id: str) -> ProposalRecord | None: ...
+
+    async def get_open(self, project_id: str) -> ProposalRecord | None:
+        """The project's unfinished proposal."""
+
+    async def update(self, proposal_id: str, *, status: str, proposal: dict | None, errors: list[dict],
+                     fallback: bool, decided_at: datetime | None = None) -> bool: ...
 
 
 @runtime_checkable

@@ -23,6 +23,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from core.stores import (
     ExecutionRecord,
     ImportRecord,
+    ProposalRecord,
+    UNFINISHED_PROPOSAL,
     AGENT_UPDATABLE_FIELDS,
     AgentRecord,
     MigratedTask,
@@ -40,6 +42,7 @@ from db.models import (
     ImportRow,
     PipelineRow,
     Project,
+    StaffingProposalRow,
     TaskRow,
     TaskRun,
     TaskRunExecution,
@@ -834,3 +837,46 @@ class PgImportRepository:
                 .values(status="failed", error=error, finished_at=finished_at))
         async with self._sessions.begin() as session:
             return (await session.execute(stmt)).rowcount
+
+
+def _proposal_from_row(row: StaffingProposalRow | None) -> ProposalRecord | None:
+    return None if row is None else ProposalRecord(
+        id=row.id, project_id=row.project_id, status=row.status, created_at=row.created_at, proposal=row.proposal,
+        errors=row.errors, fallback=row.fallback, decided_at=row.decided_at)
+
+
+class PgProposalRepository:
+    def __init__(self, sessions: async_sessionmaker) -> None:
+        self._sessions = sessions
+
+    async def create(self, record: ProposalRecord) -> bool:
+        stmt = (
+            pg_insert(StaffingProposalRow)
+            .values(id=record.id, project_id=record.project_id, status=record.status, created_at=record.created_at,
+                    proposal=null() if record.proposal is None else record.proposal, errors=record.errors,
+                    fallback=record.fallback, decided_at=record.decided_at)
+            # The partial unique index decides, so two requests at once can not both get through.
+            .on_conflict_do_nothing(index_elements=["project_id"],
+                                    index_where=StaffingProposalRow.status.in_(UNFINISHED_PROPOSAL))
+            .returning(StaffingProposalRow.id)
+        )
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).first() is not None
+
+    async def get(self, proposal_id: str) -> ProposalRecord | None:
+        async with self._sessions() as session:
+            return _proposal_from_row(await session.get(StaffingProposalRow, proposal_id))
+
+    async def get_open(self, project_id: str) -> ProposalRecord | None:
+        stmt = select(StaffingProposalRow).where(
+            StaffingProposalRow.project_id == project_id, StaffingProposalRow.status.in_(UNFINISHED_PROPOSAL))
+        async with self._sessions() as session:
+            return _proposal_from_row((await session.execute(stmt)).scalar_one_or_none())
+
+    async def update(self, proposal_id: str, *, status: str, proposal: dict | None, errors: list[dict],
+                     fallback: bool, decided_at: datetime | None = None) -> bool:
+        stmt = update(StaffingProposalRow).where(StaffingProposalRow.id == proposal_id).values(
+            status=status, proposal=null() if proposal is None else proposal, errors=errors, fallback=fallback,
+            decided_at=decided_at)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0

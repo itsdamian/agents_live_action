@@ -14,8 +14,10 @@ from datetime import datetime
 
 from core.stores import (
     IMPORT_STATUSES,
+    PROPOSAL_STATUSES,
     ExecutionRecord,
     ImportRecord,
+    ProposalRecord,
     AGENT_KINDS,
     AGENT_UPDATABLE_FIELDS,
     TASK_SOURCES,
@@ -561,3 +563,33 @@ class InMemoryImportRepository:
         for import_id in open_ids:
             await self.update(import_id, status="failed", error=error, finished_at=finished_at)
         return len(open_ids)
+
+
+class InMemoryProposalRepository:
+    def __init__(self) -> None:
+        self._proposals: dict[str, ProposalRecord] = {}
+
+    async def create(self, record: ProposalRecord) -> bool:
+        if record.status not in PROPOSAL_STATUSES:
+            raise ValueError(f"unknown status {record.status!r}")
+        if record.unfinished and await self.get_open(record.project_id) is not None:
+            return False
+        self._proposals[record.id] = deepcopy(record)
+        return True
+
+    async def get(self, proposal_id: str) -> ProposalRecord | None:
+        return deepcopy(self._proposals.get(proposal_id))
+
+    async def get_open(self, project_id: str) -> ProposalRecord | None:
+        return deepcopy(next((p for p in self._proposals.values() if p.project_id == project_id and p.unfinished), None))
+
+    async def update(self, proposal_id: str, *, status: str, proposal: dict | None, errors: list[dict],
+                     fallback: bool, decided_at: datetime | None = None) -> bool:
+        if status not in PROPOSAL_STATUSES:
+            raise ValueError(f"unknown status {status!r}")
+        if proposal_id not in self._proposals:
+            return False
+        self._proposals[proposal_id] = replace(
+            self._proposals[proposal_id], status=status, proposal=deepcopy(proposal), errors=deepcopy(errors),
+            fallback=fallback, decided_at=decided_at)
+        return True

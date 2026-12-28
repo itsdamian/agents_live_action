@@ -4,8 +4,8 @@ With ``PIPELINE_CHECKPOINTER=postgres`` the runtime opens ONE ``AsyncPostgresSav
 and hands it to every project's graph runner (the ``thread_id`` already holds project and task,
 so the projects never collide). It is closed at shutdown, after the workers have stopped.
 
-This module and ``core/pipeline_graph.py`` are the only production modules that import
-``langgraph`` (AC23); the runtime imports this one lazily, so ``PIPELINE_ENGINE=legacy`` never
+This module, ``core/pipeline_graph.py`` and ``core/staffing_graph.py`` are the only production
+modules that import ``langgraph`` (AC23); the runtime imports this one lazily, so ``PIPELINE_ENGINE=legacy`` never
 loads it.
 """
 
