@@ -31,7 +31,7 @@
 .prompt { grid-column: 1 / -1; max-height: 140px; overflow-y: auto; padding: var(--sp-2) var(--sp-3); border-radius: var(--r-md); font-size: var(--fs-sm); line-height: 1.5;
   /* A shadow at the lower edge while there is more to read: the cover scrolls with the text, the shadow does not. */
   background:
-    linear-gradient(transparent, var(--surface) 70%) bottom / 100% 40px no-repeat local,
+    linear-gradient(transparent, var(--surface) 70%) 0 calc(100% + 2px) / 100% 42px no-repeat local,
     linear-gradient(transparent, var(--line-strong)) bottom / 100% 18px no-repeat scroll,
     var(--surface);
 }

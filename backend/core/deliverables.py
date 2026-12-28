@@ -266,13 +266,14 @@ def write_deliverable_at(
 def list_deliverables(project_path: str | Path, task_id: str) -> list[Path]:
     """Return the deliverable files for a task, sorted by name (sequence order).
 
-    Returns an empty list when the task has no deliverables directory yet.
+    Returns an empty list when the task has no deliverables directory yet. Hidden files are left out:
+    ``write_deliverable_at`` writes ``.<name>.tmp`` first, which is gone a moment later.
     """
 
     task_dir = _deliverables_dir(project_path, task_id)
     if not task_dir.is_dir():
         return []
-    return sorted((p for p in task_dir.iterdir() if p.is_file()), key=lambda p: p.name)
+    return sorted((p for p in task_dir.iterdir() if not p.name.startswith(".") and p.is_file()), key=lambda p: p.name)
 
 
 # Deliverable markdown filename -> the task field its content populates. The
