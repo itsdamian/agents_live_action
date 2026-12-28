@@ -200,6 +200,8 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 > 結果（2026-12-24）：FAIL → 已處理（使用者：「照你的建議修，F3 選拉長到 0.5 秒，修完 push」）。F1（主要）：後端 `station:update error` 在 `_run_station` 內送出，早於 pump 的最後幾則 token（final 在 node 回傳後才寫），前端 `applyToken` 重建時把 `interrupted` 蓋回 false，真實失敗時「（中斷）」永遠不出現——`liveText` 改為依「這一趟失敗的任務」黏住中斷標記（`interruptTokens(key, taskId)`，到下一個 `startTokens` 或 snapshot 為止），三種到達順序都有測試。F2（測試缺口）：`FactoryProvider` 的 `startTokens`／`interruptTokens` 接線刪掉時 vitest 全過——補 provider 層測試（後端真實順序、退件重做第二趟從 seq 1 開始）。F3：節流 100 ms → 500 ms（plan D16 已改；160 字與 40 則不變）。F4：已無空格時的 reset 改由 final 帶 `reset: true`，被拒模型的文字不會留在泡泡上。F5：`BaseAgent.run` 結束清 sink 補測試；pump reset 分支清 `_truncated` 是死碼（有空格時不可能已截斷），移除。修正後：單元 2050（langgraph）／1788（legacy）、pg 142、vitest 681、e2e 60 全綠。
 >
 > 補（2026-12-28，實際看畫面）：截圖抓到自動測試沒發現的兩個顯示錯誤——(1) 答案停在空行時，失敗的泡泡只剩「（中斷）」（空行佔滿三行）→ 串流文字略過空行；(2) 長句折行後 line-clamp 留前三行，最新的字與「…（以下省略）」被裁掉 → 改為靠底、裁掉開頭。`tokens.spec.ts` 加 4 個量實際版面的測試（中斷／截斷 × 1280／390）。截圖由另一個 agent 驗證（桌機、手機各三輪）通過。vitest 682、e2e 64 全綠。
+>
+> 補二（2026-12-28，使用者同意）：同一批截圖看到的四個問題——（中斷）／（以下省略）在窄泡泡斷成兩行 → 標記不斷行；便條蓋住桌子的 × → 桌上落點上移；便條蓋住完成匣的數字與「失敗 n」→ 落點改在托盤下緣、托盤下方留 18 px；有任務時統計列變高、頁面跳動 → 統計項一律 44 px 高。`tokens.spec.ts` 再加 13 個量版面的測試（1280／768／390／320），在修正前的樣式上會失敗。截圖驗證三輪後通過。維持現狀：便條落下時約 0.1 秒經過數字上方、通知暫時蓋住右下角。vitest 682、e2e 77 全綠。
 
 ## M6b 階段 2b：重啟後從中斷的那一站接著跑（plan §12）
 

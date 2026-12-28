@@ -52,7 +52,8 @@
 .desk[data-state="waiting"] .status { color: var(--wait); }
 .desk[data-state="cheer"] .status, .desk[data-state="hello"] .status { color: var(--good); }
 .desk[data-pending-exit] .status { color: var(--wait); }
-.spot { position: absolute; left: 82%; bottom: 62px; width: 0; height: 0; }
+/* The note (46×38, centred here) rests on the desk, clear of the plate and its ×. */
+.spot { position: absolute; left: 82%; bottom: 76px; width: 0; height: 0; }
 
 @media (prefers-reduced-motion: reduce) {
   .enter, .leave { animation: none; }

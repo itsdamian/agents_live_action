@@ -19,6 +19,7 @@
   display: flex; flex-direction: column; justify-content: flex-end;
 }
 .streamText { flex: none; overflow-wrap: anywhere; white-space: pre-line; }
+.mark { white-space: nowrap; overflow-wrap: normal; }
 .srOnly {
   position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
   clip: rect(0 0 0 0); white-space: nowrap; border: 0;

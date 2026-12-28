@@ -57,7 +57,7 @@ export function Bubble({ deskId, state, text, typed }: BubbleProps) {
     return (
       <div className={styles.bubble} data-state={state} data-tokens={tokens?.interrupted ? "interrupted" : "streaming"}>
         <span className={styles.stream} aria-hidden>
-          <span className={styles.streamText} data-bubble-text>{streamed}</span>
+          <span className={styles.streamText} data-bubble-text>{keepMarkWhole(streamed)}</span>
         </span>
         <span className={styles.srOnly}>{tokens?.interrupted ? `${text}（中斷）` : text}</span>
       </div>
@@ -71,6 +71,18 @@ export function Bubble({ deskId, state, text, typed }: BubbleProps) {
       <span className={styles.text} data-bubble-text aria-hidden={typing || undefined}>{shown}</span>
       {typing && <span className={styles.srOnly}>{text}</span>}
     </div>
+  );
+}
+
+/** The mark at the end of a streamed text never breaks across lines (a narrow bubble split it). */
+function keepMarkWhole(text: string) {
+  const mark = [INTERRUPTED_MARK, "（以下省略）"].find((m) => text.endsWith(m));
+  if (!mark) return text;
+  return (
+    <>
+      {text.slice(0, -mark.length)}
+      <span className={styles.mark}>{mark}</span>
+    </>
   );
 }
 

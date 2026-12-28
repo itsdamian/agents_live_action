@@ -121,7 +121,7 @@ describe("Bubble with streamed tokens", () => {
     r.to("idle");
     expect(shown()).toBe(`half an answer${INTERRUPTED_MARK}`);
     expect(bubble().dataset.tokens).toBe("interrupted");
-    expect(screen.getByText(/（中斷）$/, { selector: "span:not([data-bubble-text])" })).toBeInTheDocument();
+    expect(screen.getByText(/（中斷）$/, { selector: "span:not([data-bubble-text], [data-bubble-text] *)" })).toBeInTheDocument();
   });
 
   it("under reduced motion the text is replaced at most every 500 ms", () => {
