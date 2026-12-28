@@ -123,7 +123,7 @@ API 也只接受 Mock 與 Claude 模型。
      不要直接寫 `export ANTHROPIC_API_KEY=sk-...`：那會把金鑰留在 shell 歷史裡。
 
 2. **在畫面上選模型**：header 的「模型」選單是專案預設（`PUT /api/projects/{id}/settings`），選 Claude
-   模型前會先跳出確認（提醒會產生費用，並列出目前的預算上限）。可選 `claude-opus-5-5`、`claude-sonnet-5-5`、
+   模型前會先跳出確認（提醒會產生費用，並列出目前的預算上限）。可選 `claude-opus-5-6`、`claude-sonnet-5-6`、`claude-opus-5-5`、`claude-sonnet-5-5`、
    `claude-haiku-5-5`、`claude-fable-5-2`。流水線閒著時立刻生效，有任務在跑時從下一張開始。
    沒有金鑰時仍會改用 Mock，畫面會說明原因。
 
@@ -137,7 +137,9 @@ API 也只接受 Mock 與 Claude 模型。
 
 **行為說明**
 
-- **拒絕後援（fallback）**：`claude-opus-5-5`、`claude-sonnet-5-5`、`claude-fable-5-2` 會自動開啟
+- **回答的語言**：任務的標題或說明有中文、日文或韓文時，會要求每一站用任務的語言回答（程式碼與 `Result: PASS`／`Result: FAIL` 維持英文）。
+- **Opus 5.6 的資料保留**：Anthropic 要求帳號啟用 30 天資料保留才能使用；採零保留（ZDR）的組織請用 Opus 5.5。
+- **拒絕後援（fallback）**：`claude-opus-5-6`、`claude-sonnet-5-6`、`claude-opus-5-5`、`claude-sonnet-5-5`、`claude-fable-5-2` 會自動開啟
   server-side fallback——模型的安全分類器拒絕時，API 會在同一次呼叫內改由後援模型回答。
   `claude-haiku-5-5` 與未知模型不使用此功能。
 - **花費是估計值**：用量照 API 回報的 token 數、依內建單價（`core/usage_tracker.py`）計算。

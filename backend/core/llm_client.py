@@ -427,6 +427,8 @@ class OpenAIClient(_RealProviderClient):
 # accepted by the API, so a typo can never silently turn into Mock. Every one of them
 # has a price in ``usage_tracker.MODEL_PRICES`` (tests/test_lineup_model.py).
 ANTHROPIC_MODELS: tuple[str, ...] = (
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
@@ -438,7 +440,7 @@ ANTHROPIC_MODELS: tuple[str, ...] = (
 # future models -- goes through the plain ``messages.create`` with no extras, so
 # an unsupported parameter never causes a 400. Model ids carry no date suffix.
 SERVER_SIDE_FALLBACK_MODELS = frozenset(
-    {"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"}
+    {"claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"}
 )
 ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 ANTHROPIC_MAX_TOKENS = 16000
