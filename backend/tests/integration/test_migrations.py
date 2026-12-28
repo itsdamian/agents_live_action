@@ -20,7 +20,7 @@ from tests.integration.conftest import BACKEND_DIR, alembic_config, to_sqlalchem
 pytestmark = pytest.mark.integration
 
 OUR_TABLES = {"projects", "tasks", "task_runs", "task_run_steps", "task_run_executions", "usage_records", "agents",
-              "pipelines"}
+              "pipelines", "imports"}
 
 
 def _tables(plain_url: str) -> set[str]:
@@ -51,7 +51,7 @@ def test_upgrade_head_creates_all_the_tables(empty_db_url):
 
     assert _tables(empty_db_url) == OUR_TABLES | {"alembic_version"}
     with psycopg.connect(empty_db_url) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0003",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0004",)
 
 
 def test_downgrade_base_then_upgrade_again(empty_db_url):
@@ -237,7 +237,7 @@ def test_downgrade_0002_drops_run_agents_their_seats_and_the_table(empty_db_url)
 
     command.downgrade(cfg, "0001")
 
-    assert _tables(empty_db_url) == (OUR_TABLES - {"task_run_executions"}) | {"alembic_version"}
+    assert _tables(empty_db_url) == (OUR_TABLES - {"task_run_executions", "imports"}) | {"alembic_version"}
     with psycopg.connect(empty_db_url, autocommit=True) as conn:
         assert conn.execute("SELECT project_id, id FROM agents ORDER BY 1, 2").fetchall() == [
             ("p", "designer"), ("q", "runner")]

@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from core.stores import (
     ExecutionRecord,
+    ImportRecord,
     AGENT_UPDATABLE_FIELDS,
     AgentRecord,
     MigratedTask,
@@ -36,6 +37,7 @@ from core.stores import (
 from core.usage_tracker import UsageRecord
 from db.models import (
     AgentRow,
+    ImportRow,
     PipelineRow,
     Project,
     TaskRow,
@@ -551,6 +553,11 @@ class PgProjectRepository:
             row.settings = {**(row.settings or {}), "execution": deepcopy(execution)}
             return True
 
+    async def set_source(self, project_id: str, source: dict) -> bool:
+        stmt = update(Project).where(Project.id == project_id).values(source=source)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
     async def create_from_migration(
         self, project_id: str, *, settings: dict, tasks: Sequence[MigratedTask]
     ) -> bool:
@@ -794,3 +801,36 @@ class PgLineupRepository:
                 project = await self._project_for_update(session, project_id)
                 if project is not None:
                     project.settings = {**(project.settings or {}), "llm": deepcopy(project_llm)}
+
+
+class PgImportRepository:
+    def __init__(self, sessions: async_sessionmaker) -> None:
+        self._sessions = sessions
+
+    async def create(self, record: ImportRecord) -> None:
+        async with self._sessions.begin() as session:
+            session.add(ImportRow(
+                id=record.id, project_id=record.project_id, source=record.source, status=record.status,
+                # null(): a plain None would be stored as the JSON value null
+                stats=null() if record.stats is None else record.stats, error=record.error,
+                created_at=record.created_at, finished_at=record.finished_at))
+
+    async def get(self, import_id: str) -> ImportRecord | None:
+        async with self._sessions() as session:
+            row = await session.get(ImportRow, import_id)
+            return None if row is None else ImportRecord(
+                id=row.id, project_id=row.project_id, source=row.source, status=row.status, stats=row.stats,
+                error=row.error, created_at=row.created_at, finished_at=row.finished_at)
+
+    async def update(self, import_id: str, *, status: str, stats: dict | None = None,
+                     error: str | None = None, finished_at: datetime | None = None) -> bool:
+        stmt = update(ImportRow).where(ImportRow.id == import_id).values(
+            status=status, stats=null() if stats is None else stats, error=error, finished_at=finished_at)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
+    async def fail_unfinished(self, error: str, finished_at: datetime) -> int:
+        stmt = (update(ImportRow).where(ImportRow.status.in_(("queued", "copying")))
+                .values(status="failed", error=error, finished_at=finished_at))
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount

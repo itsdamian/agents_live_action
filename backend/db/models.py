@@ -2,8 +2,8 @@
 
 Tables of phase 1a: projects, tasks, task_runs, task_run_steps, usage_records, agents,
 pipelines. The execution station adds task_run_executions (revision 0002) and
-agents.execution (revision 0003, per-run-agent settings). Later phases add imports, staffing_proposals and gate_decisions through new
-Alembic revisions. LangGraph's checkpointer creates and migrates its own tables
+agents.execution (revision 0003, per-run-agent settings); imports is revision 0004. Later phases add
+staffing_proposals and gate_decisions through new Alembic revisions. LangGraph's checkpointer creates and migrates its own tables
 (``AsyncPostgresSaver.setup()``); they are not modelled here and Alembic ignores them
 (see ``db.migration_filters``).
 
@@ -39,7 +39,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # Stable constraint names: Alembic autogenerate compares them, and downgrades can drop them by name.
@@ -58,6 +58,7 @@ TASK_SOURCES = ("yaml", "todo", "api")
 RUN_OUTCOMES = ("done", "failed")
 STEP_KINDS = ("station", "rework", "gate")
 AGENT_KINDS = ("make", "check", "run")
+IMPORT_STATUSES = ("queued", "copying", "done", "failed")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -234,3 +235,19 @@ class PipelineRow(Base):
     pending_seats: Mapped[list[str] | None] = mapped_column(ARRAY(Text), nullable=True)
     route: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ImportRow(Base):
+    """One import of somebody else's code as a project (plan section 8; revision 0004)."""
+
+    __tablename__ = "imports"
+    __table_args__ = (CheckConstraint(_in("status", IMPORT_STATUSES), name="status"),)
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Text)
+    source: Mapped[dict] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(Text)
+    stats: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

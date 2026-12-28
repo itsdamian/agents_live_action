@@ -238,6 +238,9 @@ class ProjectRepository(Protocol):
         ``False`` (nothing written) when the project row does not exist.
         """
 
+    async def set_source(self, project_id: str, source: dict) -> bool:
+        """Record where an imported project came from; ``False`` when the row does not exist."""
+
     async def create_from_migration(
         self, project_id: str, *, settings: dict, tasks: Sequence[MigratedTask]
     ) -> bool:
@@ -247,6 +250,39 @@ class ProjectRepository(Protocol):
         fails the whole transaction rolls back and the exception propagates, so the next start
         simply tries again.
         """
+
+
+IMPORT_STATUSES = ("queued", "copying", "done", "failed")
+
+
+@dataclass
+class ImportRecord:
+    """One import of somebody else's code as a project (plan section 8)."""
+
+    id: str  # a UUID
+    project_id: str
+    source: dict
+    status: str  # one of IMPORT_STATUSES
+    created_at: datetime
+    stats: dict | None = None
+    error: str | None = None
+    finished_at: datetime | None = None
+
+
+@runtime_checkable
+class ImportRepository(Protocol):
+    """The ``imports`` table."""
+
+    async def create(self, record: ImportRecord) -> None: ...
+
+    async def get(self, import_id: str) -> ImportRecord | None: ...
+
+    async def update(self, import_id: str, *, status: str, stats: dict | None = None,
+                     error: str | None = None, finished_at: datetime | None = None) -> bool:
+        """Set all four fields; ``False`` for an unknown import."""
+
+    async def fail_unfinished(self, error: str, finished_at: datetime) -> int:
+        """Mark every queued or copying import failed; returns how many."""
 
 
 @runtime_checkable

@@ -13,7 +13,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 
 from core.stores import (
+    IMPORT_STATUSES,
     ExecutionRecord,
+    ImportRecord,
     AGENT_KINDS,
     AGENT_UPDATABLE_FIELDS,
     TASK_SOURCES,
@@ -339,6 +341,7 @@ class InMemoryProjectRepository:
         self._tasks = tasks
         self._runs = runs
         self._projects: dict[str, dict] = {}
+        self.sources: dict[str, dict] = {}  # the ``projects.source`` column
 
     async def exists(self, project_id: str) -> bool:
         return project_id in self._projects
@@ -357,6 +360,12 @@ class InMemoryProjectRepository:
         if project_id not in self._projects:
             return False
         self._projects[project_id]["execution"] = deepcopy(execution)
+        return True
+
+    async def set_source(self, project_id: str, source: dict) -> bool:
+        if project_id not in self._projects:
+            return False
+        self.sources[project_id] = deepcopy(source)
         return True
 
     async def create_from_migration(
@@ -523,3 +532,32 @@ class InMemoryLineupRepository:
         settings = self._settings(project_id)
         if settings is not None and project_llm is not None:
             settings["llm"] = deepcopy(project_llm)
+
+
+class InMemoryImportRepository:
+    def __init__(self) -> None:
+        self._imports: dict[str, ImportRecord] = {}
+
+    async def create(self, record: ImportRecord) -> None:
+        if record.id in self._imports or record.status not in IMPORT_STATUSES:
+            raise ValueError("duplicate id or unknown status")
+        self._imports[record.id] = deepcopy(record)
+
+    async def get(self, import_id: str) -> ImportRecord | None:
+        return deepcopy(self._imports.get(import_id))
+
+    async def update(self, import_id: str, *, status: str, stats: dict | None = None,
+                     error: str | None = None, finished_at: datetime | None = None) -> bool:
+        if status not in IMPORT_STATUSES:
+            raise ValueError(f"unknown status {status!r}")
+        if import_id not in self._imports:
+            return False
+        self._imports[import_id] = replace(
+            self._imports[import_id], status=status, stats=deepcopy(stats), error=error, finished_at=finished_at)
+        return True
+
+    async def fail_unfinished(self, error: str, finished_at: datetime) -> int:
+        open_ids = [r.id for r in self._imports.values() if r.status in ("queued", "copying")]
+        for import_id in open_ids:
+            await self.update(import_id, status="failed", error=error, finished_at=finished_at)
+        return len(open_ids)

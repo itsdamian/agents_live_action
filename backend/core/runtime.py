@@ -47,6 +47,7 @@ from core.execution.settings import ExecutionSettings, ExecutionSettingsError, p
 from core.execution.settings_yaml import import_execution_file
 from core.llm_client import LLMClient, get_llm_client
 from core.llm_selection import key_present, model_options, resolve_llm
+from core.import_service import ImportService
 from core.lineup_yaml import LineupImportError, export_yaml, import_from_agent_files, parse_import
 from core.pipeline import EVENT_AGENT_LEFT, EVENT_AGENT_PHASE, EVENT_PIPELINE_REMOVED, PipelineOrchestrator
 from core.project_pipelines import ProjectPipelines
@@ -58,6 +59,7 @@ from core.project_scanner import (
 from core.project_migration import migrate_project
 from core.stores import (
     AgentRecord,
+    ImportRepository,
     LineupRepository,
     PipelineRecord,
     ProjectRepository,
@@ -237,6 +239,7 @@ class FactoryRuntime:
         checkpointer=None,
         event_bus: EventBus | None = None,
         runner: Runner | None = None,
+        import_repo: ImportRepository | None = None,
     ) -> None:
         """Args beyond ``projects_dir`` are for DB mode (``TASK_STORE=db``).
 
@@ -272,6 +275,9 @@ class FactoryRuntime:
         # repositories; when tests inject theirs without it, the tracker's records stand in.
         self.usage_repo = usage_repo
         self.lineup_repo = lineup_repo
+        # Importing code as a new project (plan section 8); None until startup, and in file mode.
+        self.import_repo = import_repo
+        self.imports: ImportService | None = None
         # DB mode with a lineup repository: the roster as stored, every agent instance by id and
         # the default pipeline's name, per project (kept current by every roster change).
         self._rosters: dict[str, list[AgentRecord]] = {}
@@ -349,6 +355,11 @@ class FactoryRuntime:
                     pipeline=self.current_pipeline_id,
                     line_seats=self.line_seats,
                 )
+            if self.import_repo is not None and self.project_repo is not None:
+                self.imports = ImportService(
+                    projects_dir=self.projects_dir, repo=self.import_repo, project_repo=self.project_repo,
+                    open_project=self._open_imported, publish=self.ws_manager.broadcast_all)
+                await self.imports.recover()
 
         providers = config.get_configured_providers()
         if providers:
@@ -394,6 +405,8 @@ class FactoryRuntime:
     async def shutdown(self) -> None:
         """Gracefully stop watchers, monitors, and pipeline workers (Req 8.6)."""
 
+        if self.imports is not None:  # first: it may be about to start a project
+            await self.imports.stop()
         for watcher in self.watchers.values():
             watcher.stop()
         self.watchers.clear()
@@ -708,6 +721,7 @@ class FactoryRuntime:
         if self.task_repo is not None:
             return
         from core.stores.pg import (
+            PgImportRepository,
             PgLineupRepository,
             PgProjectRepository,
             PgRunRepository,
@@ -728,6 +742,8 @@ class FactoryRuntime:
             self.usage_repo = PgUsageRepository(sessions)
         if self.lineup_repo is None:
             self.lineup_repo = PgLineupRepository(sessions)
+        if self.import_repo is None:
+            self.import_repo = PgImportRepository(sessions)
         if self._usage_store is None:
             # Creating an engine does not connect; the first query does (in _ensure_usage_loaded).
             self._sync_engine = create_sync_engine_for(config.get_database_url())
@@ -799,6 +815,13 @@ class FactoryRuntime:
             coro.close()
             return
         self._init_futures[project_id] = future
+
+    async def _open_imported(self, project_id: str) -> None:
+        """Start a project an import has just put in place."""
+
+        await asyncio.to_thread(self.ensure_project, project_id)
+        await self.wait_ready(project_id)
+        self._raise_if_init_failed(project_id)
 
     async def wait_ready(self, project_id: str | None = None) -> None:
         """Wait until DB-mode initialisation of one project (or all) has finished."""
