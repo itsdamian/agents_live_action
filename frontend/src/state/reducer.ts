@@ -116,6 +116,8 @@ export interface FactoryState {
   queueSize: number;
   usage: UsageState;
   historyCounts: HistoryCounts;
+  /** How many to-do tasks were cancelled (lists fetched over REST reload when it changes). */
+  cancelled: number;
   alerts: AlertEntry[];
   /** Number of alerts the user has already seen (drives the DevOps red dot). */
   alertsSeen: number;
@@ -161,6 +163,7 @@ export function initialState(projectId: string | null = null): FactoryState {
       byTask: {},
     },
     historyCounts: zeroCounts(),
+    cancelled: 0,
     alerts: [],
     alertsSeen: 0,
     alertSeq: 0,
@@ -499,6 +502,20 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
         counters: { ...s.counters, created: s.counters.created + 1 },
       };
       return s;
+    }
+
+    case "task:cancelled": {
+      const { task_id, task, queue_size, history_counts } = action.data;
+      const tasks = { ...state.tasks };
+      const notes = { ...state.notes };
+      delete tasks[task_id];
+      delete notes[task_id];
+      if (task) tasks[task_id] = toSummary(task, task.status);
+      return {
+        ...state, tasks, notes, queueSize: queue_size, historyCounts: history_counts,
+        counters: { ...state.counters, completed: history_counts.done, failed: history_counts.failed },
+        cancelled: state.cancelled + 1,
+      };
     }
 
     case "station:update": {

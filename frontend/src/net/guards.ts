@@ -271,6 +271,7 @@ const stationUpdate: Check = (v, p, e) => {
 const EVENT_CHECKS: Record<EventName, Check> = {
   snapshot,
   "task:created": obj({ task: taskSummary, queue_size: int }),
+  "task:cancelled": obj({ task_id: str, task: nullable(taskSummary), queue_size: int, history_counts: historyCounts }),
   "station:update": stationUpdate,
   "task:completed": obj({ task: taskSummary, done_count: int, deliverables: arr(str) }),
   "task:failed": obj({ task: taskSummary, reason: str, failed_count: int }),

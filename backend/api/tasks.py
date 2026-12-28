@@ -211,6 +211,33 @@ async def start_task(project_id: str, task_id: str, request: Request) -> dict:
     return {"task": task.model_dump(mode="json")}
 
 
+@router.delete("/projects/{project_id}/tasks/{task_id}")
+async def cancel_task(project_id: str, task_id: str, request: Request) -> dict:
+    """DB mode: cancel a task that has not started. ``task`` is ``null`` when it is gone, or the task
+    with its earlier result when only a rerun was called off.
+
+    ``409`` once it has started (or finished), or when not in DB mode.
+    """
+
+    runtime = get_runtime(request)
+    if await asyncio.to_thread(runtime.ensure_project, project_id) is None:
+        raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
+    if runtime.task_store != "db":
+        raise HTTPException(status_code=409, detail="取消任務需要 TASK_STORE=db；檔案模式請直接改 tasks.yaml")
+    try:
+        task = await runtime.cancel_task(project_id, task_id)
+    except ProjectInitFailedError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"專案 {project_id} 在資料庫初始化失敗，無法取消任務；請查看伺服器 log 後重新啟動伺服器再試",
+        ) from exc
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"找不到任務：{task_id}") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="這張任務已經開始或結束了，不能取消") from exc
+    return {"task": None if task is None else task.model_dump(mode="json")}
+
+
 @router.post("/projects/{project_id}/tasks/{task_id}/approve")
 def approve_task(project_id: str, task_id: str, request: Request) -> dict:
     """Approve a task paused at a human approval gate, resuming it (task 17).

@@ -217,6 +217,14 @@ export interface TaskCreatedData {
   queue_size: number;
 }
 
+export interface TaskCancelledData {
+  task_id: string;
+  /** The task with its earlier result when only a rerun was called off; null when it is gone. */
+  task: TaskSummary | null;
+  queue_size: number;
+  history_counts: HistoryCounts;
+}
+
 export interface StationWorkingData {
   station: string;
   status: "working";
@@ -366,6 +374,7 @@ export interface LlmUpdatedData {
 export interface EventDataMap {
   snapshot: Snapshot;
   "task:created": TaskCreatedData;
+  "task:cancelled": TaskCancelledData;
   "station:update": StationUpdateData;
   "task:completed": TaskCompletedData;
   "task:failed": TaskFailedData;
@@ -390,6 +399,7 @@ export type EventName = keyof EventDataMap;
 export const EVENT_NAMES: readonly EventName[] = [
   "snapshot",
   "task:created",
+  "task:cancelled",
   "station:update",
   "task:completed",
   "task:failed",

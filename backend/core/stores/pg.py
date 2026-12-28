@@ -253,6 +253,17 @@ class PgTaskRepository:
             TaskRow.status == Status.PENDING.value,  # only while still in the to-do tray
         )
 
+    async def cancel_pending(
+        self, project_id: str, task_id: str, *, back_to: Status | None = None, rework_count: int = 0
+    ) -> bool:
+        still_pending = TaskRow.status == Status.PENDING.value
+        if back_to is not None:
+            values = {"status": Status(back_to).value, "rework_count": rework_count, "updated_at": self._clock()}
+            return await self._update(project_id, task_id, values, still_pending)
+        stmt = delete(TaskRow).where(TaskRow.project_id == project_id, TaskRow.id == task_id, still_pending)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
 
 class PgUsageRepository:
     def __init__(self, sessions: async_sessionmaker) -> None:
@@ -554,6 +565,16 @@ class PgProjectRepository:
             if row is None:
                 return False
             row.settings = {**(row.settings or {}), "execution": deepcopy(execution)}
+            return True
+
+    async def add_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        async with self._sessions.begin() as session:
+            row = await session.get(Project, project_id, with_for_update=True)
+            if row is None:
+                return False
+            settings = dict(row.settings or {})
+            settings["cancelled_tasks"] = {**settings.get("cancelled_tasks", {}), task_id: source_hash}
+            row.settings = settings
             return True
 
     async def set_source(self, project_id: str, source: dict) -> bool:

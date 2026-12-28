@@ -307,5 +307,6 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 ## 選配（不在 MVP；開始前先問）
 
 - [ ] O1. 〔BE〕唯讀狀態檔（plan §17 O1）：DB 狀態節流後輸出成 `projects/<p>/tasks.status.yaml`，檔頭註明自動產生；測試：watcher 不會匯入它、tasks.yaml 不被修改。
-- [ ] O2. 〔BE＋FE〕取消待辦任務（plan §17 O2）：`DELETE /tasks/{tid}`（只限 pending）、佇列項目略過；便條卡片上的「取消」。
+- [x] O2. 〔BE＋FE〕取消待辦任務（plan §17 O2）：`DELETE /tasks/{tid}`（只限 pending）、佇列項目略過；便條卡片上的「取消」。
+  - 結果：沒跑過的任務直接刪除；**重跑中的任務只取消這次重跑**，回到上次結果、歷史保留（計畫沒寫，刪掉會丟歷史）。`tasks.yaml`／`TODO.md` 來的任務記在 `projects.settings.cancelled_tasks`（id → 內容雜湊），重啟或檔案變動都不會再匯入，直到該筆內容被改。worker 取件與取消用同一把鎖，不會取消到正要開始的任務；佇列中的舊項目實際移除（id 可能被下一張新任務沿用）。新增一個事件 `task:cancelled`（只增不改），讓其他視窗同步。按鈕在便條卡片與任務詳情，檔案模式與回放不顯示。
 - [ ] O4. 〔BE〕清除孤兒專案資料（plan §17 O4）：`scripts/prune_projects.py --dry-run／--yes`；測試。

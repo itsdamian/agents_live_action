@@ -15,6 +15,7 @@ same id, content changed  DB task still ``pending`` -> update title, description
                           approval, max_reworks and the hash; started or finished -> ignore
                           (log). The ``status`` in the file is always ignored.
 removed from the file     nothing happens (the importer never deletes)
+cancelled in the UI       not imported again, until its content in the file changes
 id used by two sources    the first writer wins; the other is logged and skipped
 id repeated in one file   the first entry wins; the later ones are logged and skipped
 ========================  =================================================================
@@ -29,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -72,13 +73,15 @@ class ImportResult:
     ignored_started: list[str] = field(default_factory=list)  # changed in the file, but already begun
     conflicts: list[str] = field(default_factory=list)  # id owned by another source
     skipped_checked: list[str] = field(default_factory=list)  # new ids checked off in TODO.md
+    skipped_cancelled: list[str] = field(default_factory=list)  # cancelled before they ran
 
 
 class TaskImporter:
-    """Imports the tasks of one project."""
+    """Imports the tasks of one project. ``cancelled``: id -> content hash of its cancelled entries."""
 
-    def __init__(self, repo: TaskRepository, project_id: str) -> None:
+    def __init__(self, repo: TaskRepository, project_id: str, cancelled: Mapping[str, str] | None = None) -> None:
         self._repo = repo
+        self._cancelled = cancelled or {}
         self._project_id = project_id
 
     async def import_file(self, path: str | Path) -> ImportResult:
@@ -111,6 +114,9 @@ class TaskImporter:
             result.skipped_checked.append(task.id)
             return
         digest = compute_source_hash(task)
+        if self._cancelled.get(task.id) == digest and await self._repo.get(self._project_id, task.id) is None:
+            result.skipped_cancelled.append(task.id)
+            return
         # The status written in the file is never trusted, not even for a new id: a new task
         # always starts pending (it can not be in_progress or at a gate without a worker on it).
         task = task.model_copy(update={"status": Status.PENDING})

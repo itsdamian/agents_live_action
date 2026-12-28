@@ -217,6 +217,15 @@ class TaskRepository(Protocol):
     ) -> bool:
         """Replace the content of a task that is still ``pending``; ``False`` otherwise."""
 
+    async def cancel_pending(
+        self, project_id: str, task_id: str, *, back_to: Status | None = None, rework_count: int = 0
+    ) -> bool:
+        """Take a ``pending`` task out of the to-do tray; ``False`` when it is not pending (any more).
+
+        Without ``back_to`` the task is removed; with it (a rerun that is called off) the task gets
+        that status and ``rework_count`` back. Atomic: it never touches a task that has started.
+        """
+
 
 @runtime_checkable
 class ProjectRepository(Protocol):
@@ -237,6 +246,10 @@ class ProjectRepository(Protocol):
 
         ``False`` (nothing written) when the project row does not exist.
         """
+
+    async def add_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        """Remember in ``settings.cancelled_tasks`` that this entry of a task file was cancelled, so
+        reading the file again does not bring it back; ``False`` when the row does not exist."""
 
     async def set_source(self, project_id: str, source: dict) -> bool:
         """Record where an imported project came from; ``False`` when the row does not exist."""

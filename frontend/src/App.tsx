@@ -47,7 +47,7 @@ function PanelHost() {
     case "task-detail":
       return (
         <Sheet key={key} title="任務詳情" onClose={close}>
-          <TaskDetail taskId={panel.taskId} />
+          <TaskDetail taskId={panel.taskId} onGone={close} />
         </Sheet>
       );
     case "note-wall":

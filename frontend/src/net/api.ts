@@ -48,6 +48,7 @@ import type {
   UpdateAgentRequest,
   UpdateAgentResponse,
 } from "../types/api";
+import type { TaskRecord } from "../types/events";
 
 export type ApiFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -162,6 +163,8 @@ export function createApi(fetchImpl?: ApiFetch) {
     reject: (project: string, taskId: string, note = "") =>
       send<RejectResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/reject`, { note }),
     start: (project: string, taskId: string) => send<StartResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/start`),
+    /** `task` is null when it is gone, or the task with its earlier result (only a rerun was called off). */
+    cancelTask: (project: string, taskId: string) => request<{ task: TaskRecord | null }>("DELETE", `${p(project)}/tasks/${enc(taskId)}`),
     rerun: (project: string, taskId: string) => send<RerunResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/rerun`),
     /** Absolute-path helpers for links (logs, deliverables come with their own URLs in the detail). */
     tasksExportUrl: (project: string) => `${p(project)}/tasks/export`,

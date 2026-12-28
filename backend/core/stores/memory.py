@@ -175,6 +175,20 @@ class InMemoryTaskRepository:
         row.meta = TaskMeta(row.meta.source, source_hash)
         return True
 
+    async def cancel_pending(
+        self, project_id: str, task_id: str, *, back_to: Status | None = None, rework_count: int = 0
+    ) -> bool:
+        row = self._row(project_id, task_id)
+        if row is None or row.task.status is not Status.PENDING:
+            return False
+        if back_to is None:
+            del self._rows[(project_id, task_id)]
+        else:
+            row.task.status = Status(back_to)
+            row.task.rework_count = rework_count
+            row.task.updated_at = self._clock()
+        return True
+
 
 class InMemoryUsageRepository:
     def __init__(self) -> None:
@@ -362,6 +376,12 @@ class InMemoryProjectRepository:
         if project_id not in self._projects:
             return False
         self._projects[project_id]["execution"] = deepcopy(execution)
+        return True
+
+    async def add_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        if project_id not in self._projects:
+            return False
+        self._projects[project_id].setdefault("cancelled_tasks", {})[task_id] = source_hash
         return True
 
     async def set_source(self, project_id: str, source: dict) -> bool:

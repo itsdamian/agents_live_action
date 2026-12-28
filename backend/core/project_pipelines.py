@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 
 from agents.base_agent import BaseAgent
@@ -224,6 +225,22 @@ class ProjectPipelines:
         if warning:
             logger.warning("Task %s of project %s: %s", task.id, self.project_id, warning)
         self._orchs[pipeline_id].enqueue(task)
+
+    @asynccontextmanager
+    async def holding_queue(self):
+        """No queued task starts on any line inside this block (running ones go on)."""
+
+        async with AsyncExitStack() as stack:
+            for orch in list(self._orchs.values()):
+                await stack.enter_async_context(orch.holding_queue())
+            yield
+
+    def has_begun(self, task_id: str) -> bool:
+        return any(orch.has_begun(task_id) for orch in self._orchs.values())
+
+    def drop_queued(self, task_id: str) -> None:
+        for orch in self._orchs.values():
+            orch.drop_queued(task_id)
 
     @property
     def queue_size(self) -> int:

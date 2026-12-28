@@ -14,6 +14,7 @@ import ui from "../../styles/ui.module.css";
 import type { TaskDetailResponse, TaskRun } from "../../types/api";
 import type { AgentView, PipelineView } from "../../types/events";
 import { GateControls } from "../stage/GateControls";
+import { CancelTask } from "./CancelTask";
 import { useToasts } from "./Toasts";
 import styles from "./TaskDetail.module.css";
 
@@ -32,9 +33,11 @@ const STEP_KIND = { station: "站", rework: "重做", gate: "閘門" } as const;
 
 export interface TaskDetailProps {
   taskId: string;
+  /** The task was cancelled and no longer exists. */
+  onGone?: () => void;
 }
 
-export function TaskDetail({ taskId }: TaskDetailProps) {
+export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
   const env = useFactoryEnv();
   const state = useFactoryState();
   const [tab, setTab] = useState<TabId>("overview");
@@ -134,7 +137,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
           <p className={ui.hint}>找不到這張任務。</p>
         ) : (
           <>
-            {tab === "overview" && <Overview detail={detail} lines={state.pipelines} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} />}
+            {tab === "overview" && <Overview detail={detail} lines={state.pipelines} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} onCancelled={(gone) => (gone ? onGone?.() : void load())} />}
             {tab === "logs" && <Logs detail={detail} agents={state.agents} />}
             {tab === "files" && <Files detail={detail} />}
             {tab === "execution" && <ExecutionReport runs={detail.runs} />}
@@ -147,7 +150,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
   );
 }
 
-function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, startError }: { detail: TaskDetailResponse; lines: readonly PipelineView[]; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null }) {
+function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, startError, onCancelled }: { detail: TaskDetailResponse; lines: readonly PipelineView[]; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null; onCancelled: (gone: boolean) => void }) {
   const t = detail.task;
   const status = liveStatus ?? t.status;
   return (
@@ -173,6 +176,11 @@ function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, 
           <p>這張任務還在待辦匣，伺服器設定了不自動開始（<code>AUTO_START_TASKS=false</code>）。設好模型、編制和執行環境之後再開始。</p>
           <button type="button" className={`${ui.btn} ${ui.primary}`} disabled={starting} onClick={onStart}>開始這張任務</button>
           {startError && <p className={ui.err} role="alert">{startError}</p>}
+        </div>
+      )}
+      {!replay && status === "pending" && (
+        <div className={ui.actions}>
+          <CancelTask taskId={t.id} title={t.title} ranBefore={detail.runs.length > 0} onCancelled={onCancelled} />
         </div>
       )}
       {gate && (

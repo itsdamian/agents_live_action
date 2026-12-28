@@ -30,6 +30,7 @@ import inspect
 import itertools
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -209,6 +210,8 @@ class PipelineOrchestrator:
         # The task the worker took from the queue and has not finished (it may still wait for the
         # run lock, not started yet): removing the line hands it to another one (Task 44).
         self.taken: Task | None = None
+        # Held while the worker decides whether a queued task still runs, and while one is cancelled.
+        self._take_lock = asyncio.Lock()
 
         # Human-in-the-loop approval gates (task 17). When a task pauses at a
         # gate an :class:`asyncio.Event` is registered here keyed by task id;
@@ -730,6 +733,28 @@ class PipelineOrchestrator:
             self.project_id,
         )
 
+    @asynccontextmanager
+    async def holding_queue(self):
+        """No queued task starts inside this block (the running one goes on)."""
+
+        async with self._take_lock:
+            yield
+
+    def has_begun(self, task_id: str) -> bool:
+        """Whether the worker has taken ``task_id``: running, or about to."""
+
+        return task_id in self._running or (self.taken is not None and self.taken.id == task_id)
+
+    def drop_queued(self, task_id: str) -> None:
+        """Forget ``task_id`` in the queue: a later task with the same id is another task."""
+
+        items = [self._queue.get_nowait() for _ in range(self._queue.qsize())]
+        for item in items:
+            if item[2].id != task_id:
+                self._queue.put_nowait(item)
+        for _ in items:
+            self._queue.task_done()
+
     @property
     def queue_size(self) -> int:
         """Number of tasks waiting in the queue."""
@@ -882,7 +907,8 @@ class PipelineOrchestrator:
             self.taken = task
             try:
                 if self._task_repo is not None:
-                    refreshed = await self._refresh_from_store(task)
+                    async with self._take_lock:
+                        refreshed = await self._refresh_from_store(task)
                     if refreshed is None:
                         continue  # the finally below still marks the queue item done
                     task = refreshed

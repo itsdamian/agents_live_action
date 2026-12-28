@@ -130,6 +130,7 @@ _TASK_STATE_EVENTS = frozenset(
 # recorder, which re-sums a run's cost from the store on them, sees every call (plan D20).
 _USAGE_SUM_EVENTS = frozenset({"usage:update", "task:completed", "task:failed"})
 _TASK_END_EVENTS = frozenset({"task:completed", "task:failed"})
+EVENT_TASK_CANCELLED = "task:cancelled"  # a to-do task taken back before it started (plan section 17, O2)
 EVENT_LLM_UPDATED = "llm:updated"  # live channel (plan D21, §6.3)
 _SETTINGS_FIELDS = frozenset({"llm"})
 
@@ -862,10 +863,9 @@ class FactoryRuntime:
 
         orchestrator = self.orchestrators[project_id]
         watcher = self.watchers[project_id]
-        importer = TaskImporter(self.task_repo, project_id)
         async with self._lock_for(project_id):
             try:
-                await self._init_db_project_locked(project_id, orchestrator, watcher, importer)
+                await self._init_db_project_locked(project_id, orchestrator, watcher)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -874,7 +874,7 @@ class FactoryRuntime:
                 logger.exception("Could not initialise project %s in the database; it stays idle", project_id)
                 self._init_failed.add(project_id)
 
-    async def _init_db_project_locked(self, project_id, orchestrator, watcher, importer) -> None:
+    async def _init_db_project_locked(self, project_id, orchestrator, watcher) -> None:
         await self._ensure_usage_loaded()
         await self._attach_checkpointer(orchestrator)
         if self.project_repo is not None:
@@ -883,6 +883,7 @@ class FactoryRuntime:
         pending_seats = None
         if self._lineup_in_db():
             pending_seats = await self._load_lineup(project_id, orchestrator)
+        importer = await self._importer(project_id)
         for path in await asyncio.to_thread(watcher.existing_task_files):
             await importer.import_file(path)
         await self._recover_in_flight(project_id)
@@ -1978,6 +1979,54 @@ class FactoryRuntime:
             await self._refresh_task_cache(project_id)
         return task
 
+    async def cancel_task(self, project_id: str, task_id: str) -> Task | None:
+        """DB mode: take a task that has not started out of the to-do tray (plan section 17, O2).
+
+        A task that never ran is removed (``None``). One that waits to be run again keeps its history:
+        only the rerun is called off, and the task is returned with the result it had. Raises
+        ``KeyError`` for an unknown task, ``ValueError`` once a worker has taken it and
+        ``ProjectInitFailedError`` when the project's startup failed.
+        """
+
+        await self.wait_ready(project_id)
+        self._raise_if_init_failed(project_id)
+        async with self._lock_for(project_id):
+            orchestrator = self.orchestrators[project_id]
+            async with orchestrator.holding_queue():
+                task = await self.task_repo.get(project_id, task_id)
+                if task is None:
+                    raise KeyError(task_id)
+                if task.status is not Status.PENDING or orchestrator.has_begun(task_id):
+                    raise ValueError(f"Task {task_id} has started; it can not be cancelled")
+                runs = await self.run_repo.list_runs(project_id, task_id) if self.run_repo is not None else []
+                last = next((r for r in runs if r.outcome is not None), None)
+                if last is not None:
+                    done = await self.task_repo.cancel_pending(
+                        project_id, task_id, back_to=Status(last.outcome), rework_count=last.rework_count)
+                else:
+                    meta = await self.task_repo.get_meta(project_id, task_id)
+                    if meta is not None and meta.source_hash and self.project_repo is not None:
+                        # First: if the removal fails, the note is harmless while the task exists.
+                        await self.project_repo.add_cancelled(project_id, task_id, meta.source_hash)
+                    done = await self.task_repo.cancel_pending(project_id, task_id)
+                if not done:
+                    raise ValueError(f"Task {task_id} has started; it can not be cancelled")
+                orchestrator.drop_queued(task_id)
+                self._held.get(project_id, set()).discard(task_id)
+            await self._refresh_task_cache(project_id)
+            fresh = await self.task_repo.get(project_id, task_id)
+        await self.event_bus.publish(project_id, EVENT_TASK_CANCELLED, {
+            "task_id": task_id,
+            "task": None if fresh is None else fresh.model_dump(mode="json"),
+            "queue_size": orchestrator.queue_size,
+            "history_counts": self.history_counts(project_id),
+        })
+        return fresh
+
+    async def _importer(self, project_id: str) -> TaskImporter:
+        settings = await self.project_repo.get_settings(project_id) if self.project_repo is not None else None
+        return TaskImporter(self.task_repo, project_id, (settings or {}).get("cancelled_tasks"))
+
     async def _import_changed(self, project_id: str, path: Path) -> None:
         """Import one changed file and enqueue whatever is newly pending (on the event loop)."""
 
@@ -1985,7 +2034,7 @@ class FactoryRuntime:
         if orchestrator is None or not path.is_file():
             return
         async with self._lock_for(project_id):
-            result = await TaskImporter(self.task_repo, project_id).import_file(path)
+            result = await (await self._importer(project_id)).import_file(path)
             self._enqueue_found(project_id, orchestrator, result.to_enqueue)
             await self._refresh_task_cache(project_id)
 

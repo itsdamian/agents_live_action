@@ -277,7 +277,7 @@ describe("guards reject bad data", () => {
 
   it("covers every event name with a checker", () => {
     const names: EventName[] = [
-      "snapshot", "task:created", "station:update", "task:completed", "task:failed", "usage:update",
+      "snapshot", "task:created", "task:cancelled", "station:update", "task:completed", "task:failed", "usage:update",
       "devops:alert", "task:awaiting_approval", "task:approved", "task:rejected", "agent:phase",
       "agent:token", "agent:joined", "agent:left", "pipeline:updated", "pipeline:pending", "llm:updated",
     ];

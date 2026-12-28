@@ -12,6 +12,7 @@ import ui from "../../styles/ui.module.css";
 import type { HistoryItem, SeatSnapshot } from "../../types/api";
 import { TASK_STATUSES, type TaskStatus } from "../../types/events";
 import { Avatar } from "../stage/Avatar";
+import { CancelTask } from "./CancelTask";
 import styles from "./NoteWall.module.css";
 import { usePanels } from "./PanelsContext";
 
@@ -92,6 +93,7 @@ export function NoteWall({ initial = "outbox" }: NoteWallProps) {
             {g.items.map((item) => (
               <li key={item.task_id}>
                 <NoteCard item={item} onOpen={() => panels.open({ kind: "task-detail", taskId: item.task_id })} />
+                {item.status === "pending" && <CancelTask taskId={item.task_id} title={item.title} ranBefore={item.runs > 0} className={`${ui.btn} ${styles.cancel}`} />}
               </li>
             ))}
           </ul>
