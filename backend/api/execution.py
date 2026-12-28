@@ -2,7 +2,13 @@
 
 * ``GET /api/execution/templates`` -- the built-in templates (Go, Java).
 * ``GET /api/projects/{p}/execution`` -- ``{"settings", "runner": {"mode", "ok"}, "images", "run_seats"}``.
-* ``PUT /api/projects/{p}/execution`` -- replace the project's settings (the whole object).
+* ``PUT /api/projects/{p}/execution`` -- replace the project's settings (the whole object). Since
+  plan 10.2a these are the master switch (``enabled``) and the defaults every run agent follows unless
+  it has its own.
+* ``GET /api/projects/{p}/agents/{id}/execution`` -- a run agent's own settings (or ``null``), whether
+  it follows the project's, and what it really runs with.
+* ``PUT /api/projects/{p}/agents/{id}/execution`` -- set a run agent's own settings (the whole object,
+  ``enabled`` ignored) or ``null`` to follow the project's again. 200/202/404/409/422 as above.
 
 ``PUT`` answers 200 (``effective: "now"``) when the line is idle and 202 (``"next_task"``) while a
 task is in flight; 422 for invalid settings (``errors`` lists the fields), 409 when writing is not
@@ -49,3 +55,32 @@ async def put_execution(project_id: str, request: Request):
         return error
     overview, effective = result
     return JSONResponse(status_code=_STATUS[effective], content={**overview, "effective": effective})
+
+
+@router.get("/projects/{project_id}/agents/{agent_id}/execution")
+async def get_agent_execution(project_id: str, agent_id: str, request: Request):
+    runtime, missing = await _runtime_for(request, project_id)
+    if missing is not None:
+        return missing
+
+    async def call():
+        return await runtime.agent_execution(project_id, agent_id)
+
+    result, error = await _guarded(call)
+    return error if error is not None else result
+
+
+@router.put("/projects/{project_id}/agents/{agent_id}/execution")
+async def put_agent_execution(project_id: str, agent_id: str, request: Request):
+    runtime, missing = await _runtime_for(request, project_id)
+    if missing is not None:
+        return missing
+
+    async def call():
+        return await runtime.update_agent_execution(project_id, agent_id, await _json_body(request))
+
+    result, error = await _guarded(call)
+    if error is not None:
+        return error
+    view, effective = result
+    return JSONResponse(status_code=_STATUS[effective], content={**view, "effective": effective})

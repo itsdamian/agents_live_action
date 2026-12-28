@@ -36,6 +36,7 @@ from models.lineup import (
     validate_agent_fields,
     validate_lineup,
     validate_llm_choice,
+    validate_route,
 )
 
 
@@ -193,7 +194,8 @@ def export_yaml(agents: Sequence[AgentRecord], pipelines: Sequence[PipelineRecor
         "schema_version": SCHEMA_VERSION,
         "agents": entries,
         "settings": {"llm": project_llm},
-        "pipelines": [{"id": p.id, "name": p.name, "default": p.is_default, "seats": list(p.seats)}
+        "pipelines": [{"id": p.id, "name": p.name, "default": p.is_default, "seats": list(p.seats),
+                       **({"route": p.route} if p.route else {})}
                       for p in pipelines],
     }
     return yaml.safe_dump(document, allow_unicode=True, sort_keys=False, default_flow_style=False)
@@ -332,11 +334,13 @@ def _parse_pipelines(entries, agents: list[AgentRecord], errors: list[dict]) -> 
             problems.append(_err(f"{where}.seats", "seats 必須是 agent id 的清單"))
         else:
             problems += _prefixed(where, validate_lineup(seats, roster))
+        route = entry.get("route")
+        problems += validate_route(route, is_default=entry.get("default") is True, field=f"{where}.route")
         if problems:
             errors += problems
             continue
         seen.add(pid)
-        pipelines.append(PipelineRecord(pid, name, entry.get("default") is True, tuple(seats)))
+        pipelines.append(PipelineRecord(pid, name, entry.get("default") is True, tuple(seats), route=route))
     if pipelines and sum(p.is_default for p in pipelines) != 1:
         errors.append(_err("pipelines", "必須剛好有一條預設線（default: true）"))
     return pipelines

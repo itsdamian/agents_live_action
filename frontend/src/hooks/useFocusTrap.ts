@@ -16,6 +16,25 @@ export function focusableIn(root: HTMLElement): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => !el.hasAttribute("hidden") && el.getAttribute("aria-hidden") !== "true");
 }
 
+/** Tab from the last control goes to the first one, and the other way round. */
+export function trapTab(root: HTMLElement, e: { shiftKey: boolean; preventDefault(): void }): void {
+  const items = focusableIn(root);
+  if (items.length === 0) {
+    e.preventDefault();
+    return;
+  }
+  const first = items[0]!;
+  const last = items[items.length - 1]!;
+  const active = document.activeElement;
+  if (e.shiftKey && (active === first || active === root || !root.contains(active))) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && (active === last || !root.contains(active))) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, { onEscape, initialFocus }: FocusTrapOptions = {}): void {
   useEffect(() => {
     const root = containerRef.current;
@@ -30,21 +49,7 @@ export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, { onEs
         return;
       }
       if (e.key !== "Tab") return;
-      const items = focusableIn(root);
-      if (items.length === 0) {
-        e.preventDefault();
-        return;
-      }
-      const first = items[0]!;
-      const last = items[items.length - 1]!;
-      const active = document.activeElement;
-      if (e.shiftKey && (active === first || !root.contains(active))) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (active === last || !root.contains(active))) {
-        e.preventDefault();
-        first.focus();
-      }
+      trapTab(root, e);
     };
     root.addEventListener("keydown", onKey);
     return () => {

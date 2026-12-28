@@ -180,7 +180,7 @@ def test_only_the_graph_and_checkpointing_modules_import_langgraph():
         if _LANGGRAPH_IMPORT.search(path.read_text(encoding="utf-8")):
             found.add(rel.as_posix())
 
-    assert found == {"core/pipeline_graph.py", "core/checkpointing.py"}
+    assert found == {"core/pipeline_graph.py", "core/checkpointing.py", "core/staffing_graph.py"}
 
 
 def test_with_the_legacy_engine_importing_the_runtime_does_not_load_langgraph():

@@ -30,6 +30,7 @@ import inspect
 import itertools
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -38,13 +39,14 @@ import config
 from agents.base_agent import AgentResult, BaseAgent
 from agents.devops_agent import EVENT_DEVOPS_ALERT, AlertLevel
 from agents.qa_agent import QAAgent
-from core.deliverables import write_deliverable
+from core.budget_guard import ProjectBudgetGuard
+from core.deliverables import last_sequence, write_deliverable, write_deliverable_at
 from core.stores import LineupRepository, PipelineRecord, TaskRepository
 from core.task_watcher import write_task_status
 from core.usage_tracker import UsageTracker
 from models.lineup import (
     BUILTIN_SEATS, DEFAULT_LINEUP, DEFAULT_PIPELINE_NAME, AgentView, InvalidLineup, Lineup, Seat,
-    execution_mode_for, lineup_errors,
+    execution_mode_for, lineup_errors, select_pipeline,
 )
 from models.task import Approval, Priority, Status, Task
 
@@ -73,11 +75,13 @@ EVENT_TASK_APPROVED = "task:approved"
 EVENT_TASK_REJECTED = "task:rejected"
 # Live channel (plan D16, section 6.3): sent through ``on_live_event`` only, never ``on_event``.
 EVENT_AGENT_PHASE = "agent:phase"
+EVENT_AGENT_TOKEN = "agent:token"
 EVENT_RUN_EXECUTED = "run:executed"
 EVENT_AGENT_JOINED = "agent:joined"
 EVENT_AGENT_LEFT = "agent:left"
 EVENT_PIPELINE_UPDATED = "pipeline:updated"
 EVENT_PIPELINE_PENDING = "pipeline:pending"
+EVENT_PIPELINE_REMOVED = "pipeline:removed"
 
 # Station keys used in events and snapshots.
 STATION_PM = "pm"
@@ -140,8 +144,26 @@ class PipelineOrchestrator:
         extra_agents: Mapping[str, BaseAgent] | None = None,
         lineup_repo: LineupRepository | None = None,
         on_live_event: EventCallback | None = None,
+        fixed_line: bool = False,
+        run_lock: asyncio.Lock | None = None,
+        budget_guard: ProjectBudgetGuard | None = None,
+        stream_tokens: bool = False,
     ) -> None:
         self.project_id = project_id
+        # Stream the agents' tokens to the live channel as ``agent:token`` (plan D16, Task 31): the
+        # runtime turns it on; with it off (the default) the live channel carries only
+        # ``agent:phase`` and every agent calls its LLM without streaming, as before.
+        self.stream_tokens = stream_tokens
+        # One line of a ProjectPipelines (plan 10.2): every task given to it runs on its line (the
+        # facade chose it), and a task naming another line is no warning here.
+        self._fixed_line = fixed_line
+        # pipeline_id -> the extra keys ``pipeline:updated`` carries for that line (``route``,
+        # ``is_default``), or None to send none. A ProjectPipelines sets it on each of its lines (it
+        # holds the rules and the default); left unset, the orchestrator answers from its own lines.
+        self.line_meta: Callable[[str], dict | None] | None = None
+        # Held while a task runs, when the lines of a project still share their agent instances
+        # (one task at a time for the project, Task 44; each line gets its own agents in Task 45).
+        self._run_lock = run_lock
         self.project_path = Path(project_path)
         self._agents = {
             STATION_PM: pm_agent,
@@ -156,8 +178,9 @@ class PipelineOrchestrator:
         self._usage_tracker = usage_tracker
         # Set once a budget ceiling is crossed; blocks further enqueueing until
         # cleared. A dedicated critical devops:alert is emitted only on the
-        # transition into the paused state (task 16).
-        self._budget_paused = False
+        # transition into the paused state (task 16). The guard is the project's, shared by its
+        # lines (Task 46): one pause, one alert for the whole project.
+        self.budget_guard = budget_guard if budget_guard is not None else ProjectBudgetGuard()
 
         self.engine = (
             config.get_pipeline_engine()
@@ -179,8 +202,16 @@ class PipelineOrchestrator:
         # worker resumes them before taking anything from the queue, so the line still runs one
         # task at a time, exactly as when the worker waited at the gate before the restart.
         self._resume_first: list[Task] = []
+        # Of those, the tasks stopped in the middle of a station (phase 2b): the graph runner goes on
+        # from their checkpoint instead of starting them over.
+        self._resuming: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._worker: asyncio.Task | None = None
+        # The task the worker took from the queue and has not finished (it may still wait for the
+        # run lock, not started yet): removing the line hands it to another one (Task 44).
+        self.taken: Task | None = None
+        # Held while the worker decides whether a queued task still runs, and while one is cancelled.
+        self._take_lock = asyncio.Lock()
 
         # Human-in-the-loop approval gates (task 17). When a task pauses at a
         # gate an :class:`asyncio.Event` is registered here keyed by task id;
@@ -197,27 +228,104 @@ class PipelineOrchestrator:
         # Ids of the tasks inside process_task right now (the note wall's live status, plan §7).
         self._running: set[str] = set()
 
-        # Snapshot state pushed to newly-connected WebSocket clients.
-        self.station_states: dict[str, dict] = {
-            station: {"status": "idle", "task_id": None, "task_title": None}
-            for station in STATIONS
-        }
         self.done_count = 0
         self.failed_count = 0
 
-        # Lineup (plan D17). The running task keeps the graph it started with; a change asked for
-        # while a task is in flight waits in _pending_lineup until that task ends.
+        # Lines (plan D17, 10.1). A project has 1-3 lines, one of them the default; each task runs on
+        # the line chosen for it when it starts (``line_for``), one task at a time for the whole
+        # project (phase 4). The running task keeps the graph it started with; a change asked for
+        # while a task is in flight waits in _pending_lineups until that task ends.
         self._lineup_repo = lineup_repo
-        self.lineup: Lineup = DEFAULT_LINEUP
+        self.default_pipeline_id: str = (lineup or DEFAULT_LINEUP).pipeline_id
+        self._lines: dict[str, Lineup] = {}
+        self._routes: dict[str, dict | None] = {}
+        # Snapshot state pushed to newly-connected WebSocket clients: each line's seats.
+        self._stations: dict[str, dict[str, dict]] = {
+            self.default_pipeline_id: {
+                station: {"status": "idle", "task_id": None, "task_title": None} for station in STATIONS
+            }
+        }
+        # The line of the task in flight (the envelope's pipeline_id, plan 10.1), the line of the
+        # last task (for a failure reported after process_task returned), and each task's line
+        # while it runs or waits restored at its gate.
+        self.current_pipeline_id: str | None = None
+        self._last_pipeline_id: str | None = None
+        self._task_lines: dict[str, str] = {}
         self.extra_agents: dict[str, BaseAgent] = {}
         self.in_flight_task_id: str | None = None
-        self._pending_lineup: tuple[Lineup, dict[str, BaseAgent], list[dict] | None] | None = None
+        self._pending_lineups: dict[str, tuple[Lineup, dict[str, BaseAgent], list[dict] | None]] = {}
         # Called with the applied lineup before its events go out (the runtime deletes the
         # agents that were leaving with the running task); may return the roster to announce.
         self.on_lineup_applied: Callable[[Lineup], Awaitable[list[dict] | None]] | None = None
         self._set_lineup(self._accepted(lineup or DEFAULT_LINEUP), dict(extra_agents or {}))
 
-    # -- lineup (plan D17) -------------------------------------------------------
+    # -- lines (plan D17, 10.1) ---------------------------------------------------
+
+    @property
+    def lineup(self) -> Lineup:
+        """The default line's seats (the only line of most projects)."""
+
+        return self._lines[self.default_pipeline_id]
+
+    @property
+    def lines(self) -> tuple[Lineup, ...]:
+        """Every line, the default first."""
+
+        return tuple(self._lines.values())
+
+    def line(self, pipeline_id: str) -> Lineup:
+        return self._lines[pipeline_id]
+
+    @property
+    def station_states(self) -> dict[str, dict]:
+        """The default line's stations (``snapshot()["stations"]``)."""
+
+        return self._stations[self.default_pipeline_id]
+
+    @station_states.setter
+    def station_states(self, states: dict[str, dict]) -> None:
+        self._stations[self.default_pipeline_id] = states
+
+    def line_stations(self, pipeline_id: str) -> dict[str, dict]:
+        """A copy of one line's stations (snapshot ``pipelines[].stations``)."""
+
+        return {k: dict(v) for k, v in self._stations.get(pipeline_id, {}).items()}
+
+    def is_working(self) -> bool:
+        return any(s["status"] == "working" for line in self._stations.values() for s in line.values())
+
+    def set_routes(self, routes: Mapping[str, dict | None]) -> None:
+        """The rule of each line (plan 10.1); a line not named has none."""
+
+        self._routes = {pid: routes.get(pid) for pid in self._lines}
+
+    def line_for(self, task: Task) -> tuple[str, str | None]:
+        """The line ``task`` runs on, and a warning when the line it names is gone (plan 10.1)."""
+
+        if self._fixed_line:
+            return self.default_pipeline_id, None
+        records = [
+            PipelineRecord(pid, pid, pid == self.default_pipeline_id, lineup.ids, route=self._routes.get(pid))
+            for pid, lineup in self._lines.items()
+        ]
+        return select_pipeline(records, requested=task.pipeline_id, title=task.title,
+                               priority=task.priority.value)
+
+    def event_pipeline_id(self, event: str, data: dict) -> str | None:
+        """The line an event belongs to, for the envelope; ``None`` while the project has one line.
+
+        A project with one line sends its events exactly as before (no ``pipeline_id``).
+        """
+
+        if event == EVENT_PIPELINE_REMOVED:
+            return data.get("pipeline_id")
+        if len(self._lines) < 2:
+            return None
+        if event in (EVENT_AGENT_LEFT, EVENT_AGENT_JOINED, EVENT_PIPELINE_PENDING, EVENT_PIPELINE_REMOVED):
+            return data.get("pipeline_id")
+        if event == EVENT_PIPELINE_UPDATED:
+            return (data.get("pipeline") or {}).get("id")
+        return self.current_pipeline_id or self._last_pipeline_id
 
     def _accepted(self, lineup: Lineup) -> Lineup:
         """``lineup``, or the default one when this engine can not run it."""
@@ -234,9 +342,14 @@ class PipelineOrchestrator:
         missing = [s.id for s in lineup.seats if not s.builtin and s.id not in agents]
         if missing:
             raise ValueError(f"no agent for the custom seat(s) {missing}")
+        pid = lineup.pipeline_id
         if self.engine == "langgraph":
             # Compile first: a lineup whose graph can not be built leaves everything as it was.
-            self._graph_runner.use_lineup(lineup)
+            # The runner's own lineup is the default line's; another line's graph is only cached.
+            if pid == self.default_pipeline_id:
+                self._graph_runner.use_lineup(lineup)
+            else:
+                self._graph_runner.compiled(lineup)
         # Built-in agents may be replaced too (a rebuilt agent after an LLM change, plan D21).
         for station in STATIONS:
             if station in agents:
@@ -245,12 +358,13 @@ class PipelineOrchestrator:
             del self._agents[key]
         self.extra_agents = {k: v for k, v in agents.items() if k not in STATIONS}
         self._agents.update(self.extra_agents)
-        self.lineup = lineup
-        self._set_execution_modes(lineup)
+        self._lines[pid] = lineup
+        if pid == self.default_pipeline_id:
+            # Each task sets the modes of its own line again when it starts (plan 10.2a E-a).
+            self._set_execution_modes(lineup)
         idle = {"status": "idle", "task_id": None, "task_title": None}
-        self.station_states = {
-            seat.id: self.station_states.get(seat.id, dict(idle)) for seat in lineup.seats
-        }
+        before = self._stations.get(pid, {})
+        self._stations[pid] = {seat.id: before.get(seat.id, dict(idle)) for seat in lineup.seats}
 
     def _set_execution_modes(self, lineup: Lineup) -> None:
         """Tell each agent which prompt note fits this lineup (execution-station plan E6).
@@ -260,13 +374,15 @@ class PipelineOrchestrator:
         ``None``: the text-only note, exactly as before the execution station.
         """
 
-        run_agent = next((self._agents.get(s.id) for s in lineup.seats if s.kind == "run"), None)
-        settings = getattr(run_agent, "settings", None)
-        template = (getattr(settings, "template", None) or "custom") if run_agent is not None else None
+        templates: dict[str, str] = {}
+        for seat in lineup.seats:
+            if seat.kind == "run" and (run_agent := self._agents.get(seat.id)) is not None:
+                settings = getattr(run_agent, "settings", None)
+                templates[seat.id] = getattr(settings, "template", None) or "custom"
         for seat in lineup.seats:
             agent = self._agents.get(seat.id)
             if agent is not None and hasattr(agent, "llm_client"):
-                agent.execution_mode = execution_mode_for(lineup, seat.id, template)
+                agent.execution_mode = execution_mode_for(lineup, seat.id, templates)
 
     def adopt_lineup(self, lineup: Lineup, agents: Mapping[str, BaseAgent]) -> None:
         """Start from ``lineup`` (restored at startup): no events, nothing written to the repository.
@@ -281,9 +397,142 @@ class PipelineOrchestrator:
             raise InvalidLineup(errors)
         self._set_lineup(self._accepted(lineup), dict(agents))
 
+    def adopt_lines(
+        self,
+        lineups: Sequence[Lineup],
+        agents: Mapping[str, BaseAgent],
+        *,
+        routes: Mapping[str, dict | None] | None = None,
+    ) -> None:
+        """Start from every line of the project (restored at startup), the default one first.
+
+        Like :meth:`adopt_lineup`: no events, nothing written. Raises ``InvalidLineup`` /
+        ``ValueError`` for a line that can not run; then nothing changes. The legacy engine runs
+        the default line only.
+        """
+
+        lineups = list(lineups)
+        if not lineups:
+            raise ValueError("a project has at least one line")
+        for lineup in lineups:
+            errors = lineup_errors(lineup)
+            if errors:
+                raise InvalidLineup(errors)
+        if self.engine != "langgraph" and len(lineups) > 1:
+            logger.warning("The legacy engine runs one line; ignoring lines %s of project %s",
+                           [l.pipeline_id for l in lineups[1:]], self.project_id)
+            lineups = lineups[:1]
+        saved = (self.default_pipeline_id, dict(self._lines), dict(self._stations), dict(self._agents),
+                 dict(self.extra_agents))
+        self.default_pipeline_id = lineups[0].pipeline_id
+        self._lines = {}
+        try:
+            for lineup in lineups:
+                self._set_lineup(self._accepted(lineup), dict(agents))
+        except Exception:
+            self.default_pipeline_id, self._lines, self._stations, self._agents, self.extra_agents = saved
+            if self.engine == "langgraph":
+                self._graph_runner.use_lineup(self.lineup)
+            raise
+        self._stations = {pid: states for pid, states in self._stations.items() if pid in self._lines}
+        self.set_routes(routes or {})
+
+    def route_of(self, pipeline_id: str) -> dict | None:
+        return self._routes.get(pipeline_id)
+
+    def set_route(self, pipeline_id: str, route: dict | None) -> None:
+        if pipeline_id not in self._lines:
+            raise KeyError(pipeline_id)
+        self._routes[pipeline_id] = route
+
+    def _own_line_meta(self, pipeline_id: str) -> dict | None:
+        if len(self._lines) < 2:
+            return None
+        return {"route": self._routes.get(pipeline_id), "is_default": pipeline_id == self.default_pipeline_id}
+
+    def _pipeline_payload(self, pipeline_id: str, name: str, seats: Sequence[str]) -> dict:
+        """The ``pipeline`` of ``pipeline:updated``. With several lines it also carries the line's
+        ``route`` and ``is_default`` (Task 43b); a project with one line sends it exactly as before."""
+
+        payload = {"id": pipeline_id, "name": name, "seats": list(seats)}
+        meta = self.line_meta(pipeline_id) if self.line_meta is not None else self._own_line_meta(pipeline_id)
+        if meta:
+            payload.update(meta)
+        return payload
+
+    async def announce_line(self, pipeline_id: str, name: str, roster: Sequence[dict] | None = None) -> None:
+        """``pipeline:updated`` for a line whose name or rule changed (its seats did not)."""
+
+        await self._emit_live(EVENT_PIPELINE_UPDATED, {
+            "pipeline": self._pipeline_payload(pipeline_id, name, self._lines[pipeline_id].ids),
+            "agents": [dict(view) for view in (roster if roster is not None else self._fallback_roster())],
+        })
+
+    def busy_lines(self) -> dict[str, str]:
+        """Line id -> the task that keeps it busy (in flight, or waiting at its gate, also one restored
+        after a restart and not resumed yet)."""
+
+        return {pid: task_id for task_id, pid in self._task_lines.items()}
+
+    async def add_line(
+        self,
+        lineup: Lineup,
+        agents: Mapping[str, BaseAgent],
+        *,
+        name: str,
+        route: dict | None = None,
+        roster: Sequence[dict] | None = None,
+    ) -> None:
+        """A new (never default) line, usable at once: a task in flight is not affected (plan 10.1).
+
+        Only agents not known yet are taken from ``agents``; the running instances stay. Raises
+        ``InvalidLineup`` / ``ValueError`` (an existing id, the legacy engine, a missing agent); then
+        nothing changes. Live event: ``pipeline:updated`` for the new line.
+        """
+
+        if self.engine != "langgraph":
+            raise ValueError("the legacy engine runs one line")
+        if lineup.pipeline_id in self._lines:
+            raise ValueError(f"line {lineup.pipeline_id!r} already exists")
+        errors = lineup_errors(lineup)
+        if errors:
+            raise InvalidLineup(errors)
+        known = {**{k: v for k, v in self._agents.items() if k not in STATIONS},
+                 **{k: v for k, v in agents.items() if k not in self._agents}}
+        self._set_lineup(lineup, known)
+        self._routes[lineup.pipeline_id] = route
+        await self._emit_live(EVENT_PIPELINE_UPDATED, {
+            "pipeline": self._pipeline_payload(lineup.pipeline_id, name, lineup.ids),
+            "agents": [dict(view) for view in (roster if roster is not None else self._fallback_roster())],
+        })
+
+    async def remove_line(self, pipeline_id: str) -> None:
+        """Take a line away (plan 10.1). Not the default one, nor one a task is busy on
+        (``ValueError``). Its pending tasks go to the default line when they start (with a warning).
+        Live event: ``pipeline:removed``.
+        """
+
+        if pipeline_id not in self._lines:
+            raise KeyError(pipeline_id)
+        if pipeline_id == self.default_pipeline_id:
+            raise ValueError("the default line can not be removed")
+        if pipeline_id in self.busy_lines():
+            raise ValueError(f"task {self.busy_lines()[pipeline_id]} runs on line {pipeline_id!r}")
+        del self._lines[pipeline_id]
+        self._stations.pop(pipeline_id, None)
+        self._routes.pop(pipeline_id, None)
+        self._pending_lineups.pop(pipeline_id, None)
+        await self._emit_live(EVENT_PIPELINE_REMOVED, {"pipeline_id": pipeline_id})
+
     @property
     def pending_lineup(self) -> Lineup | None:
-        return None if self._pending_lineup is None else self._pending_lineup[0]
+        """The default line's seats waiting for the running task to end."""
+
+        return self.pending_lineup_of(self.default_pipeline_id)
+
+    def pending_lineup_of(self, pipeline_id: str) -> Lineup | None:
+        pending = self._pending_lineups.get(pipeline_id)
+        return None if pending is None else pending[0]
 
     async def request_lineup(
         self,
@@ -316,6 +565,8 @@ class PipelineOrchestrator:
             # Refused before anything changes: no new lineup, no pending one, no events.
             raise InvalidLineup(errors)
         lineup = self._accepted(lineup)
+        if lineup.pipeline_id not in self._lines:
+            raise ValueError(f"no line {lineup.pipeline_id!r} in project {self.project_id}")
         agents = dict(self.extra_agents if agents is None else agents)
         missing = [s.id for s in lineup.seats if not s.builtin and s.id not in agents]
         if missing:
@@ -327,7 +578,9 @@ class PipelineOrchestrator:
         if busy_with is None:
             await self._apply_lineup(lineup, agents, roster)
             return "now"
-        self._pending_lineup = (lineup, agents, roster)
+        # Newest last: a replaced change moves to the back, so the agents it carries win (below).
+        self._pending_lineups.pop(lineup.pipeline_id, None)
+        self._pending_lineups[lineup.pipeline_id] = (lineup, agents, roster)
         if self._lineup_repo is not None:
             await self._lineup_repo.set_pending_seats(self.project_id, lineup.pipeline_id, lineup.ids)
         await self._emit_live(
@@ -346,14 +599,15 @@ class PipelineOrchestrator:
     async def _apply_lineup(
         self, lineup: Lineup, agents: dict[str, BaseAgent], roster: list[dict] | None = None
     ) -> None:
-        before = self.lineup
+        before = self._lines.get(lineup.pipeline_id, lineup)
         self._set_lineup(lineup, agents)
-        self._pending_lineup = None
+        self._pending_lineups.pop(lineup.pipeline_id, None)
         name = DEFAULT_PIPELINE_NAME
         if self._lineup_repo is not None:
             stored = await self._lineup_repo.get_pipeline(self.project_id, lineup.pipeline_id)
             if stored is None:
-                stored = PipelineRecord(lineup.pipeline_id, DEFAULT_PIPELINE_NAME, True, lineup.ids)
+                stored = PipelineRecord(lineup.pipeline_id, DEFAULT_PIPELINE_NAME,
+                                        lineup.pipeline_id == self.default_pipeline_id, lineup.ids)
             name = stored.name
             await self._lineup_repo.save_pipeline(
                 self.project_id, replace(stored, seats=lineup.ids, pending_seats=None)
@@ -377,8 +631,9 @@ class PipelineOrchestrator:
             seat = getattr(agent, "seat", None)
             if isinstance(seat, Seat):
                 seats[agent_id] = seat
-        for seat in self.lineup.seats:
-            seats.setdefault(seat.id, seat)
+        for lineup in self._lines.values():
+            for seat in lineup.seats:
+                seats.setdefault(seat.id, seat)
         views = []
         for seat in seats.values():
             client = getattr(self._agents.get(seat.id), "llm_client", None)
@@ -417,14 +672,22 @@ class PipelineOrchestrator:
         await self._emit_live(
             EVENT_PIPELINE_UPDATED,
             {
-                "pipeline": {"id": after.pipeline_id, "name": name, "seats": list(after.ids)},
+                "pipeline": self._pipeline_payload(after.pipeline_id, name, after.ids),
                 "agents": [dict(view) for view in views],
             },
         )
 
     async def _apply_pending_lineup(self) -> None:
-        if self._pending_lineup is not None:
-            await self._apply_lineup(*self._pending_lineup)
+        # Every line shares one set of agent instances, and applying a line replaces them with the
+        # agents its request carried. With several lines waiting, each request may have been made
+        # with a different roster (an agent added in between): apply every line with all of them
+        # together, a newer request's instance winning, so no line loses an agent it seats.
+        pending = list(self._pending_lineups.values())
+        merged: dict[str, BaseAgent] = {}
+        for _, agents, _ in pending:
+            merged.update(agents)
+        for lineup, _, roster in pending:
+            await self._apply_lineup(lineup, dict(merged), roster)
 
     # -- enqueueing -----------------------------------------------------------
 
@@ -451,7 +714,14 @@ class PipelineOrchestrator:
 
         item = (PRIORITY_ORDER[task.priority], next(self._seq), task)
         loop = self._loop
-        if loop is not None and loop.is_running():
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        # From another thread (the watcher, a sync endpoint) the put has to go through the loop; on
+        # the loop itself it happens now, so the task is in the queue before anything else runs
+        # (a line removed right after still finds it and hands it on: QA gate H, F1).
+        if loop is not None and loop.is_running() and current is not loop:
             loop.call_soon_threadsafe(self._queue.put_nowait, item)
         else:
             self._queue.put_nowait(item)
@@ -462,6 +732,28 @@ class PipelineOrchestrator:
             task.priority.value,
             self.project_id,
         )
+
+    @asynccontextmanager
+    async def holding_queue(self):
+        """No queued task starts inside this block (the running one goes on)."""
+
+        async with self._take_lock:
+            yield
+
+    def has_begun(self, task_id: str) -> bool:
+        """Whether the worker has taken ``task_id``: running, or about to."""
+
+        return task_id in self._running or (self.taken is not None and self.taken.id == task_id)
+
+    def drop_queued(self, task_id: str) -> None:
+        """Forget ``task_id`` in the queue: a later task with the same id is another task."""
+
+        items = [self._queue.get_nowait() for _ in range(self._queue.qsize())]
+        for item in items:
+            if item[2].id != task_id:
+                self._queue.put_nowait(item)
+        for _ in items:
+            self._queue.task_done()
 
     @property
     def queue_size(self) -> int:
@@ -480,6 +772,14 @@ class PipelineOrchestrator:
         if self.engine != "langgraph":
             raise ValueError("the legacy engine has no graph, so it can not use a checkpointer")
         self._graph_runner.use_checkpointer(checkpointer)
+
+    @property
+    def _budget_paused(self) -> bool:
+        return self.budget_guard.paused
+
+    @_budget_paused.setter
+    def _budget_paused(self, value: bool) -> None:
+        self.budget_guard.paused = value
 
     def is_budget_paused(self) -> bool:
         """Whether enqueueing is currently paused due to a budget ceiling.
@@ -604,9 +904,11 @@ class PipelineOrchestrator:
                 await self._resume_restored(self._resume_first.pop(0))
                 continue
             _, _, task = await self._queue.get()
+            self.taken = task
             try:
                 if self._task_repo is not None:
-                    refreshed = await self._refresh_from_store(task)
+                    async with self._take_lock:
+                        refreshed = await self._refresh_from_store(task)
                     if refreshed is None:
                         continue  # the finally below still marks the queue item done
                     task = refreshed
@@ -622,13 +924,14 @@ class PipelineOrchestrator:
                 await self._fail_task(task, "internal pipeline error")
                 await self._apply_pending_after_task()
             finally:
+                self.taken = None
                 self._queue.task_done()
 
     async def _resume_restored(self, task: Task) -> None:
-        """Run a task restored at its gate to the end (same error isolation as the queue)."""
+        """Run a task restored after a restart to the end (same error isolation as the queue)."""
 
         try:
-            await self.process_task(task)  # the graph sees the waiting gate and resumes it
+            await self.process_task(task)  # the graph goes on from the task's checkpoint
         except asyncio.CancelledError:
             raise
         except Exception:  # Requirement 6.5: one bad task never kills the loop.
@@ -651,12 +954,44 @@ class PipelineOrchestrator:
 
         if self.engine != "langgraph":
             return False
-        station = await self._graph_runner.restore_gate(task)
+        # The line the task was running on is kept in its checkpoint (plan 10.1); a line that is
+        # gone can not resume it.
+        lineup = await self._graph_runner.gate_line(task, self._lines, self.default_pipeline_id)
+        if lineup is None:
+            return False
+        other = None if lineup.pipeline_id == self.default_pipeline_id else lineup
+        station = await self._graph_runner.restore_gate(task, other)
         if station is None:
             return False
+        self._task_lines[task.id] = lineup.pipeline_id
         self._gate_register(task, station)
         self._resume_first.append(task)
         return True
+
+    async def restore_interrupted(self, task: Task, since: datetime | None = None) -> tuple[str, bool] | None:
+        """Restart recovery (plan section 12, phase 2b): pick up ``task`` at the station it was in.
+
+        ``task`` is stored as ``in_progress``. If its checkpoint says a station comes next, the
+        outputs it had are put back on it and the worker runs it before anything in the queue, from
+        that station on. Returns the station and whether it has to run again (``False``: its answer
+        was already stored, only the step's checkpoint was missing), or ``None`` when there is
+        nothing to go on from; the caller then fails the task. ``since`` is when the task's open run
+        started: an older checkpoint belongs to another run.
+        """
+
+        if self.engine != "langgraph":
+            return None
+        lineup = await self._graph_runner.gate_line(task, self._lines, self.default_pipeline_id)
+        if lineup is None:
+            return None
+        other = None if lineup.pipeline_id == self.default_pipeline_id else lineup
+        found = await self._graph_runner.restore_seat(task, other, since)
+        if found is None:
+            return None
+        self._task_lines[task.id] = lineup.pipeline_id
+        self._resuming.add(task.id)
+        self._resume_first.append(task)
+        return found
 
     async def _refresh_from_store(self, task: Task) -> Task | None:
         """DB mode: re-read a queued task just before it starts (plan D24).
@@ -687,20 +1022,43 @@ class PipelineOrchestrator:
         Exposed publicly so tests can drive a single task without the queue.
         """
 
+        if self._run_lock is None:
+            return await self._process_task(task)
+        async with self._run_lock:
+            return await self._process_task(task)
+
+    async def _process_task(self, task: Task) -> Task:
+
         # A lineup change that waited for the previous task is applied before this one starts,
-        # except for a task resumed at its gate after a restart: its checkpoint belongs to the
-        # graph it started on.
-        if task.id not in self._gate_events:
+        # except for a task resumed after a restart (at its gate or in a station): its checkpoint
+        # belongs to the graph it started on.
+        if task.id not in self._gate_events and task.id not in self._resuming:
             await self._apply_pending_lineup()
+        pid = self._task_lines.get(task.id)
+        if pid not in self._lines:
+            pid, warning = self.line_for(task)
+            if warning:
+                logger.warning("Task %s of project %s: %s", task.id, self.project_id, warning)
+        self._task_lines[task.id] = pid
+        self.current_pipeline_id = self._last_pipeline_id = pid
         self.in_flight_task_id = task.id
         self._running.add(task.id)
         try:
             if self.engine == "langgraph":
-                result = await self._graph_runner.run(task)
+                # The default line runs on the runner's own lineup; another line on its own graph.
+                other = None if pid == self.default_pipeline_id else self._lines[pid]
+                # The prompt notes of this task's line (plan 10.2a E-a): an agent seated on two
+                # lines is told about the execution station only on the line that has one.
+                self._set_execution_modes(other or self._graph_runner.lineup)
+                result = await (self._graph_runner.run(task) if other is None
+                                else self._graph_runner.run(task, other))
             else:
                 result = await self._process_task_legacy(task)
         finally:
             self._running.discard(task.id)
+            self._resuming.discard(task.id)
+            self._task_lines.pop(task.id, None)
+            self.current_pipeline_id = None
             if self.in_flight_task_id == task.id:
                 self.in_flight_task_id = None
         # task:completed / task:failed is out: a change that waited for this task applies now,
@@ -717,7 +1075,7 @@ class PipelineOrchestrator:
         logged and the change stays pending; the next ``process_task`` start tries again.
         """
 
-        if self._pending_lineup is None or self.in_flight_task_id is not None or self._resume_first:
+        if not self._pending_lineups or self.in_flight_task_id is not None or self._resume_first:
             return
         try:
             await self._apply_pending_lineup()
@@ -847,9 +1205,13 @@ class PipelineOrchestrator:
         return await self._complete_task(task, deliverables)
 
     async def _run_station(
-        self, station: str, task: Task, context: dict | None
+        self, station: str, task: Task, context: dict | None, *, on_token=None
     ) -> AgentResult:
-        """Run one agent station in a thread and report its state transitions."""
+        """Run one agent station in a thread and report its state transitions.
+
+        ``on_token`` (plan D15) is handed to ``agent.run`` only when given, so an agent (or a test
+        double) without the parameter is called exactly as before.
+        """
 
         agent = self._agents[station]
         self._set_station(station, "working", task)
@@ -863,9 +1225,10 @@ class PipelineOrchestrator:
         )
 
         # Agent.run is synchronous (blocking LLM I/O): run it off-loop.
-        result = await asyncio.to_thread(
-            agent.run, task, context, self.project_path
-        )
+        if on_token is None:
+            result = await asyncio.to_thread(agent.run, task, context, self.project_path)
+        else:
+            result = await asyncio.to_thread(agent.run, task, context, self.project_path, on_token=on_token)
 
         self._set_station(station, "idle", None)
         await self._emit(
@@ -928,12 +1291,9 @@ class PipelineOrchestrator:
         spam identical alerts (task 16).
         """
 
-        if self._usage_tracker is None or self._budget_paused:
+        status = self.budget_guard.trip(self._usage_tracker, self.project_id)
+        if status is None:  # not crossed, or another line of the project already paused it
             return
-        status = self._usage_tracker.budget_status(self.project_id)
-        if not status.exceeded:
-            return
-        self._budget_paused = True
         logger.warning(
             "Budget ceiling crossed for project %s: %s",
             self.project_id,
@@ -949,26 +1309,39 @@ class PipelineOrchestrator:
             },
         )
 
+    async def deliverable_base(self, task: Task) -> int | None:
+        """DB mode: the sequence number the files of ``task``'s new run follow on from (Task 52).
+
+        ``None`` in file mode, which keeps numbering from what is on disk at each write.
+        """
+
+        if self._task_repo is None or not self._write_deliverables:
+            return None
+        try:
+            return await asyncio.to_thread(last_sequence, self.project_path, task.id)
+        except OSError:  # deliverables never break the pipeline: number them the old way
+            logger.exception("Can not read the deliverables of task %s (project %s)", task.id, self.project_id)
+            return None
+
     async def _persist_deliverable(
-        self, task: Task, station: str, content: str | None, name_suffix: str = ""
+        self, task: Task, station: str, content: str | None, name_suffix: str = "", *, sequence: int | None = None
     ) -> list[str]:
         """Write a station's output to disk and return the project-relative paths.
 
         File I/O is run off-loop. Persisting deliverables must never break the
-        pipeline, so any failure is logged and treated as "no files written".
+        pipeline, so any failure is logged and treated as "no files written". With ``sequence`` the
+        file names are fixed, so a station that runs again replaces its own files (Task 52).
         """
 
         if not self._write_deliverables or content is None:
             return []
         agent = self._agents[station]
         try:
-            paths = await asyncio.to_thread(
-                write_deliverable,
-                self.project_path,
-                task.id,
-                agent.name + name_suffix,
-                content,
-            )
+            args = (self.project_path, task.id, agent.name + name_suffix, content)
+            if sequence is None:
+                paths = await asyncio.to_thread(write_deliverable, *args)
+            else:
+                paths = await asyncio.to_thread(write_deliverable_at, *args, sequence)
         except OSError:  # pragma: no cover - defensive I/O guard
             logger.exception(
                 "Failed to write deliverable for task %s at station %s (project %s)",
@@ -1159,7 +1532,9 @@ class PipelineOrchestrator:
     # -- helpers -----------------------------------------------------------------
 
     def _set_station(self, station: str, status: str, task: Task | None) -> None:
-        self.station_states[station] = {
+        pid = (self._task_lines.get(task.id) if task is not None else None) or self.current_pipeline_id
+        states = self._stations.setdefault(pid or self.default_pipeline_id, {})
+        states[station] = {
             "status": status,
             "task_id": task.id if task is not None else None,
             "task_title": task.title if task is not None else None,

@@ -59,7 +59,7 @@ def create_app(
         token_path or os.environ.get("RUNNER_TOKEN_FILE", DEFAULT_TOKEN_FILE))
     app.state.docker_factory = docker_client_factory or _default_docker_client
     app.state.image_allowlist = image_allowlist if image_allowlist is not None else _env_allowlist()
-    app.state.max_workspaces = max_workspaces or int(os.environ.get("RUNNER_MAX_WORKSPACES", "2"))
+    app.state.max_workspaces = max_workspaces or int(os.environ.get("RUNNER_MAX_WORKSPACES", "3"))
     app.state.queue_timeout_s = queue_timeout_s or float(os.environ.get("RUNNER_QUEUE_TIMEOUT_S", "900"))
 
     # Every route (including /health) requires the shared token.

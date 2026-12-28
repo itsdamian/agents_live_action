@@ -34,3 +34,10 @@
 .dirty::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 
 .rowErr { flex: 0 0 100%; margin: 0; font-size: var(--fs-sm); color: var(--bad); }
+
+/* "設定對象": which settings the form below edits. */
+.target { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md); }
+.target > p { margin: 0; }
+.follow { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: center; font-size: var(--fs-sm); font-weight: 600; }
+.follow > p { margin: 0; }
+.follow[data-follows="own"] > p { color: var(--accent); }

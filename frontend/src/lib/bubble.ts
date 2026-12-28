@@ -15,16 +15,20 @@ export const STATUS_TEXT = {
 /** Status line of an execution seat while one of its commands runs. */
 export const EXEC_STATUS_TEXT = "沙盒執行中";
 
+/** The same seat while no command runs yet (準備沙盒…, 等待 runner 啟動…). */
+export const EXEC_PREPARING_TEXT = "準備執行中";
+
 export const PENDING_EXIT_TEXT = "這張做完就離開";
 
 export function statusText(view: DeskView): string {
   if (view.desk.pendingExit && view.desk.state !== "leaving") return PENDING_EXIT_TEXT;
-  if (view.desk.state === "working" && view.desk.phase === "exec") return EXEC_STATUS_TEXT;
+  if (view.desk.state === "working" && view.desk.phase === "exec")
+    return view.desk.text?.startsWith("執行 ") ? EXEC_STATUS_TEXT : EXEC_PREPARING_TEXT;
   return STATUS_TEXT[view.desk.state];
 }
 
 export function bubbleText(view: DeskView): string {
-  const name = view.agent?.display_name ?? view.id;
+  const name = view.agent?.display_name ?? view.seat;
   const duty = view.agent?.duty ?? "";
   switch (view.desk.state) {
     case "hello":

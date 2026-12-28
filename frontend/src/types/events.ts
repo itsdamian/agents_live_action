@@ -33,6 +33,8 @@ export interface TaskSummary {
 export interface TaskRecord extends TaskSummary {
   description: string;
   approval: Approval;
+  /** The line the task asked for (Task 43); absent when chosen by the lines' rules. */
+  pipeline_id?: string;
   max_reworks: number;
   created_at: string;
   updated_at: string;
@@ -84,15 +86,29 @@ export interface AgentView {
   effective_llm: EffectiveLlm;
 }
 
+/** A line's rule (plan 10.1): every key given has to match. */
+export interface PipelineRoute {
+  title_regex?: string;
+  priority_in?: Priority[];
+}
+
 export interface PipelineView {
   id: string;
   name: string;
   seats: string[];
   pending_seats: string[] | null;
+  /** Several lines (Task 43); absent in recordings from before them (the first line is the default). */
+  is_default?: boolean;
+  route?: PipelineRoute | null;
+  /** Snapshot only (Task 42): this line's stations, keyed by seat id. */
+  stations?: Record<string, StationSnapshot>;
 }
 
-/** `{id, name, seats}` as carried by `pipeline:updated`. */
-export type PipelineCore = Pick<PipelineView, "id" | "name" | "seats">;
+/**
+ * `{id, name, seats}` as carried by `pipeline:updated`; with several lines also the line's `route`
+ * and `is_default` (Task 43b; a project with one line sends neither).
+ */
+export type PipelineCore = Pick<PipelineView, "id" | "name" | "seats"> & Pick<PipelineView, "is_default" | "route">;
 
 export type DevOpsLevel = "info" | "warning" | "critical";
 
@@ -199,6 +215,14 @@ export interface Snapshot {
 export interface TaskCreatedData {
   task: TaskSummary;
   queue_size: number;
+}
+
+export interface TaskCancelledData {
+  task_id: string;
+  /** The task with its earlier result when only a rerun was called off; null when it is gone. */
+  task: TaskSummary | null;
+  queue_size: number;
+  history_counts: HistoryCounts;
 }
 
 export interface StationWorkingData {
@@ -310,6 +334,8 @@ export interface AgentTokenData {
   text: string;
   final: boolean;
   truncated: boolean;
+  /** Drop what this attempt streamed so far (a server-side fallback, Task 29); absent in older data. */
+  reset?: boolean;
 }
 
 export interface AgentJoinedData {
@@ -335,6 +361,10 @@ export interface PipelinePendingData {
   task_id: string;
 }
 
+export interface PipelineRemovedData {
+  pipeline_id: string;
+}
+
 export interface LlmUpdatedData {
   project_llm: LlmChoice;
   agents: AgentView[];
@@ -344,6 +374,7 @@ export interface LlmUpdatedData {
 export interface EventDataMap {
   snapshot: Snapshot;
   "task:created": TaskCreatedData;
+  "task:cancelled": TaskCancelledData;
   "station:update": StationUpdateData;
   "task:completed": TaskCompletedData;
   "task:failed": TaskFailedData;
@@ -359,6 +390,7 @@ export interface EventDataMap {
   "agent:left": AgentLeftData;
   "pipeline:updated": PipelineUpdatedData;
   "pipeline:pending": PipelinePendingData;
+  "pipeline:removed": PipelineRemovedData;
   "llm:updated": LlmUpdatedData;
 }
 
@@ -367,6 +399,7 @@ export type EventName = keyof EventDataMap;
 export const EVENT_NAMES: readonly EventName[] = [
   "snapshot",
   "task:created",
+  "task:cancelled",
   "station:update",
   "task:completed",
   "task:failed",
@@ -382,6 +415,7 @@ export const EVENT_NAMES: readonly EventName[] = [
   "agent:left",
   "pipeline:updated",
   "pipeline:pending",
+  "pipeline:removed",
   "llm:updated",
 ];
 

@@ -149,6 +149,15 @@ describe("live mode", () => {
     expect(FakeSocket.all.at(-1)!.url).toMatch(/\/ws\/alpha$/);
   });
 
+  it("a server without any project says so instead of staying on 連線中", async () => {
+    render(<FactoryProvider search="" fetch={vi.fn(async () => jsonResponse({ projects: [] }))} createSocket={(url) => new FakeSocket(url)}><App /></FactoryProvider>);
+    expect(screen.getByTestId("connection")).toHaveTextContent("連線中…");
+    await flush();
+    expect(screen.getByTestId("connection")).toHaveTextContent("還沒有專案");
+    expect(screen.getByText(/按上面的「匯入專案」帶一個進來/)).toBeInTheDocument();
+    expect(FakeSocket.all).toHaveLength(0);
+  });
+
   it("reports a project-list failure as a connection error", async () => {
     const failing = vi.fn(async () => new Response(JSON.stringify({ detail: "boom" }), { status: 500, statusText: "Err", headers: { "Content-Type": "application/json" } }));
     render(
@@ -177,7 +186,54 @@ describe("live mode", () => {
       sock.fire("message", { data: JSON.stringify({ event: "agent:token", data: { task_id: "t1", station: "swe", attempt: 1, seq: 1, text: "Hi", final: false, truncated: false } }) });
     });
     expect(screen.getByTestId("gate").textContent).toBe("1");
-    expect(live.get("swe")).toBe("Hi");
+    expect(live.tokens("swe")?.text).toBe("Hi");
+ 
+    // A token of another line goes to that floor's desk (plan 10.2a E-e), not the default floor's.
+    act(() => {
+      sock.fire("message", { data: JSON.stringify({ event: "agent:token", pipeline_id: "bugs", data: { task_id: "t2", station: "swe", attempt: 1, seq: 1, text: "Yo", final: false, truncated: false } }) });
+    });
+    expect(live.tokens("bugs/swe")?.text).toBe("Yo");
+    expect(live.tokens("swe")?.text).toBe("Hi");
+  });
+
+  // QA gate E F2: the provider's station:update → startTokens / interruptTokens wiring.
+  it("station:update working starts a visit, error marks it 中斷 even before the last tokens", async () => {
+    const live = createLiveText();
+    render(
+      <FactoryProvider search="?project=alpha" fetch={fetchProjects} createSocket={(u) => new FakeSocket(u)} liveText={live}>
+        <p />
+      </FactoryProvider>,
+    );
+    await flush();
+    const sock = FakeSocket.all[0]!;
+    const send = (frame: unknown) => sock.fire("message", { data: JSON.stringify(frame) });
+    const task = { id: "t1", title: "x", priority: "high", status: "in_progress", rework_count: 0 };
+    const token = (seq: number, text: string, final = false) =>
+      ({ event: "agent:token", data: { task_id: "t1", station: "swe", attempt: 1, seq, text, final, truncated: false } });
+    const update = (status: string, rework = 0) => ({
+      event: "station:update",
+      data: {
+        station: "swe", status, task: { ...task, rework_count: rework },
+        ...(status === "error" ? { success: false, error: "refusal", execution_time: 1.2 } : {}),
+      },
+    });
+
+    // The first visit: its text, then the failure, then the seat's final (the backend's real order).
+    act(() => {
+      send(update("working"));
+      send(token(1, "half"));
+      send(update("error"));
+      send(token(2, " more", true));
+    });
+    expect(live.tokens("swe")).toMatchObject({ text: "half more", interrupted: true });
+
+    // A rework: the same task visits again and its tokens restart at attempt 1, seq 1. Without
+    // startTokens they would be dropped as stale.
+    act(() => {
+      send(update("working", 1));
+      send(token(1, "second try"));
+    });
+    expect(live.tokens("swe")).toMatchObject({ text: "second try", interrupted: false });
   });
 
   it("closes the socket on unmount", async () => {

@@ -22,6 +22,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from core.stores import (
     ExecutionRecord,
+    ImportRecord,
+    ProposalRecord,
+    UNFINISHED_PROPOSAL,
     AGENT_UPDATABLE_FIELDS,
     AgentRecord,
     MigratedTask,
@@ -31,13 +34,16 @@ from core.stores import (
     TaskMeta,
     UsageTotals,
     agent_sort_key,
+    highest_task_number,
     priority_rank,
 )
 from core.usage_tracker import UsageRecord
 from db.models import (
     AgentRow,
+    ImportRow,
     PipelineRow,
     Project,
+    StaffingProposalRow,
     TaskRow,
     TaskRun,
     TaskRunExecution,
@@ -61,6 +67,7 @@ def _task_from_row(row: TaskRow) -> Task:
         approval=Approval(row.approval),
         rework_count=row.rework_count,
         max_reworks=row.max_reworks,
+        pipeline_id=row.pipeline_id,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -90,6 +97,7 @@ class PgTaskRepository:
                 priority=Priority(task.priority).value,
                 status=Status(task.status).value,
                 approval=Approval(task.approval).value,
+                pipeline_id=task.pipeline_id,
                 rework_count=task.rework_count,
                 max_reworks=task.max_reworks,
                 source=source,
@@ -154,6 +162,7 @@ class PgTaskRepository:
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
         title = title.strip()
         if not title:
@@ -170,12 +179,14 @@ class PgTaskRepository:
                     {"p": project_id},
                 )
             ).scalar_one()
+            highest = max(highest, highest_task_number(await self._cancelled(session, project_id)))
             task = Task(
                 id=f"task-{highest + 1:03d}",
                 title=title,
                 description=description.strip() or title,
                 priority=Priority(priority),
                 approval=Approval(approval),
+                pipeline_id=pipeline_id,
                 status=Status.PENDING,
                 created_at=now,
                 updated_at=now,
@@ -189,6 +200,7 @@ class PgTaskRepository:
                     priority=task.priority.value,
                     status=task.status.value,
                     approval=task.approval.value,
+                    pipeline_id=task.pipeline_id,
                     rework_count=0,
                     max_reworks=task.max_reworks,
                     source="api",
@@ -242,6 +254,39 @@ class PgTaskRepository:
             },
             TaskRow.status == Status.PENDING.value,  # only while still in the to-do tray
         )
+
+    async def cancel_pending(
+        self, project_id: str, task_id: str, *, back_to: Status | None = None, rework_count: int = 0
+    ) -> bool:
+        still_pending = TaskRow.status == Status.PENDING.value
+        if back_to is not None:
+            values = {"status": Status(back_to).value, "rework_count": rework_count, "updated_at": self._clock()}
+            return await self._update(project_id, task_id, values, still_pending)
+        stmt = (
+            delete(TaskRow)
+            .where(TaskRow.project_id == project_id, TaskRow.id == task_id, still_pending)
+            .returning(TaskRow.source_hash)
+        )
+        async with self._sessions.begin() as session:  # one transaction: gone and remembered, or neither
+            await _lock(session, f"tasks:{project_id}")
+            removed = (await session.execute(stmt)).first()
+            if removed is None:
+                return False
+            project = await session.get(Project, project_id, with_for_update=True)
+            if project is not None:
+                settings = dict(project.settings or {})
+                cancelled = dict(settings.get("cancelled_tasks", {}))
+                cancelled[task_id] = sorted({*cancelled.get(task_id, []), *filter(None, [removed.source_hash])})
+                project.settings = {**settings, "cancelled_tasks": cancelled}
+            return True
+
+    async def _cancelled(self, session, project_id: str) -> dict[str, list[str]]:
+        project = await session.get(Project, project_id)
+        return {} if project is None else (project.settings or {}).get("cancelled_tasks", {})
+
+    async def is_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        async with self._sessions() as session:
+            return source_hash in (await self._cancelled(session, project_id)).get(task_id, [])
 
 
 class PgUsageRepository:
@@ -546,6 +591,11 @@ class PgProjectRepository:
             row.settings = {**(row.settings or {}), "execution": deepcopy(execution)}
             return True
 
+    async def set_source(self, project_id: str, source: dict) -> bool:
+        stmt = update(Project).where(Project.id == project_id).values(source=source)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
     async def create_from_migration(
         self, project_id: str, *, settings: dict, tasks: Sequence[MigratedTask]
     ) -> bool:
@@ -569,7 +619,7 @@ class PgProjectRepository:
                             project_id=project_id, id=task.id, title=task.title,
                             description=task.description, priority=Priority(task.priority).value,
                             status=Status(task.status).value, approval=Approval(task.approval).value,
-                            rework_count=task.rework_count, max_reworks=task.max_reworks,
+                            pipeline_id=task.pipeline_id, rework_count=task.rework_count, max_reworks=task.max_reworks,
                             source=item.source, source_hash=item.source_hash,
                             created_at=task.created_at, updated_at=task.updated_at,
                         )
@@ -605,14 +655,14 @@ def _agent_from_row(row: AgentRow) -> AgentRecord:
     return AgentRecord(
         id=row.id, builtin=row.builtin, kind=row.kind, display_name=row.display_name, duty=row.duty,
         look=row.look, system_prompt=row.system_prompt, llm=deepcopy(row.llm), max_retries=row.max_retries,
-        created_at=row.created_at, updated_at=row.updated_at,
+        execution=deepcopy(row.execution), created_at=row.created_at, updated_at=row.updated_at,
     )
 
 
 def _pipeline_from_row(row: PipelineRow) -> PipelineRecord:
     pending = None if row.pending_seats is None else tuple(row.pending_seats)
     return PipelineRecord(id=row.id, name=row.name, is_default=row.is_default, seats=tuple(row.seats),
-                          pending_seats=pending, updated_at=row.updated_at)
+                          pending_seats=pending, route=deepcopy(row.route), updated_at=row.updated_at)
 
 
 class PgLineupRepository:
@@ -646,6 +696,7 @@ class PgLineupRepository:
             system_prompt=record.system_prompt, max_retries=record.max_retries,
             # SQL NULL (not the JSON value null) means "follow the project default".
             llm=null() if record.llm is None else deepcopy(record.llm),
+            execution=null() if record.execution is None else deepcopy(record.execution),
             created_at=record.created_at or now, updated_at=now,
         )
 
@@ -664,8 +715,9 @@ class PgLineupRepository:
         if unknown:
             raise ValueError(f"agent fields can not be updated: {sorted(unknown)}")
         values = {k: deepcopy(v) for k, v in fields.items()}
-        if "llm" in values and values["llm"] is None:
-            values["llm"] = null()  # SQL NULL, not the JSON value null
+        for key in ("llm", "execution"):
+            if key in values and values[key] is None:
+                values[key] = null()  # SQL NULL, not the JSON value null
         stmt = (
             update(AgentRow)
             .where(AgentRow.project_id == project_id, AgentRow.id == agent_id)
@@ -697,17 +749,25 @@ class PgLineupRepository:
     def _pipeline_values(self, project_id: str, record: PipelineRecord, now: datetime) -> dict:
         pending = None if record.pending_seats is None else list(record.pending_seats)
         return dict(project_id=project_id, id=record.id, name=record.name, is_default=record.is_default,
-                    seats=list(record.seats), pending_seats=pending, route=None, updated_at=now)
+                    seats=list(record.seats), pending_seats=pending,
+                    route=None if record.route is None else deepcopy(record.route), updated_at=now)
 
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         values = self._pipeline_values(project_id, record, self._clock())
         stmt = pg_insert(PipelineRow).values(**values)
         stmt = stmt.on_conflict_do_update(
             index_elements=["project_id", "id"],
-            set_={k: stmt.excluded[k] for k in ("name", "is_default", "seats", "pending_seats", "updated_at")},
+            set_={k: stmt.excluded[k] for k in ("name", "is_default", "seats", "pending_seats", "route", "updated_at")},
         )
         async with self._sessions.begin() as session:
             await session.execute(stmt)
+
+    async def delete_pipeline(self, project_id: str, pipeline_id: str) -> bool:
+        stmt = (delete(PipelineRow)
+                .where(PipelineRow.project_id == project_id, PipelineRow.id == pipeline_id)
+                .returning(PipelineRow.id))
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).first() is not None
 
     async def set_pending_seats(self, project_id: str, pipeline_id: str, seats) -> bool:
         stmt = (
@@ -779,3 +839,79 @@ class PgLineupRepository:
                 project = await self._project_for_update(session, project_id)
                 if project is not None:
                     project.settings = {**(project.settings or {}), "llm": deepcopy(project_llm)}
+
+
+class PgImportRepository:
+    def __init__(self, sessions: async_sessionmaker) -> None:
+        self._sessions = sessions
+
+    async def create(self, record: ImportRecord) -> None:
+        async with self._sessions.begin() as session:
+            session.add(ImportRow(
+                id=record.id, project_id=record.project_id, source=record.source, status=record.status,
+                # null(): a plain None would be stored as the JSON value null
+                stats=null() if record.stats is None else record.stats, error=record.error,
+                created_at=record.created_at, finished_at=record.finished_at))
+
+    async def get(self, import_id: str) -> ImportRecord | None:
+        async with self._sessions() as session:
+            row = await session.get(ImportRow, import_id)
+            return None if row is None else ImportRecord(
+                id=row.id, project_id=row.project_id, source=row.source, status=row.status, stats=row.stats,
+                error=row.error, created_at=row.created_at, finished_at=row.finished_at)
+
+    async def update(self, import_id: str, *, status: str, stats: dict | None = None,
+                     error: str | None = None, finished_at: datetime | None = None) -> bool:
+        stmt = update(ImportRow).where(ImportRow.id == import_id).values(
+            status=status, stats=null() if stats is None else stats, error=error, finished_at=finished_at)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
+    async def fail_unfinished(self, error: str, finished_at: datetime) -> int:
+        stmt = (update(ImportRow).where(ImportRow.status.in_(("queued", "copying")))
+                .values(status="failed", error=error, finished_at=finished_at))
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount
+
+
+def _proposal_from_row(row: StaffingProposalRow | None) -> ProposalRecord | None:
+    return None if row is None else ProposalRecord(
+        id=row.id, project_id=row.project_id, status=row.status, created_at=row.created_at, proposal=row.proposal,
+        errors=row.errors, fallback=row.fallback, decided_at=row.decided_at)
+
+
+class PgProposalRepository:
+    def __init__(self, sessions: async_sessionmaker) -> None:
+        self._sessions = sessions
+
+    async def create(self, record: ProposalRecord) -> bool:
+        stmt = (
+            pg_insert(StaffingProposalRow)
+            .values(id=record.id, project_id=record.project_id, status=record.status, created_at=record.created_at,
+                    proposal=null() if record.proposal is None else record.proposal, errors=record.errors,
+                    fallback=record.fallback, decided_at=record.decided_at)
+            # The partial unique index decides, so two requests at once can not both get through.
+            .on_conflict_do_nothing(index_elements=["project_id"],
+                                    index_where=StaffingProposalRow.status.in_(UNFINISHED_PROPOSAL))
+            .returning(StaffingProposalRow.id)
+        )
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).first() is not None
+
+    async def get(self, proposal_id: str) -> ProposalRecord | None:
+        async with self._sessions() as session:
+            return _proposal_from_row(await session.get(StaffingProposalRow, proposal_id))
+
+    async def get_open(self, project_id: str) -> ProposalRecord | None:
+        stmt = select(StaffingProposalRow).where(
+            StaffingProposalRow.project_id == project_id, StaffingProposalRow.status.in_(UNFINISHED_PROPOSAL))
+        async with self._sessions() as session:
+            return _proposal_from_row((await session.execute(stmt)).scalar_one_or_none())
+
+    async def update(self, proposal_id: str, *, status: str, proposal: dict | None, errors: list[dict],
+                     fallback: bool, decided_at: datetime | None = None) -> bool:
+        stmt = update(StaffingProposalRow).where(StaffingProposalRow.id == proposal_id).values(
+            status=status, proposal=null() if proposal is None else proposal, errors=errors, fallback=fallback,
+            decided_at=decided_at)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0

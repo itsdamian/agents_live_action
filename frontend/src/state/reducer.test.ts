@@ -198,7 +198,7 @@ describe("approval gate", () => {
   it("awaiting_approval puts the gate desk in waiting and registers the gate", () => {
     const s = gated();
     expect(station(s, "qa")).toMatchObject({ state: "waiting", taskId: "t1" });
-    expect(s.awaiting["t1"]).toEqual({ taskId: "t1", title: "加登入頁", station: "qa", approval: "after_qa" });
+    expect(s.awaiting["t1"]).toEqual({ taskId: "t1", title: "加登入頁", pipelineId: "main", station: "qa", approval: "after_qa" });
     expect(s.tasks["t1"]!.status).toBe("awaiting_approval");
   });
 

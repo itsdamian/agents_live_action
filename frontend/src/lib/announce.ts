@@ -3,6 +3,7 @@
 // someone arriving or leaving. Routine "working" changes stay silent.
 
 import type { DeskState } from "../state/deskMachine";
+import { seatOf } from "../state/deskKey";
 import type { FactoryState } from "../state/reducer";
 
 export interface AnnounceSnapshot {
@@ -20,7 +21,7 @@ export function announceSnapshot(state: FactoryState): AnnounceSnapshot {
 /** Sentences for what changed between two snapshots (empty when nothing worth saying). */
 export function announcements(prev: AnnounceSnapshot, next: AnnounceSnapshot, state: FactoryState): string[] {
   const out: string[] = [];
-  const name = (id: string) => state.agents[id]?.display_name ?? id;
+  const name = (id: string) => state.agents[seatOf(id)]?.display_name ?? seatOf(id);
   for (const [id, now] of Object.entries(next.desks)) {
     const before = prev.desks[id];
     if (before === now) continue;

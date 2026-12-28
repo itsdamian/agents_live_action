@@ -106,7 +106,7 @@ def test_the_next_task_start_applies_a_change_still_pending(tmp_path):
 
     task = make_task()
     orch, repo, timeline = _world(tmp_path, task)
-    orch._pending_lineup = (DEFAULT_LINEUP, {}, None)  # e.g. a task-end apply that could not run
+    orch._pending_lineups["main"] = (DEFAULT_LINEUP, {}, None)  # e.g. a task-end apply that could not run
 
     asyncio.run(orch.process_task(task))
 

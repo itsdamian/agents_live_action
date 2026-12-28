@@ -24,6 +24,9 @@ projects/logs/
 # Deliverables written by runs (compose bind-mounts projects/)
 projects/*/deliverables/
 
+# Local code waiting to be imported (IMPORT_ROOT default)
+/imports/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

@@ -15,6 +15,7 @@ same id, content changed  DB task still ``pending`` -> update title, description
                           approval, max_reworks and the hash; started or finished -> ignore
                           (log). The ``status`` in the file is always ignored.
 removed from the file     nothing happens (the importer never deletes)
+cancelled in the UI       not imported again, until its content in the file changes
 id used by two sources    the first writer wins; the other is logged and skipped
 id repeated in one file   the first entry wins; the later ones are logged and skipped
 ========================  =================================================================
@@ -72,6 +73,7 @@ class ImportResult:
     ignored_started: list[str] = field(default_factory=list)  # changed in the file, but already begun
     conflicts: list[str] = field(default_factory=list)  # id owned by another source
     skipped_checked: list[str] = field(default_factory=list)  # new ids checked off in TODO.md
+    skipped_cancelled: list[str] = field(default_factory=list)  # cancelled before they ran
 
 
 class TaskImporter:
@@ -111,6 +113,10 @@ class TaskImporter:
             result.skipped_checked.append(task.id)
             return
         digest = compute_source_hash(task)
+        if (await self._repo.is_cancelled(self._project_id, task.id, digest)
+                and await self._repo.get(self._project_id, task.id) is None):
+            result.skipped_cancelled.append(task.id)
+            return
         # The status written in the file is never trusted, not even for a new id: a new task
         # always starts pending (it can not be in_progress or at a gate without a worker on it).
         task = task.model_copy(update={"status": Status.PENDING})

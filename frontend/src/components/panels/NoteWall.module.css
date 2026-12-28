@@ -27,6 +27,7 @@
 .card[data-tone="bad"] { background: var(--bad); color: var(--accent-ink); }
 .card[data-tone="ok"] { background: var(--paper); }
 .card:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.cancel { margin-top: 8px; }
 .head { display: flex; justify-content: space-between; gap: var(--sp-2); align-items: baseline; }
 .title { font-family: var(--font-display); font-size: var(--fs-md); line-height: 1.35; overflow-wrap: anywhere; }
 .status { font-size: var(--fs-xs); font-weight: 700; flex: none; padding: 1px 8px; border-radius: var(--r-pill); background: rgba(255, 255, 255, .55); }

@@ -12,6 +12,7 @@ import io
 import posixpath
 import re
 import tarfile
+import logging
 import threading
 import time
 import uuid
@@ -33,6 +34,9 @@ MAX_EXEC_TIMEOUT_S = 1200
 MAX_OUTPUT_BYTES = 1024 * 1024         # per command (plan E7)
 HEAD_BYTES = 64 * 1024                 # kept from the start of the output
 MIN_OUTPUT_BYTES = 1024
+logger = logging.getLogger(__name__)
+
+MAX_OWNER_CHARS = 300
 TTL_GRACE_S = 3                        # slot is freed this long after the container's own ttl
 
 
@@ -186,7 +190,7 @@ def validate_env(env: Any) -> dict[str, str]:
 
 class SandboxManager:
     def __init__(self, client: Any, allowlist: list[str], runtime: str | None = None,
-                 max_workspaces: int = 2, queue_timeout_s: float = 900) -> None:
+                 max_workspaces: int = 3, queue_timeout_s: float = 900) -> None:
         self.client = client
         self.allowlist = list(allowlist)
         self.runtime = runtime or None
@@ -196,11 +200,15 @@ class SandboxManager:
         # delete, on a timed-out kill, or (as a safety net) shortly after its ttl.
         self._slots = threading.BoundedSemaphore(max(1, max_workspaces))
         self._held: dict[str, threading.Timer] = {}
+        self._owners: dict[str, str] = {}  # owner -> its latest workspace
+        self._asking: dict[str, object] = {}  # owner -> its latest ``create`` still under way
 
     def release(self, ws_id: str) -> None:
         """Give a workspace's slot back. Idempotent."""
         with self._lock:
             timer = self._held.pop(ws_id, None)
+            for owner in [o for o, held in self._owners.items() if held == ws_id]:
+                del self._owners[owner]
         if timer is not None:
             timer.cancel()
             self._slots.release()
@@ -231,7 +239,10 @@ class SandboxManager:
             raise DockerUnavailable(str(e)) from e
 
     # -- API ---------------------------------------------------------------
-    def create(self, image: str, env: Any, ttl_s: Any, files_tar: bytes) -> str:
+    def create(self, image: str, env: Any, ttl_s: Any, files_tar: bytes, owner: Any = None) -> str:
+        """Start a workspace. ``owner`` names whoever needs one workspace at a time: what it still has
+        is removed first (its backend was killed and started again), so it can not block its own place."""
+
         import docker
         import docker.errors as de
 
@@ -240,16 +251,50 @@ class SandboxManager:
         env = validate_env(env)
         if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or not (MIN_TTL_S <= ttl_s <= MAX_TTL_S):
             raise BadRequest(f"ttl_s must be an integer in [{MIN_TTL_S}, {MAX_TTL_S}]")
+        if owner is not None and not (isinstance(owner, str) and 0 < len(owner) <= MAX_OWNER_CHARS):
+            raise BadRequest(f"owner must be a string of 1 to {MAX_OWNER_CHARS} characters")
         archive = repack_tar(files_tar)
+        if owner is None:
+            return self._create(image, env, ttl_s, archive)
+        # An earlier ``create`` of this owner may still wait for a place or an image, with nobody left
+        # to use what it makes: the latest one wins, the others give up.
+        mine = object()
+        with self._lock:
+            left_behind = self._owners.get(owner)
+            self._asking[owner] = mine
+        try:
+            if left_behind is not None:
+                try:
+                    self.delete(left_behind)
+                except Exception:  # noqa: BLE001 - its place is free either way, and its TTL ends it
+                    logger.warning("Could not remove left-behind workspace %s", left_behind, exc_info=True)
+            return self._create(image, env, ttl_s, archive, owner, mine)
+        finally:
+            with self._lock:
+                if self._asking.get(owner) is mine:
+                    del self._asking[owner]
+
+    def _create(self, image: str, env: dict[str, str], ttl_s: int, archive: bytes,
+                owner: str | None = None, mine: object | None = None) -> str:
         if not self._slots.acquire(timeout=self.queue_timeout_s):
             raise Busy("too many running workspaces; timed out waiting for a free slot")
         ok = False
         try:
+            if owner is not None and self._asking.get(owner) is not mine:
+                raise Busy("replaced by a newer request of the same owner")
             ws_id = self._create_locked_slot(image, env, ttl_s, archive)
             ok = True
         finally:
             if not ok:
                 self._slots.release()
+        if owner is not None:
+            with self._lock:
+                replaced = self._asking.get(owner) is not mine
+                if not replaced and ws_id in self._held:
+                    self._owners[owner] = ws_id
+            if replaced:
+                self.delete(ws_id)
+                raise Busy("replaced by a newer request of the same owner")
         return ws_id
 
     def _create_locked_slot(self, image: str, env: dict[str, str], ttl_s: int, archive: bytes) -> str:

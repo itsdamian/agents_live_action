@@ -24,6 +24,7 @@ import { connectSocket, type WebSocketFactory } from "../net/socket";
 import { readUrlParams, withProject } from "../lib/urlParams";
 import type { ProjectInfo } from "../types/api";
 import type { ServerEvent } from "../types/events";
+import { defaultLineId, deskKey } from "./deskKey";
 import { createLiveText, type LiveTextStore } from "./liveText";
 import { factoryReducer, initialState, type FactoryAction, type FactoryState } from "./reducer";
 
@@ -34,7 +35,11 @@ export interface FactoryEnv {
   /** The project being watched (null while it is still being resolved). */
   projectId: string | null;
   projects: ProjectInfo[];
+  /** The server answered and has no project at all (as opposed to: still loading). */
+  noProjects: boolean;
   selectProject(id: string): void;
+  /** Load the project list again (after an import). Never rejects: the old list stays. */
+  refreshProjects(): Promise<void>;
   api: Api;
   liveText: LiveTextStore;
   /** Present in replay mode: lets the UI fake server reactions (e.g. the approval gate). */
@@ -79,6 +84,7 @@ export function FactoryProvider({
   const mode: DataMode = params.replay ? "replay" : "live";
   const [projectId, setProjectId] = useState<string | null>(params.project);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [listed, setListed] = useState(false);
   const [replay, setReplay] = useState<ReplayHandle | null>(null);
   const [state, dispatch] = useReducer(factoryReducer, projectId, initialState);
 
@@ -88,6 +94,9 @@ export function FactoryProvider({
   const liveText = useMemo(() => liveTextProp ?? createLiveText(), [liveTextProp]);
   const clockRef = useRef(clock);
   clockRef.current = clock;
+  // The lines as of the last render: a token of another line goes to that floor's desk (plan 10.2a E-e).
+  const pipelinesRef = useRef(state.pipelines);
+  pipelinesRef.current = state.pipelines;
 
   // Project list, and the first project when none was named.
   useEffect(() => {
@@ -98,6 +107,7 @@ export function FactoryProvider({
       .then((res) => {
         if (cancelled) return;
         setProjects(res.projects);
+        setListed(true);
         setProjectId((current) => current ?? res.projects[0]?.id ?? null);
       })
       .catch((err: unknown) => {
@@ -117,8 +127,15 @@ export function FactoryProvider({
     liveText.clearAll();
 
     const handle = (ev: ServerEvent) => {
-      if (ev.event === "agent:token") liveText.applyToken(ev.data);
-      else if (ev.event === "snapshot") liveText.clearAll();
+      if (ev.event === "agent:token") {
+        const key = deskKey(ev.pipeline_id, ev.data.station, defaultLineId(pipelinesRef.current));
+        liveText.applyToken({ ...ev.data, station: key });
+      } else if (ev.event === "station:update") {
+        // A new visit drops the desk's old token text; a failed one keeps it, marked 中斷 (F13).
+        const key = deskKey(ev.pipeline_id, ev.data.station, defaultLineId(pipelinesRef.current));
+        if (ev.data.status === "working") liveText.startTokens(key, ev.data.task.id);
+        else if (ev.data.status === "error") liveText.interruptTokens(key, ev.data.task.id);
+      } else if (ev.event === "snapshot") liveText.clearTokens();
       dispatch({ ...ev, now: clockRef.current() });
     };
 
@@ -165,18 +182,28 @@ export function FactoryProvider({
     setProjectId(id);
   }, []);
 
+  const refreshProjects = useCallback(async () => {
+    try {
+      setProjects((await api.projects()).projects);
+    } catch {
+      // The list is a convenience here; the next page load has it.
+    }
+  }, [api]);
+
   const env = useMemo<FactoryEnv>(
     () => ({
       mode,
       projectId: mode === "live" ? projectId : state.projectId,
       projects,
+      noProjects: mode === "live" && listed && projectId === null,
       selectProject,
+      refreshProjects,
       api,
       liveText,
       replay,
       clock: () => clockRef.current(),
     }),
-    [mode, projectId, state.projectId, projects, selectProject, api, liveText, replay],
+    [mode, projectId, state.projectId, projects, listed, selectProject, refreshProjects, api, liveText, replay],
   );
 
   return (
@@ -205,7 +232,9 @@ export function StaticFactoryProvider({
       mode: "live",
       projectId: state.projectId,
       projects: [],
+      noProjects: false,
       selectProject: () => {},
+      refreshProjects: () => Promise.resolve(),
       api: createApi(() => Promise.reject(new Error("no network in StaticFactoryProvider"))),
       liveText: createLiveText(),
       replay: null,

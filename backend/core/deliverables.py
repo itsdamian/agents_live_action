@@ -30,6 +30,7 @@ explicit ``project_path`` and paths are never hardcoded (steering
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -205,16 +206,74 @@ def write_deliverable(
     return written
 
 
+def last_sequence(project_path: str | Path, task_id: str) -> int:
+    """The highest ``NN`` a task's deliverables have on disk, 0 when there are none."""
+
+    return _next_sequence(_deliverables_dir(project_path, task_id)) - 1
+
+
+def sequence_of(path: str | Path) -> int:
+    """The ``NN`` of a deliverable's file name, 0 when it has none."""
+
+    match = _SEQ_PREFIX_RE.match(Path(path).name)
+    return int(match.group(1)) if match else 0
+
+
+def write_deliverable_at(
+    project_path: str | Path,
+    task_id: str,
+    agent_name: str,
+    content: str,
+    sequence: int,
+) -> list[Path]:
+    """Like :func:`write_deliverable`, but the caller fixes the sequence number, so writing twice is
+    idempotent (live-action-hud plan section 12, phase 2b; Task 52).
+
+    The caller derives ``sequence`` from what identifies this pass of the station: the number the
+    run started from and the files the run has delivered so far. A station that runs again after a
+    restart gets the same number and replaces its own files. The new files are written aside and
+    moved into place, so a failed write leaves the earlier answer as it was; then what only the
+    earlier answer had is removed (it may have had more code blocks, or other languages).
+    """
+
+    task_dir = _deliverables_dir(project_path, task_id)
+    task_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"{sequence:02d}_{agent_name}"
+    files = [(f"{prefix}.md", content or "")]
+    if _is_swe_agent(agent_name):
+        files += [(f"{prefix}_{index}{extension_for_language(language)}", code)
+                  for index, (language, code) in enumerate(extract_code_blocks(content), start=1)]
+    aside = [(task_dir / f".{name}.tmp", task_dir / name) for name, _ in files]
+    try:
+        for (temp, _), (_, text) in zip(aside, files, strict=True):
+            temp.write_text(text, encoding="utf-8")
+        for temp, final in aside:
+            os.replace(temp, final)
+    finally:
+        for temp, _ in aside:
+            temp.unlink(missing_ok=True)
+    written = [final for _, final in aside]
+    # Its older files, and temporary ones of a write the process did not survive.
+    own = re.compile(rf"{re.escape(prefix)}(_\d+)?\.[^.]+|\.{re.escape(prefix)}(_\d+)?\.[^.]+\.tmp")
+    for entry in task_dir.iterdir():
+        if entry.is_file() and own.fullmatch(entry.name) and entry not in written:
+            entry.unlink()
+    logger.info("Wrote %d deliverable file(s) for task %s (%s) under %s",
+                len(written), task_id, agent_name, task_dir)
+    return written
+
+
 def list_deliverables(project_path: str | Path, task_id: str) -> list[Path]:
     """Return the deliverable files for a task, sorted by name (sequence order).
 
-    Returns an empty list when the task has no deliverables directory yet.
+    Returns an empty list when the task has no deliverables directory yet. Hidden files are left out:
+    ``write_deliverable_at`` writes ``.<name>.tmp`` first, which is gone a moment later.
     """
 
     task_dir = _deliverables_dir(project_path, task_id)
     if not task_dir.is_dir():
         return []
-    return sorted((p for p in task_dir.iterdir() if p.is_file()), key=lambda p: p.name)
+    return sorted((p for p in task_dir.iterdir() if not p.name.startswith(".") and p.is_file()), key=lambda p: p.name)
 
 
 # Deliverable markdown filename -> the task field its content populates. The

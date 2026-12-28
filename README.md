@@ -70,6 +70,8 @@ docker compose down
 **Mock 節奏**：Mock 每站本來約 10 ms 就回答，畫面會像跳站。`MOCK_STEP_DELAY_MS` 讓每次 Mock 呼叫（內建三站、自訂 agent、
 重做都算）回答前先等這麼多毫秒；`docker compose` 預設 `1500`（便條約每 1.5 秒移一站），直接跑後端時預設 `0`。
 設 `MOCK_STEP_DELAY_MS=0` 關掉；不是非負整數時視為 `0` 並記一筆警告。等待不會卡住伺服器，真實 LLM 也不受影響。
+**即時文字**（階段 2）：`LIVE_TOKENS=true` 時 agent 一邊產生回答一邊顯示在桌上（`agent:token`）；`docker compose` 預設開、直接跑後端時預設關。真實 LLM 費用不變（同一個請求，只是邊收邊讀）。
+串流時（階段 2）Mock 的回答每 8 個字一塊，`MOCK_STREAM_CHUNK_DELAY_MS` 是兩塊之間的等待（`docker compose` 預設 `10`，畫面看得到逐段出字；直接跑後端時預設 `0`），規則同上。
 
 要接上真實模型，複製環境變數範本、填入 `ANTHROPIC_API_KEY` 後重啟，再到畫面上選模型（見下一節）：
 
@@ -177,6 +179,12 @@ docker compose -f docker-compose.yml -f compose.runner.yml up --build
 
 沒有 runner（`RUNNER_MODE=off`，預設）時，「執行」選項是停用的並說明原因，也無法啟用執行站。
 
+**每個執行 agent 可以有自己的設定**（例如一位跑 Go、一位跑 Java）：「執行環境」上方的「設定對象」選專案預設或某個
+執行 agent。專案預設＝總開關＋大家沿用的預設值；執行 agent 沒自訂時標「跟預設」，改了再儲存就變「自訂」，
+按「回到跟專案預設」可以還原。一條線可以坐兩個執行 agent（例如 SWE → Go 執行 → Java 執行 → QA）：依座位順序各跑
+各的，任何一個沒過就退回 SWE，QA 會收到每一站的報告。API 是 `GET／PUT /api/projects/{p}/agents/{id}/execution`
+（body 為 `null` 時回到跟預設）。
+
 **不會自動偵測專案語言**：範本、映像檔都由你選。沙盒裡放的是**專案資料夾的副本，再疊上 SWE 這次輸出的檔案**
 （同路徑以 SWE 的為準），所以專案原有的程式碼、`go.mod`、`pom.xml` 都在；排除的有 `.env*`、`.git/`、`agents/`、
 `deliverables/`、`logs/`、`node_modules/`、符號連結，整體上限 20 MB（可用「執行環境」的排除清單再排除）。副本只存在記憶體與沙盒裡，不會寫回專案資料夾。
@@ -185,7 +193,7 @@ docker compose -f docker-compose.yml -f compose.runner.yml up --build
 
 runner 是整個專案裡**唯一**掛載 `/var/run/docker.sock` 的服務，能操作它的人就等於控制宿主機的 Docker。
 所以它刻意做得很小：沒有 LLM 程式碼、不讀 `.env`、不對外開埠、只在自己的網路（只有 backend 一起加入）、每個
-呼叫都要帶共用密鑰（首次啟動時隨機產生，放在 volume）。backend 或 runner 重啟時：進行中的任務依既有規則標為失敗（`interrupted by restart`），沒被刪除的沙盒會在存活時間（總逾時＋上述 TTL）到期後自己消失，不需要手動清理；runner 掛掉時，執行站以 `error` 結束、不退回 SWE。沙盒的參數寫死在 runner 裡，不能由專案或 agent 改：
+呼叫都要帶共用密鑰（首次啟動時隨機產生，放在 volume）。backend 重啟時，正停在執行站的任務會開一個新沙盒、從第一個指令重跑這一站（前面的站不重做），同一座位留下的舊沙盒會先刪掉；整組服務一起重啟時最多等 runner 60 秒。其他沒被刪除的沙盒會在存活時間（總逾時＋上述 TTL）到期後自己消失，不需要手動清理；runner 掛掉時，執行站以 `error` 結束、不退回 SWE。沙盒的參數寫死在 runner 裡，不能由專案或 agent 改：
 無網路、非 root（uid 65534）、唯讀根目錄（只有工作區與 `/tmp` 可寫，`/tmp` 可執行但上限 256 MB）、丟掉所有
 capabilities、`no-new-privileges`、記憶體 1 GB、程序數 256、工作區 20 MB；映像檔必須在允許清單內（字串完全相符）。
 **只在自己的機器使用，不要把服務暴露在公開網路。** 這是對 live-action-hud 規格「匯入的程式碼不會被執行」的
@@ -222,7 +230,7 @@ FORCE_MOCK=true RUNNER_MODE=fake FAKE_RUNNER_FAIL_FIRST=1 MOCK_RUN_FAIL_FIRST=1 
 | `RUNNER_MODE` | `off` | `off`、`remote`（連 runner 服務；`compose.runner.yml` 已設好）、`fake` |
 | `RUNNER_URL`、`RUNNER_TOKEN_FILE` | 由 compose 設定 | `remote` 時 backend 連線的位址與密鑰檔 |
 | `RUNNER_IMAGE_ALLOWLIST` | 空 | 在內建映像檔之外額外允許的映像檔（逗號分隔） |
-| `RUNNER_MAX_WORKSPACES` | `2` | runner 同時存在的沙盒數上限 |
+| `RUNNER_MAX_WORKSPACES` | `3` | runner 同時存在的沙盒數上限（＝一個專案最多 3 條線，三線同時進執行站不必排隊；滿了的請求排隊等候，最多 `RUNNER_QUEUE_TIMEOUT_S`） |
 | `RUNNER_TTL_MARGIN_S` | `120` | backend 沒來得及刪除（當機、重啟）的沙盒，在總逾時之後再多活幾秒就自動消失；只有測試會調小 |
 | `FAKE_RUNNER_FAIL_FIRST`、`MOCK_RUN_FAIL_FIRST`、`MOCK_STEP_DELAY_MS` | 關／關／0 | 見上，只用於示範與測試 |
 
@@ -247,6 +255,27 @@ projects/
 找到的待辦任務會留在待辦匣，到任務詳情按「開始這張任務」才排入佇列（只適用 `TASK_STORE=db`，也就是 Docker 預設；
 在畫面上新增的任務一律立刻開始；重啟後仍未開始的任務會再次等待）。
 
+**取消還沒開始的任務**：在待辦匣的便條卡片或任務詳情按「取消任務」。從沒跑過的會移除；等著重跑的只取消這次重跑，回到上次的結果。
+`tasks.yaml` 裡的那一筆不會被改動，但也不會再匯入，除非你改了它的內容。已經開始的任務不能取消。API：`DELETE /api/projects/{p}/tasks/{tid}`（只適用 `TASK_STORE=db`）。
+
+### 匯入現有程式碼
+
+按畫面上的「匯入專案」，兩種來源：
+
+- **本機資料夾**：把程式碼放進 `imports/`（不進版控），或用 `IMPORT_ROOT=/路徑 docker compose up` 指到別的資料夾。容器只能讀，不能改。
+- **GitHub 公開 repo**：貼 `https://github.com/<擁有者>/<repo>`，可另填分支。不支援私有 repo。
+
+匯入是複製一份到 `projects/<id>/source/`，之後原本的資料夾改了也不會跟著變。`.env*`、`.git`、`node_modules`、建置結果、
+快取與所有 symlink 都不會匯入；上限 50 MB、5000 個檔案，超過 2 MB 的單一檔案會略過。匯入的內容裡即使有 `tasks.yaml`
+或 `TODO.md` 也不會被執行。需要資料庫模式（Docker 預設就是）。
+
+### 評估編制
+
+按「評估編制」（匯入完成的通知上也有），系統會看專案的檔案、設定檔與文件，建議這條線需要哪些同事和理由。你可以改名字、
+指示、模型、順序，增減座位，再按「接受」；接受之前什麼都不會變。專案已經有的 agent 會直接沿用；原本在線上但不在提案裡的同事會到板凳，不會被刪除。
+等你決定的提案會存在資料庫，重新啟動後還在。`FORCE_MOCK=true` 時用固定規則產生提案，不呼叫模型；用真的模型時最多呼叫 9 次，
+費用照常計入預算。
+
 ### tasks.yaml 格式
 
 ```yaml
@@ -267,6 +296,13 @@ tasks:
 - **資料庫模式**（`TASK_STORE=db`，`docker compose` 固定用這個）：PostgreSQL 是任務、歷史、花費、agent 編制的
   事實來源。`tasks.yaml`／`TODO.md` 只是新增任務的入口：新的 id 會匯入成 `pending`，檔案裡的 `status`
   一律忽略，狀態**不會**回寫到 `tasks.yaml`。
+
+**多條線**（資料庫模式、LangGraph 引擎）：一個專案可以有 1～3 條線，其中一條是預設線。目前畫面還沒有對應操作，
+要用 API：`POST /api/projects/{p}/pipelines` 新增（`{"name", "seats", "route"?}`），`PUT …/pipelines/{id}`
+改座位、名稱或規則，`DELETE …/pipelines/{id}` 刪除（預設線、有任務在上面的線不能刪）。任務走哪條線：建任務時
+指定 `pipeline` 就走那條；沒指定就由上往下找第一條規則符合的線，規則可以是 `title_regex`（標題比對，不分大小寫）
+或 `priority_in`（優先序清單）；都不符合走預設線。整個專案目前仍一次只跑一張任務。agent 的 YAML 匯出／匯入
+包含每一條線。
 - **檔案模式**（`TASK_STORE=file`，本機直接跑 `uvicorn` 時的預設）：`tasks.yaml` 就是事實來源，狀態更新會回寫進去。
 
 ## Pipeline 引擎
@@ -363,7 +399,7 @@ docker compose -p hud-live down -v
   - 原型原始檔：[`specs/live-action-hud/prototype/agent-live-stage.html`](specs/live-action-hud/prototype/agent-live-stage.html)
 - 動態編制：在畫面上新增、移除 agent，有任務在跑時等這張結束才套用
 - 模型選擇：專案預設＋個別 agent 的 Claude 模型，`FORCE_MOCK` 與缺少金鑰時改用 Mock 並在畫面上說明
-- PostgreSQL 是任務、歷史、花費、agent 編制的事實來源；核准閘門在重啟後可續跑（LangGraph Postgres checkpointer）
+- PostgreSQL 是任務、歷史、花費、agent 編制的事實來源；核准閘門在重啟後可續跑；做到一半的任務從被打斷的那一站接著跑，前面的站不重跑、那一站重新計費，歷史標「重啟後重做」（LangGraph Postgres checkpointer）。同一次執行最多接續 3 次，預算暫停時不接續，兩者都標失敗、可手動重跑；`AUTO_START_TASKS=false` 只管待辦任務，做到一半的仍會接續
 
 之後的階段（尚未開始）：LLM 輸出逐字串流、匯入專案並由 LLM 建議 agent 編制、多條 pipeline（序列與平行）、
 拆成 api／worker 兩個程序＋Redis。

@@ -3,7 +3,7 @@
 
 import type { AgentKind, AgentView } from "../types/events";
 
-export const LIMITS = { displayName: 14, duty: 24, prompt: 2000, customAgents: 16, seatsPerLine: 8 } as const;
+export const LIMITS = { displayName: 14, duty: 24, prompt: 2000, customAgents: 16, seatsPerLine: 8, pipelines: 3, pipelineName: 40, routeRegex: 200 } as const;
 
 export const RESERVED_IDS: readonly string[] = [
   "pm", "swe", "qa", "devops", "intake", "gate_enter", "gate_wait", "gate_exit", "rework", "done", "fail",

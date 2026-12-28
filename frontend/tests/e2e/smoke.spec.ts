@@ -58,7 +58,7 @@ const overflow = (page: Page) => page.evaluate(() => document.documentElement.sc
 
 test.describe("AC10 a: no horizontal scrollbar", () => {
   for (const [label, viewport] of VIEWPORTS) {
-    for (const replay of ["default-run", "crowded", "crowded-3x8", "gate", "recorded-mvp"]) {
+    for (const replay of ["default-run", "crowded", "crowded-3x8", "gate", "recorded-mvp", "recorded-parallel", "tokens"]) {
       test(`${replay} at ${label}`, async ({ page }) => {
         await page.setViewportSize(viewport);
         await open(page, replay);
@@ -69,7 +69,7 @@ test.describe("AC10 a: no horizontal scrollbar", () => {
     test(`panels stay inside the screen at ${label}`, async ({ page }) => {
       await page.setViewportSize(viewport);
       await open(page, "default-run");
-      for (const name of ["派一張任務", "新增 agent", "機房"]) {
+      for (const name of ["派一張任務", "新增 agent", "生產線", "機房"]) {
         await page.getByRole("button", { name: new RegExp(`^${name}`) }).click();
         expect(await overflow(page), name).toBeLessThanOrEqual(0);
         await closePanel(page);
@@ -343,6 +343,23 @@ async function deskBoxes(page: Page): Promise<Box[]> {
   );
 }
 
+function expectApartAndOnScreen(boxes: Box[], inner: number): void {
+  for (const b of boxes) {
+    expect(b.left, `${b.id} left`).toBeGreaterThanOrEqual(0);
+    expect(b.right, `${b.id} right`).toBeLessThanOrEqual(inner + 0.5);
+  }
+  const overlaps: string[] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i]!;
+      const b = boxes[j]!;
+      const apart = a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5;
+      if (!apart) overlaps.push(`${a.id} × ${b.id}`);
+    }
+  }
+  expect(overlaps).toEqual([]);
+}
+
 test.describe("AC10 d: desks never overlap and stay on screen", () => {
   const cases = [
     ["one line of 8", "crowded", 8],
@@ -354,23 +371,22 @@ test.describe("AC10 d: desks never overlap and stay on screen", () => {
         await page.setViewportSize(viewport);
         await open(page, replay);
         await page.waitForTimeout(300);
-        const boxes = await deskBoxes(page);
-        expect(boxes).toHaveLength(count);
-        const inner = viewport.width;
-        for (const b of boxes) {
-          expect(b.left, `${b.id} left`).toBeGreaterThanOrEqual(0);
-          expect(b.right, `${b.id} right`).toBeLessThanOrEqual(inner + 0.5);
-        }
-        const overlaps: string[] = [];
-        for (let i = 0; i < boxes.length; i++) {
-          for (let j = i + 1; j < boxes.length; j++) {
-            const a = boxes[i]!;
-            const b = boxes[j]!;
-            const apart = a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5;
-            if (!apart) overlaps.push(`${a.id} × ${b.id}`);
+        // On a phone several floors are tabs, one floor at a time (plan §11.5): measure each tab.
+        const tabs = page.getByRole("tab");
+        const floors = viewport === PHONE && count > 8 ? await tabs.count() : 1;
+        if (viewport === PHONE && count > 8) expect(floors).toBe(3);
+        let seen = 0;
+        for (let f = 0; f < floors; f++) {
+          if (floors > 1) {
+            await tabs.nth(f).click();
+            await expect(tabs.nth(f)).toHaveAttribute("aria-selected", "true");
+            await page.waitForTimeout(100);
           }
+          const boxes = await deskBoxes(page);
+          seen += boxes.length;
+          expectApartAndOnScreen(boxes, viewport.width);
         }
-        expect(overlaps).toEqual([]);
+        expect(seen).toBe(count);
       });
     }
   }

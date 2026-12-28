@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, vi } from "vitest";
@@ -124,4 +124,18 @@ describe("Sheet on a phone (≤ 640 px)", () => {
     await userEvent.keyboard("{Escape}");
     expect(document.body.style.overflow).toBe("auto");
   });
+});
+
+it("turning a phone keeps what was typed, and the focus", async () => {
+  window.innerWidth = 390;
+  render(<Harness />);
+  await userEvent.click(screen.getByRole("button", { name: "開啟面板" }));
+  await userEvent.type(screen.getByLabelText("名字"), "abc");
+  for (const [width, form] of [[844, "inline"], [390, "full"]] as const) {
+    act(() => { window.innerWidth = width; window.dispatchEvent(new Event("resize")); });
+    expect(document.querySelector("[data-sheet]")).toHaveAttribute("data-sheet", form);
+    expect(screen.getByLabelText("名字")).toHaveValue("abc");
+    expect(screen.getByLabelText("名字")).toHaveFocus();
+    expect(document.body.style.overflow).toBe(form === "full" ? "hidden" : "");
+  }
 });

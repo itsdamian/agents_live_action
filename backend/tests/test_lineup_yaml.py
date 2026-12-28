@@ -316,6 +316,7 @@ def test_the_good_import_is_good():
     (_with("pipelines.0.seats", ["qa", "pm"]), "第一席"),
     (_with("pipelines.0.default", False), "預設"),
     (_with("pipelines", []), "pipelines"),
+    (_with("pipelines.0.route", {"title_regex": "x"}), "預設線"),
 ])
 def test_bad_imports_are_refused_with_errors(text, fragment):
     with pytest.raises(LineupImportError) as excinfo:
@@ -343,3 +344,22 @@ def test_a_refused_import_writes_nothing(tmp_path):
         run(import_yaml("a", _with("pipelines.0.seats", ["pm", "ghost"]), lineup))
     assert [a.without_times() for a in run(lineup.list_agents("a"))] == before
     assert run(projects.get_settings("a")) == settings_before
+
+
+def test_a_route_goes_out_and_comes_back():
+    data = yaml.safe_load(yaml.safe_dump(GOOD_IMPORT, allow_unicode=True))
+    data["pipelines"].append({"id": "go-line", "name": "Go 線", "default": False, "seats": ["designer", "qa"],
+                              "route": {"title_regex": "go", "priority_in": ["high"]}})
+    plan = parse_import(yaml.safe_dump(data, allow_unicode=True), [])
+    assert {p.id: p.route for p in plan.pipelines} == {"main": None, "go-line": {"title_regex": "go", "priority_in": ["high"]}}
+    again = yaml.safe_load(export_yaml(plan.agents, plan.pipelines, "mock"))["pipelines"]
+    assert again[0] == {"id": "main", "name": "主線", "default": True, "seats": ["pm", "designer", "swe", "qa"]}
+    assert again[1]["route"] == {"title_regex": "go", "priority_in": ["high"]}
+
+
+def test_a_bad_route_on_another_line_is_refused():
+    data = yaml.safe_load(yaml.safe_dump(GOOD_IMPORT, allow_unicode=True))
+    data["pipelines"].append({"id": "go-line", "name": "Go 線", "seats": ["designer"], "route": {"title_regex": "("}})
+    with pytest.raises(LineupImportError) as excinfo:
+        parse_import(yaml.safe_dump(data, allow_unicode=True), [])
+    assert any(e["field"] == "pipelines[1].route.title_regex" for e in excinfo.value.errors), excinfo.value.errors

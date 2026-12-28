@@ -1,7 +1,9 @@
 // "派一張任務": title, description, priority and when the user wants to look at it (核准時機).
+// With several lines, also the line: by the lines' rules (shown as a preview) or one named (F16b).
 
 import { useId, useRef, useState, type FormEvent } from "react";
 import { APPROVAL_OPTIONS, PRIORITY_OPTIONS } from "../../lib/approval";
+import { previewLine } from "../../lib/lines";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
@@ -20,11 +22,16 @@ export function TaskForm() {
   const [description, setDescription] = useState("");
   const [priority, setPriority] = useState<Priority>("medium");
   const [approval, setApproval] = useState<Approval>("none");
+  /** "" = by the lines' rules. */
+  const [line, setLine] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const titleRef = useRef<HTMLInputElement>(null);
   const uid = useId();
   const project = env.projectId ?? state.projectId;
+  const many = state.pipelines.length > 1;
+  const chosen = many && state.pipelines.some((p) => p.id === line) ? line : "";
+  const autoName = state.pipelines.find((p) => p.id === previewLine(state.pipelines, title.trim(), priority))?.name;
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -50,7 +57,13 @@ export function TaskForm() {
         env.replay.emit({ event: "task:created", data: { task: created, queue_size: state.queueSize + 1 } });
       } else {
         if (!project) throw new ApiRequestError(0, "還沒有連上專案。");
-        const res = await env.api.createTask(project, { title: name, description: description.trim(), priority, approval });
+        const res = await env.api.createTask(project, {
+          title: name,
+          description: description.trim(),
+          priority,
+          approval,
+          ...(chosen ? { pipeline: chosen } : {}),
+        });
         created = res.task;
       }
       const id = created.id;
@@ -81,6 +94,20 @@ export function TaskForm() {
           ))}
         </select>
       </label>
+      {many && (
+        <div className={ui.field}>
+          <span>
+            <label htmlFor={`${uid}-line`}>生產線</label>
+          </span>
+          <select id={`${uid}-line`} className={ui.input} value={chosen} onChange={(e) => setLine(e.target.value)} aria-describedby={chosen ? undefined : `${uid}-auto`}>
+            <option value="">依規則自動選</option>
+            {state.pipelines.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+          {!chosen && autoName && <p id={`${uid}-auto`} className={ui.hint}>依目前的標題與優先序，會走「{autoName}」。</p>}
+        </div>
+      )}
       <fieldset className={ui.fieldset}>
         <legend className={ui.legend}>核准時機</legend>
         <div className={ui.radios}>

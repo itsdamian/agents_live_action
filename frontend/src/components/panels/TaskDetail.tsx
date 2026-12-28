@@ -6,13 +6,15 @@ import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } f
 import { approvalLabel, priorityLabel, STATUS_LABELS } from "../../lib/approval";
 import { commandLine, commandStatus, commandVerdict, durationText } from "../../lib/execution";
 import { formatBytes, formatCost, formatTime } from "../../lib/format";
+import { lineText } from "../../lib/lines";
 import { logAgentName, synthesizeFromHistory, synthesizeTaskDetail } from "../../lib/taskDetail";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
 import type { TaskDetailResponse, TaskRun } from "../../types/api";
-import type { AgentView } from "../../types/events";
+import type { AgentView, PipelineView } from "../../types/events";
 import { GateControls } from "../stage/GateControls";
+import { CancelTask } from "./CancelTask";
 import { useToasts } from "./Toasts";
 import styles from "./TaskDetail.module.css";
 
@@ -31,14 +33,18 @@ const STEP_KIND = { station: "站", rework: "重做", gate: "閘門" } as const;
 
 export interface TaskDetailProps {
   taskId: string;
+  /** The task was cancelled and no longer exists. */
+  onGone?: () => void;
 }
 
-export function TaskDetail({ taskId }: TaskDetailProps) {
+export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
   const env = useFactoryEnv();
   const state = useFactoryState();
   const [tab, setTab] = useState<TabId>("overview");
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [gone, setGone] = useState(false);
+  const seen = useRef(false); // it was there when the panel opened
   const [loading, setLoading] = useState(true);
   const toasts = useToasts();
   const [starting, setStarting] = useState(false);
@@ -58,18 +64,20 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
         setDetail(synthesizeTaskDetail(state, taskId) ?? synthesizeFromHistory(await env.api.replayHistory(), taskId));
       } else if (project) {
         setDetail(await env.api.taskDetail(project, taskId));
+        seen.current = true;
       }
     } catch (err) {
-      setError(err instanceof ApiRequestError ? err.detail : "載入失敗，請再試一次。");
+      if (err instanceof ApiRequestError && err.status === 404 && seen.current) setGone(true);
+      else setError(err instanceof ApiRequestError ? err.detail : "載入失敗，請再試一次。");
     } finally {
       setLoading(false);
     }
   }, [env.api, project, taskId, replay]);
 
-  // Load on open, and again whenever the task moves to another status.
+  // Load on open, and again whenever the task moves to another status or one is cancelled.
   useEffect(() => {
     void load();
-  }, [load, status]);
+  }, [load, status, state.cancelled]);
 
   /** `POST .../start`: a pending task that AUTO_START_TASKS=off kept in the to-do tray joins the queue. */
   async function start() {
@@ -122,7 +130,9 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
         ))}
       </div>
       <div role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`} className={styles.panel} tabIndex={0}>
-        {error ? (
+        {gone ? (
+          <p className={ui.hint} role="status">這張任務已經不在了，可能是被取消了。</p>
+        ) : error ? (
           <div role="alert">
             <p className={ui.err}>{error}</p>
             <button type="button" className={ui.btn} onClick={() => void load()}>重試</button>
@@ -133,7 +143,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
           <p className={ui.hint}>找不到這張任務。</p>
         ) : (
           <>
-            {tab === "overview" && <Overview detail={detail} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} />}
+            {tab === "overview" && <Overview detail={detail} lines={state.pipelines} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} onCancelled={(gone) => (gone ? onGone?.() : void load())} />}
             {tab === "logs" && <Logs detail={detail} agents={state.agents} />}
             {tab === "files" && <Files detail={detail} />}
             {tab === "execution" && <ExecutionReport runs={detail.runs} />}
@@ -146,7 +156,7 @@ export function TaskDetail({ taskId }: TaskDetailProps) {
   );
 }
 
-function Overview({ detail, replay, gate, liveStatus, onStart, starting, startError }: { detail: TaskDetailResponse; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null }) {
+function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, startError, onCancelled }: { detail: TaskDetailResponse; lines: readonly PipelineView[]; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null; onCancelled: (gone: boolean) => void }) {
   const t = detail.task;
   const status = liveStatus ?? t.status;
   return (
@@ -154,6 +164,11 @@ function Overview({ detail, replay, gate, liveStatus, onStart, starting, startEr
       <dl className={styles.facts}>
         <dt>狀態</dt><dd data-testid="detail-status">{STATUS_LABELS[status]}</dd>
         <dt>優先序</dt><dd>{priorityLabel(t.priority)}</dd>
+        {(lines.length > 1 || t.pipeline_id) && (
+          <>
+            <dt>生產線</dt><dd data-testid="detail-line">{lineText(t, detail.runs, lines)}</dd>
+          </>
+        )}
         <dt>核准時機</dt><dd>{approvalLabel(t.approval)}</dd>
         <dt>重做次數</dt><dd>{t.rework_count}</dd>
         <dt>用量</dt>
@@ -167,6 +182,11 @@ function Overview({ detail, replay, gate, liveStatus, onStart, starting, startEr
           <p>這張任務還在待辦匣，伺服器設定了不自動開始（<code>AUTO_START_TASKS=false</code>）。設好模型、編制和執行環境之後再開始。</p>
           <button type="button" className={`${ui.btn} ${ui.primary}`} disabled={starting} onClick={onStart}>開始這張任務</button>
           {startError && <p className={ui.err} role="alert">{startError}</p>}
+        </div>
+      )}
+      {!replay && status === "pending" && (
+        <div className={ui.actions}>
+          <CancelTask taskId={t.id} title={t.title} ranBefore={detail.runs.length > 0} onCancelled={onCancelled} />
         </div>
       )}
       {gate && (

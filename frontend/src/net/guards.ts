@@ -153,13 +153,23 @@ const agentView = obj({
   effective_llm: effectiveLlm,
 });
 
+const stationSnapshotCheck = obj({
+  status: literal("idle", "working", "awaiting_approval"),
+  task_id: nullable(str),
+  task_title: nullable(str),
+});
+
+const pipelineRoute = nullable(obj({ title_regex: optional(str), priority_in: optional(arr(str)) }));
 const pipelineView = obj({
   id: str,
   name: str,
   seats: arr(str),
   pending_seats: nullable(arr(str)),
+  is_default: optional(bool),
+  route: optional(pipelineRoute),
+  stations: optional(record(stationSnapshotCheck)),
 });
-const pipelineCore = obj({ id: str, name: str, seats: arr(str) });
+const pipelineCore = obj({ id: str, name: str, seats: arr(str), is_default: optional(bool), route: optional(pipelineRoute) });
 
 const devopsAlert = obj({
   level: literal("info", "warning", "critical"),
@@ -261,6 +271,7 @@ const stationUpdate: Check = (v, p, e) => {
 const EVENT_CHECKS: Record<EventName, Check> = {
   snapshot,
   "task:created": obj({ task: taskSummary, queue_size: int }),
+  "task:cancelled": obj({ task_id: str, task: nullable(taskSummary), queue_size: int, history_counts: historyCounts }),
   "station:update": stationUpdate,
   "task:completed": obj({ task: taskSummary, done_count: int, deliverables: arr(str) }),
   "task:failed": obj({ task: taskSummary, reason: str, failed_count: int }),
@@ -304,11 +315,13 @@ const EVENT_CHECKS: Record<EventName, Check> = {
     text: str,
     final: bool,
     truncated: bool,
+    reset: optional(bool),
   }),
   "agent:joined": obj({ agent: agentView, pipeline_id: str, position: int }),
   "agent:left": obj({ agent_id: str, pipeline_id: str }),
   "pipeline:updated": obj({ pipeline: pipelineCore, agents: arr(agentView) }),
   "pipeline:pending": obj({ pipeline_id: str, seats: arr(str), reason: str, task_id: str }),
+  "pipeline:removed": obj({ pipeline_id: str }),
   "llm:updated": obj({
     project_llm: llmChoice,
     agents: arr(agentView),

@@ -23,7 +23,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 import config
-from api import agents, execution, history, projects, tasks, websocket
+from api import agents, execution, history, imports, projects, staffing, tasks, websocket
 from core.runtime import FactoryRuntime
 
 logging.basicConfig(
@@ -74,6 +74,8 @@ def create_app(projects_dir: str | None = None) -> FastAPI:
     app.include_router(history.router)
     app.include_router(agents.router)
     app.include_router(execution.router)
+    app.include_router(imports.router)
+    app.include_router(staffing.router)
     app.include_router(websocket.router)
 
     @app.get("/api/health")

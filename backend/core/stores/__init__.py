@@ -26,8 +26,9 @@ Conventions
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass, replace
+import re
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
@@ -54,6 +55,12 @@ def priority_rank(priority: Priority) -> int:
     """Scheduling rank of a priority (0 = most urgent)."""
 
     return _PRIORITY_RANK[Priority(priority)]
+
+
+def highest_task_number(ids: Iterable[str]) -> int:
+    """The highest NNN of the ``task-NNN`` among ``ids`` (0 without any)."""
+
+    return max((int(m.group(1)) for i in ids if (m := re.fullmatch(r"task-(\d+)", i))), default=0)
 
 
 class NotSupportedInFileMode(NotImplementedError):
@@ -191,6 +198,7 @@ class TaskRepository(Protocol):
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
         """Create a pending task with the next free ``task-NNN`` id (source ``api``).
 
@@ -216,6 +224,20 @@ class TaskRepository(Protocol):
     ) -> bool:
         """Replace the content of a task that is still ``pending``; ``False`` otherwise."""
 
+    async def cancel_pending(
+        self, project_id: str, task_id: str, *, back_to: Status | None = None, rework_count: int = 0
+    ) -> bool:
+        """Take a ``pending`` task out of the to-do tray; ``False`` when it is not pending (any more).
+
+        Without ``back_to`` the task is removed; with it (a rerun that is called off) the task gets
+        that status and ``rework_count`` back. Atomic: it never touches a task that has started.
+        A removed task's id is remembered (``projects.settings.cancelled_tasks``: id -> the content
+        hashes of its cancelled file entries), so ``create`` never gives it to another task.
+        """
+
+    async def is_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        """Whether this very entry of a task file was cancelled (and so must not be imported again)."""
+
 
 @runtime_checkable
 class ProjectRepository(Protocol):
@@ -237,6 +259,9 @@ class ProjectRepository(Protocol):
         ``False`` (nothing written) when the project row does not exist.
         """
 
+    async def set_source(self, project_id: str, source: dict) -> bool:
+        """Record where an imported project came from; ``False`` when the row does not exist."""
+
     async def create_from_migration(
         self, project_id: str, *, settings: dict, tasks: Sequence[MigratedTask]
     ) -> bool:
@@ -246,6 +271,77 @@ class ProjectRepository(Protocol):
         fails the whole transaction rolls back and the exception propagates, so the next start
         simply tries again.
         """
+
+
+IMPORT_STATUSES = ("queued", "copying", "done", "failed")
+
+
+@dataclass
+class ImportRecord:
+    """One import of somebody else's code as a project (plan section 8)."""
+
+    id: str  # a UUID
+    project_id: str
+    source: dict
+    status: str  # one of IMPORT_STATUSES
+    created_at: datetime
+    stats: dict | None = None
+    error: str | None = None
+    finished_at: datetime | None = None
+
+
+@runtime_checkable
+class ImportRepository(Protocol):
+    """The ``imports`` table."""
+
+    async def create(self, record: ImportRecord) -> None: ...
+
+    async def get(self, import_id: str) -> ImportRecord | None: ...
+
+    async def update(self, import_id: str, *, status: str, stats: dict | None = None,
+                     error: str | None = None, finished_at: datetime | None = None) -> bool:
+        """Set all four fields; ``False`` for an unknown import."""
+
+    async def fail_unfinished(self, error: str, finished_at: datetime) -> int:
+        """Mark every queued or copying import failed; returns how many."""
+
+
+PROPOSAL_STATUSES = ("running", "awaiting_review", "applied", "rejected", "failed")
+UNFINISHED_PROPOSAL = ("running", "awaiting_review")
+
+
+@dataclass
+class ProposalRecord:
+    """One staffing proposal (plan section 8)."""
+
+    id: str  # a UUID
+    project_id: str
+    status: str  # one of PROPOSAL_STATUSES
+    created_at: datetime
+    proposal: dict | None = None
+    errors: list[dict] = field(default_factory=list)
+    fallback: bool = False
+    decided_at: datetime | None = None
+
+    @property
+    def unfinished(self) -> bool:
+        return self.status in UNFINISHED_PROPOSAL
+
+
+@runtime_checkable
+class ProposalRepository(Protocol):
+    """The ``staffing_proposals`` table."""
+
+    async def create(self, record: ProposalRecord) -> bool:
+        """``False`` (nothing written) while the project has an unfinished proposal."""
+
+    async def get(self, proposal_id: str) -> ProposalRecord | None: ...
+
+    async def get_open(self, project_id: str) -> ProposalRecord | None:
+        """The project's unfinished proposal."""
+
+    async def update(self, proposal_id: str, *, status: str, proposal: dict | None, errors: list[dict],
+                     fallback: bool, decided_at: datetime | None = None) -> bool: ...
 
 
 @runtime_checkable
@@ -343,7 +439,7 @@ class RunRepository(Protocol):
 
 # Columns of an agent that ``update_agent`` may change (never ``id``, never a key setting).
 AGENT_UPDATABLE_FIELDS = frozenset(
-    {"kind", "display_name", "duty", "look", "system_prompt", "llm", "max_retries"}
+    {"kind", "display_name", "duty", "look", "system_prompt", "llm", "max_retries", "execution"}
 )
 AGENT_KINDS = ("make", "check", "run")
 # Built-ins are listed first, in station order.
@@ -363,6 +459,9 @@ class AgentRecord:
     system_prompt: str
     llm: str | dict | None = None  # None = follow the project default
     max_retries: int = 3
+    # Run agents only: their own execution settings (template, image, commands, ...); None = follow
+    # the project's (live-action-hud plan 10.2a E-c, the same rule as ``llm``).
+    execution: dict | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -379,6 +478,9 @@ class PipelineRecord:
     is_default: bool
     seats: tuple[str, ...]
     pending_seats: tuple[str, ...] | None = None
+    # Which tasks go to this line when they name none (``{"title_regex"?, "priority_in"?}``);
+    # None = no rule. Checked by ``models.lineup.validate_route`` (plan 10.1).
+    route: dict | None = None
     updated_at: datetime | None = None
 
 
@@ -416,6 +518,9 @@ class LineupRepository(Protocol):
 
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         """Insert or replace a pipeline."""
+
+    async def delete_pipeline(self, project_id: str, pipeline_id: str) -> bool:
+        """Remove one line (live-action-hud plan 10.1); ``False`` when there was none."""
 
     async def set_pending_seats(
         self, project_id: str, pipeline_id: str, seats: Sequence[str] | None

@@ -30,6 +30,7 @@ exports[`replay fixtures > default-run ends with the task done, the gate cleared
     "task-004": {
       "at": "outbox",
       "failed": false,
+      "pipelineId": "main",
       "reworks": 1,
       "taskId": "task-004",
       "title": "加登入頁",

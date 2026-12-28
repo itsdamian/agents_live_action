@@ -5,6 +5,8 @@ import crowded3x8 from "../../public/replay/crowded-3x8.jsonl?raw";
 import gateRun from "../../public/replay/gate.jsonl?raw";
 import recordedMvp from "../../public/replay/recorded-mvp.jsonl?raw";
 import recordedExec from "../../public/replay/recorded-exec.jsonl?raw";
+import recordedParallel from "../../public/replay/recorded-parallel.jsonl?raw";
+import tokens from "../../public/replay/tokens.jsonl?raw";
 import historyJson from "../../public/replay/history.json?raw";
 import {
   isHistoryResponse,
@@ -19,7 +21,7 @@ import { snapshot } from "../test/factories";
 import type { HistoryResponse } from "../types/api";
 import type { EventName } from "../types/events";
 
-const FIXTURES = { "default-run": defaultRun, "custom-lineup": customLineup, crowded, "crowded-3x8": crowded3x8, gate: gateRun, "recorded-mvp": recordedMvp, "recorded-exec": recordedExec } as const;
+const FIXTURES = { "default-run": defaultRun, "custom-lineup": customLineup, crowded, "crowded-3x8": crowded3x8, gate: gateRun, "recorded-mvp": recordedMvp, "recorded-exec": recordedExec, "recorded-parallel": recordedParallel, tokens } as const;
 
 describe("replay fixtures", () => {
   for (const [name, text] of Object.entries(FIXTURES)) {
@@ -275,7 +277,7 @@ describe("guards reject bad data", () => {
 
   it("covers every event name with a checker", () => {
     const names: EventName[] = [
-      "snapshot", "task:created", "station:update", "task:completed", "task:failed", "usage:update",
+      "snapshot", "task:created", "task:cancelled", "station:update", "task:completed", "task:failed", "usage:update",
       "devops:alert", "task:awaiting_approval", "task:approved", "task:rejected", "agent:phase",
       "agent:token", "agent:joined", "agent:left", "pipeline:updated", "pipeline:pending", "llm:updated",
     ];

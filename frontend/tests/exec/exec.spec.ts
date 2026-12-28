@@ -124,6 +124,65 @@ test("a reload still shows the execution report (it comes from the server)", asy
   await expect(page.getByRole("tabpanel").getByRole("region", { name: /第 \d 次執行/ })).toHaveCount(2);
 });
 
+// Plan 10.2a E-c4 / AC-MP4 (one line): a second run seat with its own image, set through 設定對象.
+const JAVA_TITLE = "加上 Java 版問候";
+const badge = (page: Page, name: string) => desk(page, name).locator("[data-model]");
+
+test("a second run seat (Java) gets its own settings through 設定對象", async ({ page }) => {
+  await open(page);
+  await page.getByRole("button", { name: "新增 agent" }).click();
+  await page.getByLabel(/^名字/).fill("Java 執行");
+  await page.getByLabel(/^負責什麼/).fill("在 Java 沙盒跑建置與測試");
+  await page.getByRole("radio", { name: /^執行/ }).check();
+  await page.getByLabel("座位").selectOption({ label: "坐在 執行 後面" });
+  await page.getByRole("button", { name: "請他上工" }).click();
+  await expect(desk(page, "Java 執行")).toBeVisible();
+  // A new run agent follows the project default: the Go image.
+  await expect(badge(page, "Java 執行")).toHaveAttribute("title", /golang/);
+
+  await page.getByRole("button", { name: "執行環境" }).click();
+  const form = page.getByRole("form", { name: "執行環境" });
+  const target = form.getByLabel("設定對象");
+  await expect(target.locator("option")).toHaveText(["專案預設（總開關與預設值）", "執行（跟預設）", "Java 執行（跟預設）"]);
+  await target.selectOption({ label: "Java 執行（跟預設）" });
+  await expect(form.getByTestId("agent-follows")).toContainText("目前跟專案預設");
+  await expect(form.getByLabel(/^啟用執行站/)).toHaveCount(0);
+  await form.getByLabel("範本").selectOption("java");
+  await expect(form.getByLabel(/^第 1 個指令$/)).toHaveValue(/^mvn /);
+  await form.getByRole("button", { name: "儲存" }).click();
+  await expect(form.getByText("已儲存，立即生效。")).toBeVisible();
+  await expect(form.getByTestId("agent-follows")).toContainText("用自己的設定");
+  await expect(target.locator("option")).toHaveText(["專案預設（總開關與預設值）", "執行（跟預設）", "Java 執行（自訂）"]);
+
+  // Each desk names its own sandbox image.
+  await expect(badge(page, "Java 執行")).toHaveAttribute("title", /ala-sandbox-java/);
+  await expect(badge(page, "執行")).toHaveAttribute("title", /golang/);
+});
+
+test("dispatch with two run seats: Go then Java, each its own commands", async ({ page }) => {
+  await open(page);
+  const done = await stat(page, "completed");
+  await page.getByRole("button", { name: "派一張任務", exact: true }).click();
+  await page.getByLabel("標題").fill(JAVA_TITLE);
+  await page.getByRole("radio", { name: "不用" }).check();
+  await page.getByRole("button", { name: "派出任務" }).click();
+  await expect(desk(page, "執行")).toContainText("go test ./...");
+  await expect(desk(page, "Java 執行")).toContainText("mvn");
+  await expect.poll(() => stat(page, "completed"), { timeout: 90_000 }).toBe(done + 1);
+});
+
+test("回到跟專案預設: the Java seat follows the project again", async ({ page }) => {
+  await open(page);
+  await page.getByRole("button", { name: "執行環境" }).click();
+  const form = page.getByRole("form", { name: "執行環境" });
+  await form.getByLabel("設定對象").selectOption({ label: "Java 執行（自訂）" });
+  await form.getByRole("button", { name: "回到跟專案預設" }).click();
+  await expect(form.getByText("已回到跟專案預設，立即生效。")).toBeVisible();
+  await expect(form.getByTestId("agent-follows")).toContainText("目前跟專案預設");
+  await expect(form.getByLabel("範本")).toHaveValue("go");
+  await expect(badge(page, "Java 執行")).toHaveAttribute("title", /golang/);
+});
+
 test("no console errors or warnings in any of the above", () => {
   expect(problems).toEqual([]);
 });

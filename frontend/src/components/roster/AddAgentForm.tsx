@@ -31,7 +31,10 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
   const execution = useExecutionInfo();
   const runBlocked = executionBlockedReason(execution);
   const agents = Object.values(state.agents);
-  const seats = lineup.mainSeats;
+  const many = state.pipelines.length > 1;
+  const [picked, setPicked] = useState<string | null>(null);
+  const line = picked && state.pipelines.some((p) => p.id === picked) ? picked : lineup.defaultLine;
+  const seats = lineup.seatsOf(line);
 
   const [displayName, setName] = useState("");
   const [duty, setDuty] = useState("");
@@ -86,6 +89,7 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
       look,
       llm: isRun ? null : fromSelectValue(llm),
       after: afterValue === "" ? null : afterValue,
+      ...(many ? { pipelineId: line } : {}),
     });
     if (result.ok) {
       setName("");
@@ -157,6 +161,16 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
           ))}
         </select>
       </label>
+      {many && (
+        <label className={ui.field}>
+          <span>坐哪條線</span>
+          <select className={ui.input} value={line} onChange={(e) => setPicked(e.target.value)}>
+            {state.pipelines.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+        </label>
+      )}
       <label className={ui.field}>
         <span>座位</span>
         <select ref={refs.after} className={ui.input} value={afterValue} onChange={(e) => setAfter(e.target.value)} {...field("after")}>

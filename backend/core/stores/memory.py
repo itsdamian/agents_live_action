@@ -6,20 +6,24 @@ repositories. They follow the same contract tests as the PostgreSQL versions.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 
 from core.stores import (
+    IMPORT_STATUSES,
+    PROPOSAL_STATUSES,
     ExecutionRecord,
+    ImportRecord,
+    ProposalRecord,
     AGENT_KINDS,
     AGENT_UPDATABLE_FIELDS,
     TASK_SOURCES,
     AgentRecord,
     PipelineRecord,
     agent_sort_key,
+    highest_task_number,
     MigratedTask,
     RunRecord,
     StepRecord,
@@ -52,6 +56,7 @@ class InMemoryTaskRepository:
     def __init__(self, *, clock: Clock = datetime.now) -> None:
         self._clock = clock
         self._rows: dict[tuple[str, str], _TaskRow] = {}
+        self._cancelled: dict[str, dict[str, set[str]]] = {}  # project -> removed id -> its entries' hashes
         self._seq = 0
 
     def _row(self, project_id: str, task_id: str) -> _TaskRow | None:
@@ -107,15 +112,13 @@ class InMemoryTaskRepository:
         description: str = "",
         priority: Priority = Priority.MEDIUM,
         approval: Approval = Approval.NONE,
+        pipeline_id: str | None = None,
     ) -> Task:
         title = title.strip()
         if not title:
             raise ValueError("Task title must not be empty.")
-        highest = 0
-        for row in self._project_rows(project_id):
-            match = re.fullmatch(r"task-(\d+)", row.task.id)
-            if match:
-                highest = max(highest, int(match.group(1)))
+        used = [*(r.task.id for r in self._project_rows(project_id)), *self._cancelled.get(project_id, {})]
+        highest = highest_task_number(used)
         now = self._clock()
         task = Task(
             id=f"task-{highest + 1:03d}",
@@ -123,6 +126,7 @@ class InMemoryTaskRepository:
             description=description.strip() or title,
             priority=Priority(priority),
             approval=Approval(approval),
+            pipeline_id=pipeline_id,
             status=Status.PENDING,
             created_at=now,
             updated_at=now,
@@ -168,6 +172,25 @@ class InMemoryTaskRepository:
         row.task.updated_at = self._clock()
         row.meta = TaskMeta(row.meta.source, source_hash)
         return True
+
+    async def cancel_pending(
+        self, project_id: str, task_id: str, *, back_to: Status | None = None, rework_count: int = 0
+    ) -> bool:
+        row = self._row(project_id, task_id)
+        if row is None or row.task.status is not Status.PENDING:
+            return False
+        if back_to is None:
+            del self._rows[(project_id, task_id)]
+            hashes = self._cancelled.setdefault(project_id, {}).setdefault(task_id, set())
+            hashes.update(filter(None, [row.meta.source_hash]))
+        else:
+            row.task.status = Status(back_to)
+            row.task.rework_count = rework_count
+            row.task.updated_at = self._clock()
+        return True
+
+    async def is_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        return source_hash in self._cancelled.get(project_id, {}).get(task_id, ())
 
 
 class InMemoryUsageRepository:
@@ -337,6 +360,7 @@ class InMemoryProjectRepository:
         self._tasks = tasks
         self._runs = runs
         self._projects: dict[str, dict] = {}
+        self.sources: dict[str, dict] = {}  # the ``projects.source`` column
 
     async def exists(self, project_id: str) -> bool:
         return project_id in self._projects
@@ -355,6 +379,12 @@ class InMemoryProjectRepository:
         if project_id not in self._projects:
             return False
         self._projects[project_id]["execution"] = deepcopy(execution)
+        return True
+
+    async def set_source(self, project_id: str, source: dict) -> bool:
+        if project_id not in self._projects:
+            return False
+        self.sources[project_id] = deepcopy(source)
         return True
 
     async def create_from_migration(
@@ -409,7 +439,8 @@ class InMemoryLineupRepository:
 
     def _stamped(self, record: AgentRecord) -> AgentRecord:
         now = self._clock()
-        return replace(record, llm=deepcopy(record.llm), created_at=record.created_at or now, updated_at=now)
+        return replace(record, llm=deepcopy(record.llm), execution=deepcopy(record.execution),
+                       created_at=record.created_at or now, updated_at=now)
 
     async def has_agents(self, project_id: str) -> bool:
         return bool(self._agents.get(project_id))
@@ -448,17 +479,27 @@ class InMemoryLineupRepository:
 
     async def list_pipelines(self, project_id: str) -> list[PipelineRecord]:
         records = self._pipelines.get(project_id, {}).values()
-        return sorted(records, key=lambda p: (not p.is_default, p.id))
+        return [self._out(p) for p in sorted(records, key=lambda p: (not p.is_default, p.id))]
 
     async def get_pipeline(self, project_id: str, pipeline_id: str) -> PipelineRecord | None:
-        return self._pipelines.get(project_id, {}).get(pipeline_id)
+        record = self._pipelines.get(project_id, {}).get(pipeline_id)
+        return None if record is None else self._out(record)
+
+    @staticmethod
+    def _out(record: PipelineRecord) -> PipelineRecord:
+        # The route is the only mutable part: hand out a copy, as a database would.
+        return record if record.route is None else replace(record, route=deepcopy(record.route))
 
     def _pipeline(self, record: PipelineRecord) -> PipelineRecord:
         pending = None if record.pending_seats is None else tuple(record.pending_seats)
-        return replace(record, seats=tuple(record.seats), pending_seats=pending, updated_at=self._clock())
+        route = None if record.route is None else deepcopy(record.route)
+        return replace(record, seats=tuple(record.seats), pending_seats=pending, route=route, updated_at=self._clock())
 
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         self._pipelines.setdefault(project_id, {})[record.id] = self._pipeline(record)
+
+    async def delete_pipeline(self, project_id: str, pipeline_id: str) -> bool:
+        return self._pipelines.get(project_id, {}).pop(pipeline_id, None) is not None
 
     async def set_pending_seats(self, project_id: str, pipeline_id: str, seats) -> bool:
         record = self._pipelines.get(project_id, {}).get(pipeline_id)
@@ -510,3 +551,62 @@ class InMemoryLineupRepository:
         settings = self._settings(project_id)
         if settings is not None and project_llm is not None:
             settings["llm"] = deepcopy(project_llm)
+
+
+class InMemoryImportRepository:
+    def __init__(self) -> None:
+        self._imports: dict[str, ImportRecord] = {}
+
+    async def create(self, record: ImportRecord) -> None:
+        if record.id in self._imports or record.status not in IMPORT_STATUSES:
+            raise ValueError("duplicate id or unknown status")
+        self._imports[record.id] = deepcopy(record)
+
+    async def get(self, import_id: str) -> ImportRecord | None:
+        return deepcopy(self._imports.get(import_id))
+
+    async def update(self, import_id: str, *, status: str, stats: dict | None = None,
+                     error: str | None = None, finished_at: datetime | None = None) -> bool:
+        if status not in IMPORT_STATUSES:
+            raise ValueError(f"unknown status {status!r}")
+        if import_id not in self._imports:
+            return False
+        self._imports[import_id] = replace(
+            self._imports[import_id], status=status, stats=deepcopy(stats), error=error, finished_at=finished_at)
+        return True
+
+    async def fail_unfinished(self, error: str, finished_at: datetime) -> int:
+        open_ids = [r.id for r in self._imports.values() if r.status in ("queued", "copying")]
+        for import_id in open_ids:
+            await self.update(import_id, status="failed", error=error, finished_at=finished_at)
+        return len(open_ids)
+
+
+class InMemoryProposalRepository:
+    def __init__(self) -> None:
+        self._proposals: dict[str, ProposalRecord] = {}
+
+    async def create(self, record: ProposalRecord) -> bool:
+        if record.status not in PROPOSAL_STATUSES:
+            raise ValueError(f"unknown status {record.status!r}")
+        if record.unfinished and await self.get_open(record.project_id) is not None:
+            return False
+        self._proposals[record.id] = deepcopy(record)
+        return True
+
+    async def get(self, proposal_id: str) -> ProposalRecord | None:
+        return deepcopy(self._proposals.get(proposal_id))
+
+    async def get_open(self, project_id: str) -> ProposalRecord | None:
+        return deepcopy(next((p for p in self._proposals.values() if p.project_id == project_id and p.unfinished), None))
+
+    async def update(self, proposal_id: str, *, status: str, proposal: dict | None, errors: list[dict],
+                     fallback: bool, decided_at: datetime | None = None) -> bool:
+        if status not in PROPOSAL_STATUSES:
+            raise ValueError(f"unknown status {status!r}")
+        if proposal_id not in self._proposals:
+            return False
+        self._proposals[proposal_id] = replace(
+            self._proposals[proposal_id], status=status, proposal=deepcopy(proposal), errors=deepcopy(errors),
+            fallback=fallback, decided_at=decided_at)
+        return True

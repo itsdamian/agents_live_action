@@ -2,11 +2,14 @@ import { Bench } from "./components/roster/Bench";
 import { AddAgentForm } from "./components/roster/AddAgentForm";
 import { ConnectionBanner } from "./components/panels/ConnectionBanner";
 import { ExecutionPanel } from "./components/panels/ExecutionPanel";
+import { ImportPanel } from "./components/panels/ImportPanel";
+import { LinesPanel } from "./components/panels/LinesPanel";
 import { DevOpsButton, DevOpsDrawer } from "./components/panels/DevOpsDrawer";
 import { Header } from "./components/panels/Header";
 import { NoteWall } from "./components/panels/NoteWall";
 import { PanelsProvider, usePanels } from "./components/panels/PanelsContext";
 import { Sheet } from "./components/panels/Sheet";
+import { StaffingPanel } from "./components/panels/StaffingPanel";
 import { StatsBar } from "./components/panels/StatsBar";
 import { TaskDetail } from "./components/panels/TaskDetail";
 import { TaskForm } from "./components/panels/TaskForm";
@@ -44,7 +47,7 @@ function PanelHost() {
     case "task-detail":
       return (
         <Sheet key={key} title="任務詳情" onClose={close}>
-          <TaskDetail taskId={panel.taskId} />
+          <TaskDetail taskId={panel.taskId} onGone={close} />
         </Sheet>
       );
     case "note-wall":
@@ -63,6 +66,24 @@ function PanelHost() {
       return (
         <Sheet key={key} title="執行環境" onClose={close}>
           <ExecutionPanel />
+        </Sheet>
+      );
+    case "lines":
+      return (
+        <Sheet key={key} title="生產線" onClose={close}>
+          <LinesPanel />
+        </Sheet>
+      );
+    case "import":
+      return (
+        <Sheet key={key} title="匯入專案" onClose={close}>
+          <ImportPanel />
+        </Sheet>
+      );
+    case "staffing":
+      return (
+        <Sheet key={key} title="評估編制" onClose={close}>
+          <StaffingPanel />
         </Sheet>
       );
     default:
@@ -89,8 +110,17 @@ function AppBody() {
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "add-agent"} onClick={() => panels.toggle({ kind: "add-agent" })}>
           新增 agent
         </button>
+        <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "lines"} onClick={() => panels.toggle({ kind: "lines" })}>
+          生產線
+        </button>
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "execution"} onClick={() => panels.toggle({ kind: "execution" })}>
           執行環境
+        </button>
+        <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "import"} onClick={() => panels.toggle({ kind: "import" })}>
+          匯入專案
+        </button>
+        <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "staffing"} onClick={() => panels.toggle({ kind: "staffing" })}>
+          評估編制
         </button>
         <DevOpsButton />
       </div>
@@ -99,7 +129,7 @@ function AppBody() {
       <PendingNotice />
       <Stage
         deskCards
-        onRemoveAgent={(id) => void lineup.removeSeat(id)}
+        onRemoveAgent={(id, pipelineId) => void lineup.removeSeat(id, pipelineId)}
         onOpenInbox={() => panels.open({ kind: "note-wall", initial: "inbox" })}
         onOpenOutbox={() => panels.open({ kind: "note-wall", initial: "outbox" })}
       />

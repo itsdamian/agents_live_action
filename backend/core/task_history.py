@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime
 
 from core.stores import RunRecord, RunRepository, UsageTotals
@@ -32,6 +33,8 @@ from core.usage_tracker import UsageTracker
 logger = logging.getLogger(__name__)
 
 REASON_SUPERSEDED = "superseded"
+# Note on the step of a station that a restart interrupted and that ran again (phase 2b).
+NOTE_REDONE = "重啟後重做"
 
 # The seat snapshot of the default line-up (plan §4.2 BUILTIN_SEATS). Until the dynamic line-up
 # exists (Task 24 plugs in the real one) every run is recorded with these three seats.
@@ -86,20 +89,39 @@ class HistoryRecorder:
         usage,
         seats: Callable[[str], list[dict]] | None = None,
         clock: Callable[[], datetime] = datetime.now,
+        pipeline: Callable[[str], str | None] | None = None,
+        line_seats: Callable[[str, str], list[dict]] | None = None,
     ) -> None:
         self._runs = runs
         self._usage = usage
         self._seats = seats or (lambda project_id: [dict(s) for s in DEFAULT_SEATS])
+        # The line of the task in flight (plan 10.1); None lets the repository use the default.
+        self._pipeline = pipeline or (lambda project_id: None)
+        # The seats of a named line (several lines run at once, plan 10.2): ``line_seats(project, line)``.
+        self._line_seats = line_seats
+        # The line of the event being handled (``handle(..., pipeline_id=)``); a ContextVar, so the
+        # events of two lines handled at the same time never see each other's.
+        self._event_line: ContextVar[str | None] = ContextVar("history_event_line", default=None)
         self._clock = clock
         self._open: dict[tuple[str, str], RunRecord] = {}  # (project, task) -> the run in progress
+        self._redone: dict[tuple[str, str], str] = {}  # (project, task) -> the station run again after a restart
 
-    async def handle(self, project_id: str, event: str, data: dict) -> None:
-        """Record what ``event`` means for the task's history; never raises."""
+    def mark_redone(self, project_id: str, task_id: str, station: str) -> None:
+        """The task's next step of ``station`` is a repeat after a restart: note that on it."""
 
+        self._redone[(project_id, task_id)] = station
+
+    async def handle(self, project_id: str, event: str, data: dict, pipeline_id: str | None = None) -> None:
+        """Record what ``event`` (of line ``pipeline_id``, when known) means for the task's history;
+        never raises."""
+
+        token = self._event_line.set(pipeline_id)
         try:
             await self._handle(project_id, event, data)
         except Exception:
             logger.exception("Could not record %s in the history of project %s", event, project_id)
+        finally:
+            self._event_line.reset(token)
 
     async def _handle(self, project_id: str, event: str, data: dict) -> None:
         if event == "task:created":
@@ -126,11 +148,22 @@ class HistoryRecorder:
 
     async def _start(self, project_id: str, task_id: str) -> None:
         now = self._clock()
+        self._redone.pop((project_id, task_id), None)  # it was about the run before this one
         # A run left open (the task was re-queued, or a crash) will never be finished.
         await self._runs.supersede_open_runs(project_id, task_id, reason=REASON_SUPERSEDED, finished_at=now)
         self._open[(project_id, task_id)] = await self._runs.open_run(
-            project_id, task_id, started_at=now, seats=self._seats(project_id)
+            project_id, task_id, started_at=now, seats=self._seats_now(project_id), **self._line(project_id)
         )
+
+    def _seats_now(self, project_id: str) -> list[dict]:
+        line = self._event_line.get()
+        if line is not None and self._line_seats is not None:
+            return self._line_seats(project_id, line)
+        return self._seats(project_id)
+
+    def _line(self, project_id: str) -> dict:
+        pipeline_id = self._event_line.get() or self._pipeline(project_id)
+        return {} if pipeline_id is None else {"pipeline_id": pipeline_id}
 
     async def _run(self, project_id: str, task_id: str) -> RunRecord:
         """The task's run in progress: from memory, else the newest unfinished one, else new."""
@@ -141,7 +174,8 @@ class HistoryRecorder:
             run = await self._runs.find_open_run(project_id, task_id)  # continued after a restart
             if run is None:
                 run = await self._runs.open_run(
-                    project_id, task_id, started_at=self._clock(), seats=self._seats(project_id)
+                    project_id, task_id, started_at=self._clock(), seats=self._seats_now(project_id),
+                    **self._line(project_id),
                 )
             self._open[key] = run
         return run
@@ -154,8 +188,12 @@ class HistoryRecorder:
                                       station=data.get("station"), status="rework")
         elif status in _STATION_STEP_STATUSES:
             run = await self._run(project_id, data["task"]["id"])
+            note = data.get("error") if status == "error" else None
+            key = (project_id, data["task"]["id"])
+            if key in self._redone and self._redone.pop(key) == data.get("station"):
+                note = f"{NOTE_REDONE}：{note}" if note else NOTE_REDONE
             await self._runs.add_step(run.id, kind="station", at=self._clock(), station=data.get("station"),
-                                      status=status, note=data.get("error") if status == "error" else None)
+                                      status=status, note=note)
 
     async def _refresh_totals(self, run: RunRecord) -> None:
         totals = await self._usage.totals(run.project_id, run.task_id, since=run.started_at)
@@ -174,3 +212,4 @@ class HistoryRecorder:
             rework_count=task.get("rework_count", 0),
         )
         self._open.pop((project_id, task["id"]), None)
+        self._redone.pop((project_id, task["id"]), None)

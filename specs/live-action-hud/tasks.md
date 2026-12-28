@@ -184,55 +184,114 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 ## M6 階段 2：token 串流（Mock＋Anthropic）
 
-- [ ] 28. 〔BE〕`LLMClient.stream` 基底與 `MockLLMClient.stream`（D15；經過 `self.call`、8 字元一塊、`MOCK_STREAM_CHUNK_DELAY_MS`）。測試：拼回等於 `call`、`last_usage` 相同、覆寫 `call` 的 scripted client 經 stream 仍生效。— done when: 通過；特徵化綠。
-- [ ] 29. 〔BE〕`AnthropicClient.stream`（D15）：**先讀已安裝 anthropic SDK 的原始碼**，把 `messages.stream`／`beta.messages.stream` 的參數、`text_stream` 的內容（是否排除 thinking）、`get_final_message()`、fallback 在串流中的表現、串流中途的例外型別寫進「結果：」，與 plan §15 不符就停下來問。實作沿用 `_build_request`、stop_reason 檢查、`_usage_from`。測試用假 SDK 物件：參數逐 key、refusal／max_tokens 在部分輸出後拋出、usage 加總、不連網。— done when: 通過。
-- [ ] 30. 〔BE〕`BaseAgent.run(..., *, on_token=None)`、`_run_station(..., *, on_token=None)`（只在非 None 時傳）。測試：有／無 sink 的 `AgentResult` 相同；第一次嘗試失敗時 sink 收到 attempt 1、2。— done when: 通過。
-- [ ] 31. 〔BE〕token pump 與 `agent:token`（D16）：thread-safe queue、可注入時鐘、節流、上限、`final`／`truncated`。`tests/test_token_events.py`：事件數 ≤40、`seq` 遞增、`final` 恰一、拼接等於輸出（未截斷）、`on_event` 不變；Mock 與假 Anthropic 各一。— done when: 通過。
-- [ ] F13. 〔FE〕`agent:token` 進 `liveText`、新 `attempt` 清空、error 時標「中斷」、reduced motion 每 500 ms 更新；`public/replay/tokens.jsonl`。— done when: 測試通過。
+- [x] 28. 〔BE〕`LLMClient.stream` 基底與 `MockLLMClient.stream`（D15；經過 `self.call`、8 字元一塊、`MOCK_STREAM_CHUNK_DELAY_MS`）。測試：拼回等於 `call`、`last_usage` 相同、覆寫 `call` 的 scripted client 經 stream 仍生效。— done when: 通過；特徵化綠。
+  - 結果：`LLMClient.stream` 基底（`yield self.call(...)`）、`MockLLMClient.stream`（經 `self.call`、`STREAM_CHUNK_CHARS = 8`、只在兩塊之間等 `MOCK_STREAM_CHUNK_DELAY_MS`）；`config.get_mock_stream_chunk_delay_ms`（與 `MOCK_STEP_DELAY_MS` 共用解析 `_non_negative_ms`，原函式行為與警告文字不變）；`.env.example`、README 各一行。新檔 `tests/test_llm_stream.py`（13）：五種角色拼回等於 `call`、`last_usage` 相同、每塊 8 字；覆寫 `call` 的 `ScriptedClient` 經 stream 仍生效、例外在第一塊前拋出；基底一塊；塊間等待次數；`MOCK_STEP_DELAY_MS` 仍只等一次；不合格值為 0 且只警告一次。單元 2007（langgraph）／1751（legacy）全綠，特徵化與禁改檔未動。
+- [x] 29. 〔BE〕`AnthropicClient.stream`（D15）：**先讀已安裝 anthropic SDK 的原始碼**，把 `messages.stream`／`beta.messages.stream` 的參數、`text_stream` 的內容（是否排除 thinking）、`get_final_message()`、fallback 在串流中的表現、串流中途的例外型別寫進「結果：」，與 plan §15 不符就停下來問。實作沿用 `_build_request`、stop_reason 檢查、`_usage_from`。測試用假 SDK 物件：參數逐 key、refusal／max_tokens 在部分輸出後拋出、usage 加總、不連網。— done when: 通過。
+  - 結果：讀 anthropic 2.8.0 原始碼——(1) `messages.stream`／`beta.messages.stream` 收同一份參數，回傳 `MessageStreamManager`（`with` 進去得到 `MessageStream`），我們傳 `_build_request` 的結果逐 key 相同；(2) `text_stream` 只取 `content_block_delta` 且 `delta.type == "text_delta"`，**不含 thinking**（一般與 beta 版皆然）；(3) `get_final_message()` 先 `until_done()` 讀完再回累積的 message；(4) **server-side fallback 在串流中**：被拒模型的部分輸出已送出，接著一個 `fallback` content block（無 delta），再接 fallback 模型從頭的回答；`refusals-and-fallback` 指南說部分輸出要當不完整丟棄——**與 plan 假設（拼回＝答案）不符，已停下來問，使用者裁定「在 fallback 處重設」，寫入 plan D15**；(5) 串流中途的 `error` 事件由 `_make_status_error` 轉成 `APIStatusError`（串流 HTTP 200，`_mark_non_retryable` 不標，仍可重試），連線中斷為 `httpx` 例外原樣拋出。實作：`STREAM_RESET` 哨兵、`AnthropicClient.stream`（讀事件、`fallback` 送 reset、只轉 `text_delta`、結束後與 `call` 相同的 usage 先記與 stop_reason 檢查、例外沿用 `_mark_non_retryable`）、`_text_after_fallback`；`call`／`_text_from` 不變（`test_anthropic_client.py` 釘住）。新檔 `tests/test_anthropic_stream.py`（16，假 SDK、不連網）：四個模型的端點與參數逐 key、只有 text、usage 在結束後且含 cache、fallback 中途 reset 且 reset 後文字＝最終答案、fallback 在最前、Mock 不 reset、refusal／max_tokens／其他 stop 在已送出的片段之後拋出且 usage 已記、沒有文字、只有 fallback 前的文字、中途 error 可重試且關閉串流、開啟時 400 不重試、提早停止會關閉。單元 2023（langgraph）／1767（legacy）全綠。
+- [x] 30. 〔BE〕`BaseAgent.run(..., *, on_token=None)`、`_run_station(..., *, on_token=None)`（只在非 None 時傳）。測試：有／無 sink 的 `AgentResult` 相同；第一次嘗試失敗時 sink 收到 attempt 1、2；（Task 29 追加）stream 送出 `STREAM_RESET` 時 sink 收到 reset，答案只取最後一個 reset 之後的文字。— done when: 通過。
+  - 結果：sink 介面 `on_token(kind, value)`（plan 未定，本任務定）：`TOKEN_ATTEMPT`＋第幾次嘗試（整個 run 累計，1、2…）、`TOKEN_TEXT`＋片段、`TOKEN_RESET`＋None；sink 在跑 agent 的執行緒被呼叫，拋例外只記 log 不影響結果。`BaseAgent.run` 成為薄包裝（設定 sink、`finally` 清掉，再呼叫原本的本體 `_run`）；`_call_and_count` 有 sink 時改走 `_stream_attempt`（答案＝最後一個 reset 之後的片段），沒有 sink 時路徑不變；重試、用量逐次計算不變。`_run_station(..., *, on_token=None)` 只在非 None 時傳給 `agent.run`（舊簽章的測試替身照舊）；`RunAgent.run` 接受並忽略。新檔 `tests/test_agent_tokens.py`（9）：PM／SWE／QA 有無 sink 的 `AgentResult` 相同且真的分片；第一次嘗試失敗時 sink 收到 attempt 1、2，第一次沒有片段；reset 丟棄前段、答案與用量與無 sink 相同；sink 拋例外不影響；沒有 sink 時不呼叫 stream、sink 隨 run 結束清掉；`_run_station` 只在給了 on_token 時傳；`RunAgent` 接受參數。單元 2032（langgraph）／1776（legacy）、pg 整合 142 全綠，禁改檔與特徵化測試未動。
+- [x] 31. 〔BE〕token pump 與 `agent:token`（D16）：thread-safe queue、可注入時鐘、節流、上限、`final`／`truncated`。`tests/test_token_events.py`：事件數 ≤40、`seq` 遞增、`final` 恰一、拼接等於輸出（未截斷）、`on_event` 不變；Mock 與假 Anthropic 各一；（Task 29 追加）假 Anthropic 中途 fallback：送一則帶 `reset` 的 `agent:token`，其後拼接等於輸出。— done when: 通過。
+  - 結果：`core/token_pump.py` 的 `TokenPump`（純類別、可注入時鐘；sink 只往 `queue.SimpleQueue` 放，event loop 上 `drain()`）：160 字或 100 ms 送一則（帶出全部等待中的文字）、每次執行最多 40 則且最後一格留給 `final`、超過上限丟棄並在 final 標 `truncated`（此時 final 不帶文字）、新 attempt 丟棄失敗那次未送的文字、reset 立即送一則 `reset: true`、`final` 恰一（agent 沒呼叫到 LLM 時不送）。`with_phases` 在有 live 監聽者**且** `stream_tokens` 時改走 `_pumped`：註冊 sink、每 50 ms drain、node 結束後送 final（在最後一個 `agent:phase` 之前）；PM／SWE／QA／自訂座位經 `_token_kw` 把 sink 交給 `_run_station`，執行站不串流。**與 plan 的偏差（已問使用者）**：既有禁改測試（`test_live_events.py` 斷言 live 只有 phase、`test_llm_selection.py` 的假 SDK 只有 `create`）→ 串流改為選用：`PipelineOrchestrator(stream_tokens=False)`，runtime 依 `LIVE_TOKENS`（程式預設關、compose 預設 `true`；`.env.example`、README）。`agent:token` data 多一個 `reset` 鍵。新檔 `tests/test_token_events.py`（14）：pump 的字數／時間節流、final 恰一且之後無事件、40 則上限與 truncated、新 attempt、reset、沒呼叫 LLM 不送、跨執行緒；端到端（Mock）：三站都串流且拼接＝輸出、`seq` 遞增、final 恰一、`on_event` 簽章與不串流時相同；token 介於 thinking 與 output phase 之間；長答案節流且不超過 40；假 Anthropic（`messages.stream`）拼接＝輸出；fallback 中途有 reset、其後＝輸出；`stream_tokens` 關時 live 只有 phase 且不呼叫 stream；`LIVE_TOKENS` 解析。單元 2046（langgraph）／1784（legacy）、pg 142 全綠。Docker（`FORCE_MOCK=true`、`LIVE_TOKENS=true`）重跑 task-002：PM／SWE／QA 各有 `agent:token`、final 各一、執行站沒有。
+- [x] F13. 〔FE〕`agent:token` 進 `liveText`、新 `attempt` 清空、（Task 29 追加）`reset` 也清空、error 時標「中斷」、reduced motion 每 500 ms 更新；`public/replay/tokens.jsonl`。— done when: 測試通過。
+  - 結果：`liveText` 的 token 文字與打字機分開（原本 `applyToken` 寫進同一個 key，會被打字機的 `set`／`clear` 覆蓋）：新的 `TokenView`（task、attempt、seq、text、final、truncated、interrupted）、`tokens()`／`useTokens`、`applyToken`（另一個任務、新 attempt 或 `reset` 重來，重複或過時的 seq 丟棄）、`interruptTokens`、`startTokens`（只清別的任務或已結束的那段；live 與一般通道彼此不保證順序，所以同一趟先到的 token 保留）。`FactoryProvider`：`station:update working` → `startTokens`、`error` → `interruptTokens`。`Bubble`：桌子工作中且有 token 文字時顯示其最後幾行（取代 phase 文字；螢幕閱讀器仍讀 phase 文字），失敗後保留並加「（中斷）」，`truncated` 加「…（以下省略）」；reduced motion 時經新 hook `useThrottled` 每 500 ms 更新整段。型別與 guard 接受 `reset`。`docker-compose.yml` 傳 `MOCK_STREAM_CHUNK_DELAY_MS`（預設 10：15 時 QA 的 Mock 回答約 37 則會碰到 40 則上限而被截斷；README、`.env.example`）。`public/replay/tokens.jsonl`：真後端（Docker、`FORCE_MOCK`、`LIVE_TOKENS`、chunk 10 ms）錄的 task-002，PM 10／SWE 7／QA 28 則、各一個 final、無截斷。測試：`liveText.test.tsx`（既有 3 個改讀 `tokens()`，另加 reset／另一任務／中斷與 startTokens／`useTokens`）、`BubbleTokens.test.tsx`（7）、`tokensReplay.test.ts`（3）、replay fixture 檢查；e2e `tokens.spec.ts`（QA 泡泡串流且文字變長、task-002 落進完成匣、console 乾淨），AC10 a 清單加入 `tokens`。typecheck 綠、vitest 57 檔 675、e2e 60、後端單元 2046 全綠。Docker 實看：PM 先打出「思考中…」約 1.5 秒（Mock 步調），接著泡泡轉為串流文字約 0.9 秒，然後回到 idle。
 
 > **QA 關卡 E**。
+>
+> 結果（2026-12-24）：FAIL → 已處理（使用者：「照你的建議修，F3 選拉長到 0.5 秒，修完 push」）。F1（主要）：後端 `station:update error` 在 `_run_station` 內送出，早於 pump 的最後幾則 token（final 在 node 回傳後才寫），前端 `applyToken` 重建時把 `interrupted` 蓋回 false，真實失敗時「（中斷）」永遠不出現——`liveText` 改為依「這一趟失敗的任務」黏住中斷標記（`interruptTokens(key, taskId)`，到下一個 `startTokens` 或 snapshot 為止），三種到達順序都有測試。F2（測試缺口）：`FactoryProvider` 的 `startTokens`／`interruptTokens` 接線刪掉時 vitest 全過——補 provider 層測試（後端真實順序、退件重做第二趟從 seq 1 開始）。F3：節流 100 ms → 500 ms（plan D16 已改；160 字與 40 則不變）。F4：已無空格時的 reset 改由 final 帶 `reset: true`，被拒模型的文字不會留在泡泡上。F5：`BaseAgent.run` 結束清 sink 補測試；pump reset 分支清 `_truncated` 是死碼（有空格時不可能已截斷），移除。修正後：單元 2050（langgraph）／1788（legacy）、pg 142、vitest 681、e2e 60 全綠。
+>
+> 補（2026-12-28，實際看畫面）：截圖抓到自動測試沒發現的兩個顯示錯誤——(1) 答案停在空行時，失敗的泡泡只剩「（中斷）」（空行佔滿三行）→ 串流文字略過空行；(2) 長句折行後 line-clamp 留前三行，最新的字與「…（以下省略）」被裁掉 → 改為靠底、裁掉開頭。`tokens.spec.ts` 加 4 個量實際版面的測試（中斷／截斷 × 1280／390）。截圖由另一個 agent 驗證（桌機、手機各三輪）通過。vitest 682、e2e 64 全綠。
+>
+> 補二（2026-12-28，使用者同意）：同一批截圖看到的四個問題——（中斷）／（以下省略）在窄泡泡斷成兩行 → 標記不斷行；便條蓋住桌子的 × → 桌上落點上移；便條蓋住完成匣的數字與「失敗 n」→ 落點改在托盤下緣、托盤下方留 18 px；有任務時統計列變高、頁面跳動 → 統計項一律 44 px 高。`tokens.spec.ts` 再加 13 個量版面的測試（1280／768／390／320），在修正前的樣式上會失敗。截圖驗證三輪後通過。維持現狀：便條落下時約 0.1 秒經過數字上方、通知暫時蓋住右下角。vitest 682、e2e 77 全綠。
 
 ## M6b 階段 2b：重啟後從中斷的那一站接著跑（plan §12）
 
-- [ ] 52. 〔BE〕交付檔冪等（前置）：`core/deliverables.py` 新增以 `(task, station, run_no, attempt)` 決定檔名的寫法（**本任務可改 `deliverables.py`**，舊函式保留供檔案模式與既有測試）；DB 模式的 seat node 改用新寫法。測試：同一 `(station, run, attempt)` 寫兩次檔案不增加；檔案模式既有交付檔測試未改且綠。— done when: 通過。
-- [ ] 53. 〔BE〕續跑：啟動時 in_progress 任務若 checkpoint 的 `next` 為 seat node 就 `astream(None, config)` 續跑（否則照 MVP 標 failed）；歷史步驟標「重啟後重做」、新的 `usage_records`；學習註記（`durability`、pending writes、`astream(None, ...)`、與 interrupt 恢復的差異）。整合測試：SWE 執行中關閉 runtime → 重啟 → PM 不重跑、SWE 重跑一次、任務 done、交付檔無重複、歷史一筆 run、花費含兩次 SWE。— done when: 連跑 5 次通過。
+- [x] 52. 〔BE〕交付檔冪等（前置）：`core/deliverables.py` 新增以 `(task, station, run_no, attempt)` 決定檔名的寫法（**本任務可改 `deliverables.py`**，舊函式保留供檔案模式與既有測試）；DB 模式的 seat node 改用新寫法。測試：同一 `(station, run, attempt)` 寫兩次檔案不增加；檔案模式既有交付檔測試未改且綠。— done when: 通過。
+  - 結果：`write_deliverable_at(..., sequence)`（先清掉同一序號、同一 agent 的檔再寫，第二次答案的程式碼區塊較少也不留舊檔）、`last_sequence`、`sequence_of`；`write_deliverable` 不變。**檔名仍是 `NN_<agent>.md`**（特徵化、下載與詳情頁都靠它），`(task, station, run, attempt)` 由序號代表：每次執行開始時記下磁碟上的最大序號（state `deliverable_base`，只在 DB 模式），座位的序號＝基準與本次已交付檔（state `deliverables`）的最大值＋1——只看 checkpoint 裡的 state，所以重做同一趟必得同一序號。五種座位都帶。新檔 `tests/test_deliverables_idempotent.py`（5）：寫兩次不增加、只取代自己的檔、檔名與舊寫法相同、退件與第二次執行的檔名與檔案模式逐字相同。
+- [x] 53. 〔BE〕續跑：啟動時 in_progress 任務若 checkpoint 的 `next` 為 seat node 就 `astream(None, config)` 續跑（否則照 MVP 標 failed）；歷史步驟標「重啟後重做」、新的 `usage_records`；學習註記（`durability`、pending writes、`astream(None, ...)`、與 interrupt 恢復的差異）。整合測試：SWE 執行中關閉 runtime → 重啟 → PM 不重跑、SWE 重跑一次、任務 done、交付檔無重複、歷史一筆 run、花費含兩次 SWE。— done when: 連跑 5 次通過。
+  - 結果：`PipelineGraphRunner.restore_seat`（checkpoint 唯一待跑的 node 是座位才續跑；答案已存、只差 checkpoint 時直接套用不重問）、`run()` 對續跑任務 `astream(None, config)`、`PipelineOrchestrator`／`ProjectPipelines.restore_interrupted`（依 checkpoint 的線分派、排在佇列之前、等待中的編制變更不先套用）、runtime `_recover_in_flight`；`HistoryRecorder.mark_redone` 在該站的步驟加 `note`「重啟後重做」（不改資料表與事件；詳情頁本來就顯示 note）。學習註記：`.next`／`.tasks` 的差別、`astream(None)`、與閘門恢復的差異、`durability`、重做時的冪等。**刻意不做**：執行站（run 座位）被打斷仍標 failed——禁改測試 `test_execution_restart_real.py` 釘住此行為，要改須先問使用者；停在兩站之間（intake、rework、閘門進出、done／fail）也照 MVP 標 failed，因為那些 node 自己寫狀態、發事件，可能只做了一半。**花費**：呼叫中途被砍的那次沒有用量回報，無從計入；已回報用量才被砍的會計兩次。新檔 `tests/test_station_resume.py`（11）、`tests/integration/test_station_resume_pg.py`（3，真 Postgres；含第二條線），連跑 5 次全過。
+
+- [x] 53b. 〔BE＋runner〕執行站被打斷也接著跑（使用者 2026-12-28 決定）。
+  - 結果：`restore_seat` 不再排除 run 座位；從 checkpoint 裡的檔案清單重建工作區、開新沙盒、整站重跑，同樣受 `MAX_RESUMES` 與預算暫停限制。runner 的 `POST /v1/workspaces` 多一個選填 `owner`（專案／任務／座位），同一個 owner 的舊沙盒先刪，不佔名額；接續的任務最多等 runner 60 秒。`test_execution_restart_real.py` 不必改：它用記憶體 checkpointer，重啟後沒有進度可接，照舊標 failed（Task 53 說它釘住此行為，並不準確）。新檔 `test_execution_resume_real.py`（真 runner、真 Postgres、SIGKILL：只砍 backend；兩者都砍、runner 晚回來）、`test_run_station_resume.py`、`runner/tests/test_workspace_owner.py`。runner 自己在指令執行中掛掉而 backend 還活著時，仍以 `error` 結束。
 
 > **QA 關卡 E2**。
+>
+> 結果（2026-12-28）：FAIL → 已修，每項都有回歸測試。F1（退步）：恢復某張任務時出錯使整個專案停擺 → 逐張捕捉，只有那張標 failed。F2（退步）：交付檔資料夾讀不到時任務失敗 → 退回舊的編號方式。F3（自動接續沒有花費上限）：同一次執行最多接續 `MAX_RESUMES = 3` 次（計數存在 checkpoint）、預算暫停時不接續，都標 failed（執行者採保守預設，使用者可改）；`AUTO_START_TASKS=false` 不影響接續，README 註明。F4：「重啟後重做」標記跨到下一次執行 → 執行開始與結束時清除。F5：重寫失敗會丟掉前一份 → 先寫暫存檔再置換。F6：換過引擎或 checkpointer 後接到舊 checkpoint → 比執行開始時間早的 checkpoint 不接續。QA 的 24 個攻擊測試中 23 個通過；剩下 1 個預設砍 8 次都要重新開工，與新上限相反。Docker 實測兩次（SWE 中途 `docker kill`）：斷線提示、重連、PM 不重跑、歷史一筆且只有 SWE 標「重啟後重做」。單元 2074（langgraph）／1794（legacy）、pg 145 全綠。
 
 ## M7 階段 3：匯入＋編制規劃
 
-- [ ] 32. 〔BE〕`TaskWatcher` 忽略第一層為 `source` 的路徑（`_process_file_if_watched`、`_existing_task_files`）；新測試檔（scan_now 與真實 Observer）。— done when: 通過；既有 watcher 測試綠。
-- [ ] 33. 〔BE〕GitHub 下載手動驗證＋網址解析：先 `curl -sI https://codeload.github.com/octocat/Hello-World/tar.gz/master`、`curl -sI https://github.com/octocat/Hello-World/archive/HEAD.tar.gz`、`curl -s https://api.github.com/repos/octocat/Hello-World | grep default_branch`，結果寫進「結果：」（與 plan §8 假設不同就停下來問）；`core/importer.py` 的 `parse_github_url`（≥15 正反例測試）。— done when: 通過。
-- [ ] 34. 〔BE〕本機匯入（plan §8）：`resolve_local_source`、`copy_local_tree`、`config.get_import_root()`；compose 唯讀掛載 `${IMPORT_ROOT:-./imports}`、`.gitignore` 加 `imports/`。測試：`..`、絕對路徑、symlink 逃逸（目錄與檔案）、`.env`、`node_modules`、檔數／單檔／總量上限、失敗不留目錄。— done when: 通過。
-- [ ] 35. 〔BE〕GitHub tarball：`download_github_tarball`（transport 可注入、手動轉址白名單、30 MB／60 秒）、`extract_tarball`（只取 regular file、去第一層、記 sha、`..`／絕對路徑／連結／裝置檔略過）。測試以 `httpx.MockTransport` 與測試內產生的惡意 tar.gz；以 monkeypatch `socket` 證明不連網。— done when: 通過。
-- [ ] 36. 〔BE〕匯入工作：`imports` 表 migration（0002）、`ImportRepository`、`ImportService`（Semaphore、`.import-<uuid>`、rename、`ensure_project`、`import:progress`）、`api/imports.py`。測試（InMemory＋整合）：成功、衝突 409、`IMPORT_ROOT` 未設 409、失敗無殘留、匯入的 repo 含 pending 任務時佇列為空。— done when: 通過。
-- [ ] 37. 〔BE〕掃描：`core/staffing_scan.py`（純函式、總量上限）與三種假 repo 的測試。— done when: 通過。
-- [ ] 38. 〔BE〕提案 schema 與 Mock 規則：`models/staffing.py`（`extra="forbid"`）、`validate_proposal`、`extract_json_block`、`mock_proposal`；測試（Mock 結果逐字、≥10 種不合格、JSON 擷取邊界）。— done when: 通過。
-- [ ] 39. 〔BE〕編制規劃 graph（D19）：`staffing_proposals` 表（0003）、`ProposalRepository`、`core/staffing_graph.py`、`StaffingService`（Postgres checkpointer、thread_id；LLM 用 Task 25b 的 `project_llm_client()`）；學習註記（`Send`、map-reduce、重試迴圈、可編輯 interrupt、再次 interrupt）。測試：Mock 停在 review 且無寫入；scripted LLM 3 次壞 JSON → fallback；accept 寫入；不合格修改再停（§15 待驗證項）；reject；沒有文件跳過 summarize；injection 樣本不影響 provider；專案預設改為 Claude（假 SDK）時 propose 用該 model；整合測試：停在 review 時重建 service 仍可 accept。— done when: 通過；AC23 grep 加上 `staffing_graph.py`。
-- [ ] 40. 〔BE〕staffing API 與事件（plan §7.2）；測試（start → awaiting_review → accept → applied；重複 decision 409；預算暫停 409；同專案第二個 start 409）。— done when: 通過。
-- [ ] F14. 〔FE〕匯入對話框（本機下拉＋子路徑、GitHub 網址＋分支、`lib/importRules.ts` 與後端同規則並測試、進度、完成後切換專案）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成一次本機匯入。
-- [ ] F15. 〔FE〕提案審查（候選桌子半透明、理由與 fallback 標記、逐位編輯（含模型）、增刪、排序、422 錯誤留在畫面、接受後 `agent:joined`）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成「匯入 → 評估 → 修改 → 接受」。
+- [x] 32. 〔BE〕`TaskWatcher` 忽略第一層為 `source` 的路徑（`_process_file_if_watched`、`_existing_task_files`）；新測試檔（scan_now 與真實 Observer）。— done when: 通過；既有 watcher 測試綠。
+  結果（2026-12-28）：watcher 監看的是專案資料夾，所以「第一層」以它為準；經 symlink 給的路徑也認得。`tests/test_task_watcher_source_dir.py` 4 測試；既有 watcher 測試未改、全綠。
+- [x] 33. 〔BE〕GitHub 下載手動驗證＋網址解析：先 `curl -sI https://codeload.github.com/octocat/Hello-World/tar.gz/master`、`curl -sI https://github.com/octocat/Hello-World/archive/HEAD.tar.gz`、`curl -s https://api.github.com/repos/octocat/Hello-World | grep default_branch`，結果寫進「結果：」（與 plan §8 假設不同就停下來問）；`core/importer.py` 的 `parse_github_url`（≥15 正反例測試）。— done when: 通過。
+  結果（2026-12-28）：codeload `tar.gz/master` 200（`application/x-gzip`）；`archive/HEAD.tar.gz` 302 → `codeload…/tar.gz/<sha>`；API `default_branch: master`，三者與 plan §8 相符。一個細節不同：以分支名下載時第一層資料夾是 `<repo>-<分支>`，不含 sha；改讀 tar 檔頭的 `comment`（git archive 寫入的 commit），需求不變。38 個正反例。
+- [x] 34. 〔BE〕本機匯入（plan §8）：`resolve_local_source`、`copy_local_tree`、`config.get_import_root()`；compose 唯讀掛載 `${IMPORT_ROOT:-./imports}`、`.gitignore` 加 `imports/`。測試：`..`、絕對路徑、symlink 逃逸（目錄與檔案）、`.env`、`node_modules`、檔數／單檔／總量上限、失敗不留目錄。— done when: 通過。
+  結果（2026-12-28）：`copy_local_tree` 與 35 共用 `_TreeWriter`（上限、`O_EXCL|O_NOFOLLOW`、出錯移除自己建的目錄）。排除名稱不分大小寫；指定的路徑本身也不能是被排除的資料夾。
+- [x] 35. 〔BE〕GitHub tarball：`download_github_tarball`（transport 可注入、手動轉址白名單、30 MB／60 秒）、`extract_tarball`（只取 regular file、去第一層、記 sha、`..`／絕對路徑／連結／裝置檔略過）。測試以 `httpx.MockTransport` 與測試內產生的惡意 tar.gz；以 monkeypatch `socket` 證明不連網。— done when: 通過。
+  結果（2026-12-28）：不用 `tarfile` 的解壓，逐檔讀寫；另加「解開後總量 500 MB」與單次讀取上限擋 gzip 炸彈；`trust_env=False`，不會帶出 `~/.netrc` 的帳密。32–35 共 155 測試（含既有 watcher）；另以真實的 octocat/Hello-World 手動跑過一次下載與解壓。單元 2174（langgraph）／1894（legacy）。
+- [x] 36. 〔BE〕匯入工作：`imports` 表 migration（0002）、`ImportRepository`、`ImportService`（Semaphore、`.import-<uuid>`、rename、`ensure_project`、`import:progress`）、`api/imports.py`。測試（InMemory＋整合）：成功、衝突 409、`IMPORT_ROOT` 未設 409、失敗無殘留、匯入的 repo 含 pending 任務時佇列為空。— done when: 通過。
+  結果（2026-12-28）：遷移編號是 0004（0002、0003 已被執行站用掉）；`staffing_proposals` 因此會是 0005。`core/import_service.py`：資料先放 `.import-<uuid>/` 再一次 rename；重啟後舊的匯入標 failed、只清自己的暫存目錄；啟動時不碰資料庫（第一次用到匯入功能才收尾舊的列）。DB 裡有同名舊紀錄時也回 409。檔案模式回 409。`import:progress` 另帶 `project_id`、`error`。依 0002、0003 的前例更新 `test_db_models.py`、`test_migrations.py` 的表格清單與版本號。單元 2209（langgraph）／1929（legacy）、pg 150 全綠。
+- [x] 37. 〔BE〕掃描：`core/staffing_scan.py`（純函式、總量上限）與三種假 repo 的測試。— done when: 通過。
+  結果（2026-12-28）：`core/staffing_scan.py`；最多 6 份文件、合計 24,000 字。
+- [x] 38. 〔BE〕提案 schema 與 Mock 規則：`models/staffing.py`（`extra="forbid"`）、`validate_proposal`、`extract_json_block`、`mock_proposal`；測試（Mock 結果逐字、≥10 種不合格、JSON 擷取邊界）。— done when: 通過。
+  結果（2026-12-28）：`models/staffing.py`；提案 2–6 席；`llm` 只接受人填的，模型寫的會被擋下；提案不能新增執行站，但可以沿用專案已有的。
+- [x] 39. 〔BE〕編制規劃 graph（D19）：`staffing_proposals` 表（0003）、`ProposalRepository`、`core/staffing_graph.py`、`StaffingService`（Postgres checkpointer、thread_id；LLM 用 Task 25b 的 `project_llm_client()`）；學習註記（`Send`、map-reduce、重試迴圈、可編輯 interrupt、再次 interrupt）。測試：Mock 停在 review 且無寫入；scripted LLM 3 次壞 JSON → fallback；accept 寫入；不合格修改再停（§15 待驗證項）；reject；沒有文件跳過 summarize；injection 樣本不影響 provider；專案預設改為 Claude（假 SDK）時 propose 用該 model；整合測試：停在 review 時重建 service 仍可 accept。— done when: 通過；AC23 grep 加上 `staffing_graph.py`。
+  結果（2026-12-28）：遷移編號是 0005。另分出 `core/staffing_ops.py`（graph 對外的動作）。§15 的「再次 interrupt」驗證可行：不合格的修改走回 review 會再停一次。等待審核的提案重啟後可繼續決定；還在評估中的重啟後標 failed。QA 關卡 F 後：新 agent 與座位在同一個交易寫入（座位先寫成 pending，重啟會接完）；中斷的接受沒有寫入時以最新的決定為準，已經生效時回 `decision_used: false`；提案可以沿用專案已有的 agent（只寫 id）。依前例更新 `test_checkpointing.py`（AC23 名單，本任務要求）、`test_db_models.py`、`test_migrations.py`。
+- [x] 40. 〔BE〕staffing API 與事件（plan §7.2）；測試（start → awaiting_review → accept → applied；重複 decision 409；預算暫停 409；同專案第二個 start 409）。— done when: 通過。
+  結果（2026-12-28）：比 plan 多一個 `GET /staffing`（回還沒決定的提案 id），畫面重新整理後才接得回來。單元 2284（langgraph）／1985（legacy）、pg 157 全綠。
+- [x] F14. 〔FE〕匯入對話框（本機下拉＋子路徑、GitHub 網址＋分支、`lib/importRules.ts` 與後端同規則並測試、進度、完成後切換專案）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成一次本機匯入。
+  結果（2026-12-28）：進度用輪詢 `GET /api/imports/{id}`（斷線、關掉面板都會等到結果；關掉後完成只跳通知，不強制切換專案）。實測時發現沒有任何專案的伺服器會永遠停在「連線中…」，改成「還沒有專案」加上怎麼做。獨立 Docker 環境（`FORCE_MOCK=true`）以瀏覽器完成本機匯入與 GitHub 匯入（octocat/Hello-World）。
+- [x] F15. 〔FE〕提案審查（候選桌子半透明、理由與 fallback 標記、逐位編輯（含模型）、增刪、排序、422 錯誤留在畫面、接受後 `agent:joined`）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成「匯入 → 評估 → 修改 → 接受」。
+  結果（2026-12-28）：`StaffingPanel.tsx`，進度用輪詢；重新整理、關掉面板後提案還在，未送出的修改不保留。Docker（`FORCE_MOCK=true`，獨立環境）以瀏覽器走完匯入 → 評估 → 422 → 修改 → 接受 → 新編制執行任務。同時修正匯入畫面獨立驗證的發現：手機轉向會清空面板、匯入中失去鍵盤焦點、失敗後專案 id 不再跟著來源。
 
-> **QA 關卡 F**。
+> **QA 關卡 F**：通過（2026-12-28，第三輪）。已知限制：接受提案的交易剛寫入後資料庫就中斷，而且回復也寫不進去時，畫面會說套用失敗，但重啟後會換上該編制；資料庫中斷時 `GET /api/imports/{id}` 回 500。
 
 ## M8 階段 4：多條 pipeline（序列）
 
-- [ ] 41. 〔BE〕多條編制與選線：`validate_lineup` 放寬到 ≤3 條、恰一條 default；`route` 規則；`tasks.pipeline_id`；選線純函式與表格測試；envelope `pipeline_id`（**本任務可改 `core/ws_manager.py`**：`make_event`／`broadcast` 加有預設值的參數，None 時不加 key）。— done when: `test_ws_manager.py` 未改且綠；新測試通過。
-- [ ] 42. 〔BE〕orchestrator 依任務選線、graph 快取、`current_pipeline_id`、snapshot `pipelines[].stations`；測試兩條線交錯派發的事件與 envelope。— done when: 通過。
-- [ ] 43. 〔BE〕`POST`／`DELETE /pipelines`、任務建立的 `pipeline`；測試。— done when: 通過。
-- [ ] F16. 〔FE〕樓層（一條線一層、手機分頁切換、有動靜的分頁圓點）、同一 agent 多層分身、便條牆依線分段、3×8 桌版面（AC10 d）。— done when: 測試與 e2e 通過。
+> **與執行站的接合（使用者 2026-12-04 確認）**：以下任務在原內容之外，加做 plan §10.2a 的對應項：41 加 E-d（每線驗證）；42 加 E-a 階段 4 的部分（每張任務依所屬線設定提示模式）與 E-f；43 加「關閉執行站檢查所有線」；45 加 E-a 階段 5 的部分（每線獨立實例含 RunAgent）；46 不變；47 加 AC-MP1（真 runner，兩線同時進執行站）；F16／F17 加 E-e 與 AC-MP3。新增 47b〔BE＋runner〕E-b 沙盒容量（預設 3、backend 端逾時大於 runner 排隊上限）與 AC-MP2 的測試。
+
+先做（不依賴多條線，單線也受益）：
+- [x] 40a. 〔BE〕每個執行座位自己的設定（plan §10.2a E-c、E-c1、E-c2）：Alembic 0003 `agents.execution`；`GET／PUT /agents/{id}/execution`（含 `null` 回到跟預設）；RunAgent 與徽章用「自己的 ?? 專案預設」；專案 `PUT /execution` 意義改為總開關＋預設值。— done when: 單元＋pg 整合測試（含 AC-MP5：沒設定的 run agent 行為不變）通過；執行站原有測試全綠。
+- [x] 40b. 〔BE〕一條線多個 run 座位（E-c3）：SWE 的檔案清單說明含所有後續 run 座位的範本提示；QA 收到依序串起的報告；Mock 合併檔案清單；任一失敗退回最近的 make。— done when: 單元測試＋真 runner 整合測試（Go＋Java 同線，AC-MP4 的單線部分）通過；沒有 run 座位或只有一個時 prompt 逐字不變。
+- [x] 40c. 〔FE〕「執行環境」面板的設定對象（E-c4）：專案預設／各執行 agent（跟預設或自訂、一鍵回預設）。— done when: 元件測試、`e2e:exec` 加一段「兩個執行 agent 不同映像檔」。
+
+- [x] 41. 〔BE〕多條編制與選線：`validate_lineup` 放寬到 ≤3 條、恰一條 default；`route` 規則；`tasks.pipeline_id`；選線純函式與表格測試；envelope `pipeline_id`（**本任務可改 `core/ws_manager.py`**：`make_event`／`broadcast` 加有預設值的參數，None 時不加 key）。— done when: `test_ws_manager.py` 未改且綠；新測試通過。
+- [x] 42. 〔BE〕orchestrator 依任務選線、graph 快取、`current_pipeline_id`、snapshot `pipelines[].stations`；測試兩條線交錯派發的事件與 envelope。— done when: 通過。
+- [x] 43. 〔BE〕`POST`／`DELETE /pipelines`、任務建立的 `pipeline`；測試。— done when: 通過。
+- [x] F16. 〔FE〕樓層（一條線一層、手機分頁切換、有動靜的分頁圓點）、同一 agent 多層分身、便條牆依線分段、3×8 桌版面（AC10 d）。— done when: 測試與 e2e 通過。
 
 > **QA 關卡 G**。
 
 ## M9 階段 5：平行（每條線同時各一張；同一條線內一次一張）
 
-- [ ] 44. 〔BE〕`ProjectPipelines` 外觀物件：每條線一個 orchestrator（各自佇列與 worker）、`enqueue` 選線、`approve`／`reject` 找持有閘門的線、合併 snapshot（`pipeline` 仍為 default 線）。測試（InMemory）：既有介面行為不變。— done when: 通過；`test_api.py` 綠。
-- [ ] 45. 〔BE〕每線獨立 agent 實例、watcher／importer 的 callback 改走外觀物件、啟動恢復依 `pipeline_id` 分派、`_refresh_from_store` 在各線 worker 都生效。— done when: 測試通過。
-- [ ] 46. 〔BE〕`ProjectBudgetGuard`（sticky、只發一次 critical）；用量寫入以 `pg_advisory_xact_lock` 序列化。— done when: 兩線同時超標只一則 alert 的測試通過。
-- [ ] 47. 〔BE〕整合測試：兩線各一個閘門任務同時停住並分別 approve；兩線 50 個任務無狀態遺失；同一條線同時只有一張在跑；共用 `AsyncPostgresSaver` 的併發（§10.2 待驗證項）。— done when: 連跑 5 次通過。
-- [ ] F17. 〔FE〕多張便條同時飛（每層一張）、reducer 依 envelope `pipeline_id` 分流的測試。— done when: 通過。
+- [x] 44. 〔BE〕`ProjectPipelines` 外觀物件：每條線一個 orchestrator（各自佇列與 worker）、`enqueue` 選線、`approve`／`reject` 找持有閘門的線、合併 snapshot（`pipeline` 仍為 default 線）。測試（InMemory）：既有介面行為不變。— done when: 通過；`test_api.py` 綠。
+- [x] 45. 〔BE〕每線獨立 agent 實例、watcher／importer 的 callback 改走外觀物件、啟動恢復依 `pipeline_id` 分派、`_refresh_from_store` 在各線 worker 都生效。— done when: 測試通過。
+  - 禁改例外（QA 關卡 H F2 補記，2026-12-15 使用者同意）：Task 44、45 修改了既有測試 `backend/tests/test_api_pipelines.py` 3 處期望值（202 → 200）並補斷言——每條線的編制調整只等**自己那條線**的任務，另一條線有任務在跑時不再延後；屬語意隨規格更新，當時應先停下來問而未記錄，此處補記。
+- [x] 46. 〔BE〕`ProjectBudgetGuard`（sticky、只發一次 critical）；用量寫入以 `pg_advisory_xact_lock` 序列化。— done when: 兩線同時超標只一則 alert 的測試通過。
+- [x] 47. 〔BE〕整合測試：兩線各一個閘門任務同時停住並分別 approve；兩線 50 個任務無狀態遺失；同一條線同時只有一張在跑；共用 `AsyncPostgresSaver` 的併發（§10.2 待驗證項）。— done when: 連跑 5 次通過。
+  - 結果：`tests/integration/test_pipelines_parallel_pg.py`（2 個測試）與 `test_pipelines_parallel_real.py`（兩線同時跑 sandbox，歸 execution job）以 `CI=true` 各連跑 5 次全過；共用 `AsyncPostgresSaver` 的併發驗證無誤、結束後無殘留 thread。`ProjectPipelines._make` 加檢查：orchestrator 建錯線時拋 `ValueError`（單元測試覆蓋）。
+- [x] 47b. 〔BE＋runner〕E-b 沙盒容量（plan §10.2a E-b；2026-12-04 須知已列、當時漏寫成任務，2026-12-15 補）：runner `RUNNER_MAX_WORKSPACES` 預設改 3（＝線數上限）；`RemoteRunner` 建立工作區的逾時大於 runner 排隊上限；AC-MP2 的測試。— done when: 三線同時進執行站都成功；容量 1 時第二個排隊後成功、不失敗（真 runner 整合測試）。
+  - 結果：預設 2 → 3（`runner/app.py`、`runner/sandbox.py`、`compose.runner.yml`、`.env.example`、README）；`CREATE_TIMEOUT_S`（1200 s）本來就大於排隊上限（900 s），以測試釘住。新檔 `tests/integration/test_pipelines_capacity_real.py`（歸 execution job）：三線同時各跑一張、三個沙盒同時存在（peak 3，舊預設會是 2 而失敗）、全通過、無殘留；容量 1 時兩線都通過且同時最多一個沙盒（第二個排隊）。runner 自己的測試改為驗新預設（第 4 個排隊）。AC-MP2 已由 Task 42 的 `test_pipeline_lines.py` 覆蓋。runner 測試 65、capacity 測試 3 全綠。
+
+> **2026-12-13 追加（使用者 2026-12-15 確認，不拆分；依規則選到的線不回寫 DB）**：plan §10.1／§10.2 只排了「一條線一層樓」的顯示，漏了管理線的畫面——後端 `POST`／`PUT`／`DELETE /pipelines` 與任務的 `pipeline` 欄位都有，前端卻只能改 `main`。以下 43b、F16b 補上，排在 F17 之前。
+
+- [x] 43b. 〔BE〕補前端需要的欄位：(1) `pipeline:updated` 的 `pipeline` 帶 `route` 與 `is_default`（現在只有 `id／name／seats`，改 route 前端收不到）；(2) 任務的線：前端要看得出任務屬於哪條線。不改選線邏輯、不回寫依規則選到的線。— done when: 單元測試＋pg 整合測試；`test_api.py`、`test_ws_manager.py` 未改且綠。
+  - 結果：(1) 只在專案有 2 條以上的線時加 `route`／`is_default`（單線時與以前逐字相同——`test_live_events.py` 以完全相等斷言單線的 payload，屬禁改檔；與 envelope `pipeline_id` 同一慣例）。`PipelineOrchestrator._pipeline_payload` 統一三處發送點；`ProjectPipelines` 經 `line_meta` 提供各線的規則與預設。(2) 不需改後端：`task.pipeline_id` 在明確指定時已存在（未指定時沒有這個 key），`GET /tasks/{id}` 的 `runs[].pipeline_id` 已是實際跑的線——原訂的 `ran_on` 取消，以測試釘住此契約。新檔 `tests/test_pipeline_line_meta.py`（4 個）；單元 1988（langgraph）／1737（legacy）、pg 整合 142 全綠。
+- [x] F16b. 〔FE〕線的管理（依 43b）：
+  - `net/api.ts`：`createPipeline`（POST，201 `{pipeline, effective}`）、`deletePipeline`（DELETE，200 `{pipeline_id, effective}`）；`PutPipelineRequest` 改成 `{seats?, name?, route?}` 至少一項；`NewTaskRequest.pipeline?`；`LIMITS.pipelines = 3`；`stubApi` 名單補上。
+  - reducer：`pipeline:updated` 採用事件帶的 `route`／`is_default`（單線時事件不帶，沿用舊值）。
+  - 新面板「生產線」（`Panel` 加 `lines`，工具列一個按鈕，沿用 `Sheet` 與 `ExecutionPanel` 的 200／202／409／422 處理）：列出各線（名稱、座位、規則、預設標記）；新增線（名稱、可選 id、從現有 agent 依序挑座位、規則：優先級多選＋標題正規式）；改名、改規則；刪除（`ConfirmDialog`，預設線不給刪，忙碌中顯示 409 原因，刪除後說明「排隊中的任務改走預設線」）；滿 3 條時新增按鈕停用並說明。本地驗證沿用 `validateSeats`，另加名稱必填、id 規則、正規式可編譯。
+  - 派任務表單：有 2 條以上的線時多一個「生產線」下拉，預設「依規則自動選」（不送 `pipeline`）。任務詳情顯示所屬線（有 `pipeline_id` 就用它；沒有時顯示「依規則」＋最近一次 run 的 `runs[0].pipeline_id`）。
+  - 座位編輯依樓層：`useLineup` 的動作都帶 `pipelineId`（拿掉寫死的 `MAIN_PIPELINE`，預設用 `defaultLineId()`）；Desk「×」把樓層 id 往上傳；新增 agent 表單有 2 條以上的線時可選要坐哪條線，「排在誰後面」依所選的線列出座位；Bench「回座」有多條線時先選線。滿席判斷依該線。
+  - replay 模式：`fakeServer` 的 `fakeSetSeats`／`fakeCreateAgent`／`fakeDeleteAgent`／`pendingEvent` 改成依線，另加假的新增／刪除線（`pipeline:updated`、`pipeline:removed`）。
+  - 測試：api、reducer、fakeServer、各元件（含 422 欄位錯誤、409、滿 3 條、預設線不可刪、單線時不出現選線下拉）；e2e（replay、離線）一段「新增快線 → 出現第二層 → 在快線移除一位 → 刪除快線 → 回到一層」。
+  - — done when: typecheck、vitest、e2e 全綠；`FORCE_MOCK=true` 的 Docker 下在畫面上完成「新增快線（critical 規則）→ 派一張 critical、一張 medium → 兩層各一張同時跑 → 刪除快線」，全程不用 curl。
+  - 結果：新面板 `components/panels/LinesPanel.tsx`（列表、新增、編輯、刪除；編輯也可改座位——板凳只列「哪條線都沒坐」的同事，要把主線的 QA 也排進快線只能在這裡）；`useLineup` 全部動作帶線（`seatsOf`／`defaultLine`，新增 `createPipeline`／`updatePipeline`（座位、名稱、規則一次送）／`deletePipeline`）；replay 改依線：某線的座位調整只等該線的任務（`selectLineTaskId`）。派任務表單有「依規則自動選」並預覽會走哪條線（`lib/lines.ts` 鏡像後端 `select_pipeline`）；任務詳情顯示「X（指定）」或「依規則（這次跑在「X」）」。typecheck 綠、vitest 54 檔 644 個全綠（新增 `lib/lines.test.ts`、`state/linesReducer.test.ts`、`LinesPanel.test.tsx`、`lineChoice.test.tsx`）、e2e 55 個全綠（新增 `tests/e2e/lines.spec.ts`；「panels stay inside the screen」加入生產線面板）。Docker（`FORCE_MOCK=true`）只用畫面：刪除忙碌中的快線 → 409 提示「任務 task-006 正在這條線上」；在桌上 approve 兩個閘門 → 刪除快線 → 新增快線（緊急規則）→ 派一張緊急（預覽「會走快線」）、一張中 → 兩層同時工作（進行中 2）→ 詳情「依規則（這次跑在「快線」）」→ 刪除快線，回到一層。
+
+- [x] F17. 〔FE〕多張便條同時飛（每層一張）、reducer 依 envelope `pipeline_id` 分流的測試。— done when: 通過。
+  - 結果：分流與每層的便條定位在 F16 已就緒（`lineOfEvent`、`deskKey`、`spotSelector` 以 `data-floor` 限定托盤）；本任務補：(1) 修正 `task:created` 會清掉**所有**樓層已完成的便條——平行時主線派新任務會把快線剛落進完成匣、還在歡呼的便條掃掉；改成只清同一層（單線／舊錄製檔行為不變）。(2) `backend/scripts/record_ws.py` 保留 envelope 的 `pipeline_id`（有才寫，舊錄製逐字不變；新測試 `tests/test_record_ws_lines.py`）。(3) 以真實後端（Docker、`FORCE_MOCK=true`）錄下兩線平行：`public/replay/recorded-parallel.jsonl`（快線 critical、主線 medium 交錯；每個任務事件都帶線）。(4) 測試 `state/parallelNotes.test.tsx`：錄製檔逐筆經 reducer——兩個 PM 同時工作各在自己樓層、同一個 SWE 兩張桌子各做不同任務（AC-MP3）、執行站紀錄只在主線任務、結束時各自落進自己樓層的完成匣；另一層的新任務不清本層完成便條（未修正時失敗）；兩張便條在同一次 render 各自從本層待辦匣飛到本層桌子。e2e `lines.spec.ts` 播 `recorded-parallel`：兩層便條同時在各自桌上、同一 SWE 兩層同時工作、都落地、console 乾淨；AC10 a 的無橫向捲軸清單加入此錄製檔。typecheck 綠、vitest 55 檔 657 個、e2e 57 個、後端單元 1989 全綠。
 
 > **QA 關卡 H**。
+>
+> 結果（2026-12-15）：CONCERN → 已處理。F1（刪線與同線新任務同時發生：先刪 DB 再停線，中間有 await，任務開跑後停線失敗回 500、DB 與記憶體不一致）——改為先停線（忙碌檢查與移除之間無 await）再刪 DB，仍忙碌回 409；`PipelineOrchestrator.enqueue` 在事件迴圈本身呼叫時直接入列（跨執行緒才經 `call_soon_threadsafe`），刪線時一定找得到剛排進來的任務並轉走。回歸測試 `tests/test_line_removal_race.py`（DB 延遲 0／0.01／0.05 秒、enqueue 後立即刪線；修正前 3 個失敗）。F4（snapshot `live` 的 `<line>/<seat>` 鍵無測試，mutation B8 存活）——`tests/test_live_keys_lines.py`，B8 現在會被抓到。F2 補記於 Task 45 下的禁改例外。F3（commit 帶 `Co-Authored-By`）使用者決定維持現狀。修正後：單元 1994（langgraph）／1738（legacy）、pg 整合 142、真 runner 執行整合 24 全綠（第一次跑 `test_execution_restart_real.py` 的 `containers.list` 未用 `sparse=True`，碰到自行移除的沙盒而 NotFound——既有的測試競態，單獨與整套重跑皆過）。
 
 ## M10 階段 6：拆程序＋Redis（使用者定案保留、排最後；開始前 Lead 依當時程式碼展開任務）
 
@@ -248,5 +307,6 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 ## 選配（不在 MVP；開始前先問）
 
 - [ ] O1. 〔BE〕唯讀狀態檔（plan §17 O1）：DB 狀態節流後輸出成 `projects/<p>/tasks.status.yaml`，檔頭註明自動產生；測試：watcher 不會匯入它、tasks.yaml 不被修改。
-- [ ] O2. 〔BE＋FE〕取消待辦任務（plan §17 O2）：`DELETE /tasks/{tid}`（只限 pending）、佇列項目略過；便條卡片上的「取消」。
+- [x] O2. 〔BE＋FE〕取消待辦任務（plan §17 O2）：`DELETE /tasks/{tid}`（只限 pending）、佇列項目略過；便條卡片上的「取消」。
+  - 結果：沒跑過的任務直接刪除；**重跑中的任務只取消這次重跑**，回到上次結果、歷史保留（計畫沒寫，刪掉會丟歷史）。`tasks.yaml`／`TODO.md` 來的任務記在 `projects.settings.cancelled_tasks`（id → 各筆內容雜湊，和刪除同一個交易），重啟或檔案變動都不會再匯入，直到該筆內容被改。worker 取件與取消用同一把鎖，不會取消到正要開始的任務；佇列中的舊項目實際移除；**取消過的 id 不再發給新任務**（QA：舊視窗會用同一個 id 取消到別張任務）。沒有執行紀錄的已完成任務重跑時先補一筆紀錄，取消重跑才回得去。新增一個事件 `task:cancelled`（只增不改），讓其他視窗同步。按鈕在便條卡片與任務詳情，檔案模式與回放不顯示。
 - [ ] O4. 〔BE〕清除孤兒專案資料（plan §17 O4）：`scripts/prune_projects.py --dry-run／--yes`；測試。

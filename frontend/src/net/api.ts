@@ -9,6 +9,9 @@ import type {
   ApiErrorBody,
   ApproveResponse,
   DeleteAgentResponse,
+  AgentExecutionPutResponse,
+  AgentExecutionSettings,
+  AgentExecutionView,
   ExecutionOverview,
   ExecutionSettingsView,
   ExecutionPutResponse,
@@ -17,10 +20,16 @@ import type {
   HistoryQuery,
   HistoryResponse,
   ImportAgentsResponse,
+  ImportSource,
+  ImportStatusResponse,
+  LocalDirsResponse,
   NewAgentRequest,
   NewAgentResponse,
   NewTaskRequest,
   NewTaskResponse,
+  NewPipelineRequest,
+  NewPipelineResponse,
+  DeletePipelineResponse,
   PipelinesResponse,
   ProjectsResponse,
   PutPipelineRequest,
@@ -29,6 +38,9 @@ import type {
   PutSettingsResponse,
   RejectResponse,
   RerunResponse,
+  StaffingDecision,
+  StaffingResult,
+  StaffingView,
   StartResponse,
   SettingsResponse,
   TaskDetailResponse,
@@ -36,6 +48,7 @@ import type {
   UpdateAgentRequest,
   UpdateAgentResponse,
 } from "../types/api";
+import type { TaskRecord } from "../types/events";
 
 export type ApiFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -132,6 +145,16 @@ export function createApi(fetchImpl?: ApiFetch) {
   return {
     health: () => get<HealthResponse>("/api/health"),
     projects: () => get<ProjectsResponse>("/api/projects"),
+    localDirs: () => get<LocalDirsResponse>("/api/imports/local-dirs"),
+    startImport: (req: { project_id: string; source: ImportSource }) => send<{ import_id: string }>("POST", "/api/imports", req),
+    importStatus: (id: string) => get<ImportStatusResponse>(`/api/imports/${enc(id)}`),
+
+    /** The project's unfinished staffing proposal, if any. */
+    openStaffing: (project: string) => get<{ proposal_id: string | null }>(`${p(project)}/staffing`),
+    startStaffing: (project: string) => send<{ proposal_id: string }>("POST", `${p(project)}/staffing`),
+    staffing: (project: string, id: string) => get<StaffingView>(`${p(project)}/staffing/${enc(id)}`),
+    decideStaffing: (project: string, id: string, decision: StaffingDecision) =>
+      send<StaffingResult>("POST", `${p(project)}/staffing/${enc(id)}/decision`, decision),
 
     tasks: (project: string) => get<TasksResponse>(`${p(project)}/tasks`),
     createTask: (project: string, req: NewTaskRequest) => send<NewTaskResponse>("POST", `${p(project)}/tasks`, req),
@@ -140,6 +163,8 @@ export function createApi(fetchImpl?: ApiFetch) {
     reject: (project: string, taskId: string, note = "") =>
       send<RejectResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/reject`, { note }),
     start: (project: string, taskId: string) => send<StartResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/start`),
+    /** `task` is null when it is gone, or the task with its earlier result (only a rerun was called off). */
+    cancelTask: (project: string, taskId: string) => request<{ task: TaskRecord | null }>("DELETE", `${p(project)}/tasks/${enc(taskId)}`),
     rerun: (project: string, taskId: string) => send<RerunResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/rerun`),
     /** Absolute-path helpers for links (logs, deliverables come with their own URLs in the detail). */
     tasksExportUrl: (project: string) => `${p(project)}/tasks/export`,
@@ -157,6 +182,10 @@ export function createApi(fetchImpl?: ApiFetch) {
     pipelines: (project: string) => get<PipelinesResponse>(`${p(project)}/pipelines`),
     putPipeline: (project: string, pipelineId: string, req: PutPipelineRequest) =>
       send<PutPipelineResponse>("PUT", `${p(project)}/pipelines/${enc(pipelineId)}`, req),
+    createPipeline: (project: string, req: NewPipelineRequest) =>
+      send<NewPipelineResponse>("POST", `${p(project)}/pipelines`, req),
+    deletePipeline: (project: string, pipelineId: string) =>
+      request<DeletePipelineResponse>("DELETE", `${p(project)}/pipelines/${enc(pipelineId)}`),
 
     settings: (project: string) => get<SettingsResponse>(`${p(project)}/settings`),
     putSettings: (project: string, req: PutSettingsRequest) =>
@@ -168,6 +197,13 @@ export function createApi(fetchImpl?: ApiFetch) {
     /** Replace the project's execution settings (the whole object). */
     putExecution: (project: string, settings: ExecutionSettingsView) =>
       send<ExecutionPutResponse>("PUT", `${p(project)}/execution`, settings),
+    /** A run agent's own execution settings (or null) and what it really runs with. */
+    agentExecution: (project: string, agent: string) =>
+      get<AgentExecutionView>(`${p(project)}/agents/${enc(agent)}/execution`),
+    /** Give a run agent its own settings (the whole object), or null to follow the project's again. */
+    putAgentExecution: (project: string, agent: string, settings: AgentExecutionSettings | null) =>
+      // `request`, not `send`: `send` turns a missing body into {}, and null here means "follow the default".
+      request<AgentExecutionPutResponse>("PUT", `${p(project)}/agents/${enc(agent)}/execution`, settings),
     executionTemplates: () => get<{ templates: ExecutionTemplate[] }>("/api/execution/templates"),
 
     /** Replay mode: the recorded note-wall data (public/replay/history.json). */

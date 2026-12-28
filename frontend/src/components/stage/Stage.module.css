@@ -10,3 +10,16 @@
   box-shadow: inset 0 2px 8px rgba(27, 32, 56, .07), var(--shadow-1);
 }
 .empty { margin: 0; text-align: center; color: var(--ink-soft); }
+
+/* Floor tabs (phone, several lines). Each tab is at least 44 px tall and wide (plan §11.5). */
+.tabs { display: flex; gap: var(--sp-2, 8px); overflow-x: auto; margin: -4px 0 0; padding-bottom: 2px; }
+.tab {
+  position: relative; min-height: 44px; min-width: 44px; padding: 0 var(--sp-3, 12px);
+  border: 1px solid var(--line); border-radius: var(--r-pill, 999px); background: var(--surface);
+  color: var(--ink); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer;
+}
+.tab[aria-selected="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.dot {
+  position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent, #ff7a45); box-shadow: 0 0 0 2px var(--surface);
+}

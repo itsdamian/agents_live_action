@@ -6,7 +6,7 @@ Runs one task through the same PM -> SWE -> QA flow as the legacy loop in
 stay in the orchestrator's shared helpers; the graph only decides what runs
 next. See ``specs/langgraph-pipeline/plan.md``.
 
-This is the only production module that imports ``langgraph``.
+With ``checkpointing.py`` and ``staffing_graph.py`` the only production modules that import ``langgraph``.
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ import asyncio
 import logging
 import operator
 import queue
+from collections.abc import Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -24,8 +26,10 @@ from langgraph.types import Command, interrupt
 
 from agents.custom_agent import parse_verdict
 from agents.qa_agent import QAAgent
+from core.deliverables import sequence_of
 from core.execution.manifest import parse_manifest
-from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, STATION_PM, STATION_QA, STATION_SWE
+from core.pipeline import EVENT_AGENT_PHASE, EVENT_AGENT_TOKEN, EVENT_RUN_EXECUTED, STATION_PM, STATION_QA, STATION_SWE
+from core.token_pump import TokenPump
 from models.lineup import DEFAULT_LINEUP, Lineup, Seat
 from models.task import Status, Task
 
@@ -33,6 +37,12 @@ if TYPE_CHECKING:
     from core.pipeline import PipelineOrchestrator
 
 logger = logging.getLogger(__name__)
+
+# How often one run of a task may go on after a restart. A task that brings the backend down each time
+# would otherwise be started, and billed, again without end (the container restarts by itself).
+MAX_RESUMES = 3
+# How long the execution station of a resumed task waits for a runner that is still starting.
+RESUMED_RUNNER_WAIT_S = 60
 
 # Marker for PipelineGraphRunner._drive: the graph already waits at an interrupt, so the first
 # step is to wait for the decision, not to stream.
@@ -69,6 +79,11 @@ class PipelineState(TypedDict, total=False):
     # -- execution station (only set by a run seat) --
     run_passed: bool  # verdict of the run seat that just ran (kept apart from check_passed)
     run_attempts: Annotated[dict[str, int], merge_dicts]  # passes of each run seat in this task
+    # -- several lines (plan 10.1): set only for a task on a line other than the default --
+    pipeline_id: str
+    # -- DB mode (Task 52): the highest deliverable number on disk when this run started --
+    deliverable_base: int
+    resumes: int  # how often this run went on after a restart (phase 2b, at most MAX_RESUMES)
 
 
 PHASES_PER_SEAT = 3
@@ -335,8 +350,17 @@ class PipelineGraphRunner:
         # Progress channel of a running run seat, by task id: the RunAgent's worker thread puts
         # command progress here and with_phases drains it on the event loop (thread-safe queue).
         self._progress: dict[str, queue.SimpleQueue] = {}
+        # Token sink of the seat running for a task (plan D16, Task 31): with_phases registers a
+        # TokenPump's sink here while a live listener is attached; the seat node hands it to
+        # _run_station. Absent: the agent calls its LLM exactly as before.
+        self._token_sinks: dict[str, object] = {}
         self._lineup = DEFAULT_LINEUP
         self._graph = self._compiled(DEFAULT_LINEUP)
+
+    def compiled(self, lineup: Lineup):
+        """The compiled graph of ``lineup`` (built once per signature; may raise)."""
+
+        return self._compiled(lineup)
 
     def _compiled(self, lineup: Lineup):
         key = lineup.signature()
@@ -373,6 +397,28 @@ class PipelineGraphRunner:
     def _task(self, state: PipelineState) -> Task:
         return self._live_tasks[state["task_id"]]
 
+    def _token_kw(self, task: Task) -> dict:
+        """``{"on_token": sink}`` while with_phases streams this task's seat, else nothing."""
+
+        sink = self._token_sinks.get(task.id)
+        return {} if sink is None else {"on_token": sink}
+
+    @staticmethod
+    def _sequence_kw(state: PipelineState) -> dict:
+        """``{"sequence": n}`` for the seat's deliverable (Task 52), nothing in file mode.
+
+        n follows the files this run has delivered up to the checkpoint the seat started from, so
+        a seat that runs again after a restart gets the number it had and replaces its own files.
+        """
+
+        # LangGraph 學習: node 重做時拿到的 state 和第一次完全相同（都來自同一個 checkpoint），
+        # 所以只用 state 算出來的東西（這裡是檔名序號）重做幾次都一樣——這就是讓副作用冪等的方法。
+        # 若改看磁碟上現有的檔案，第一次寫的檔會讓序號往後跳，重做就多出一份。
+        base = state.get("deliverable_base")
+        if base is None:
+            return {}
+        return {"sequence": max([base, *map(sequence_of, state.get("deliverables") or [])]) + 1}
+
     # -- nodes ------------------------------------------------------------------
     # LangGraph 學習: node 是一個接收 state、回傳「state 更新」的函式；
     # 回傳的 dict 只含要改的欄位，其餘欄位不變。
@@ -404,11 +450,11 @@ class PipelineGraphRunner:
             for key in ("approval_feedback", "review_feedback"):
                 if state.get(key):
                     context[key] = state[key]
-        result = await self._orch._run_station(STATION_PM, task, context=context or None)
+        result = await self._orch._run_station(STATION_PM, task, context=context or None, **self._token_kw(task))
         if not result.success:
             return {"error": result.error or "PM agent failed"}
         task.pm_output = result.output
-        paths = await self._orch._persist_deliverable(task, STATION_PM, result.output)
+        paths = await self._orch._persist_deliverable(task, STATION_PM, result.output, **self._sequence_kw(state))
         # PM holds the gate when it is the last make seat (after_swe) or the last seat with no
         # check (after_qa), plan D17: (pm, qa), (pm,).
         update = {"pm_output": result.output, "gate_station": STATION_PM, "deliverables": paths}
@@ -424,11 +470,11 @@ class PipelineGraphRunner:
         if review:
             # A custom check sent the work back: SWE gets its report too (plan 5.1).
             context["review_feedback"] = review
-        result = await self._orch._run_station(STATION_SWE, task, context)
+        result = await self._orch._run_station(STATION_SWE, task, context, **self._token_kw(task))
         if not result.success:
             return {"error": result.error or "SWE agent failed"}
         task.swe_output = result.output
-        paths = await self._orch._persist_deliverable(task, STATION_SWE, result.output)
+        paths = await self._orch._persist_deliverable(task, STATION_SWE, result.output, **self._sequence_kw(state))
         update = {
             "swe_output": result.output,
             "approval_feedback": None,
@@ -443,15 +489,23 @@ class PipelineGraphRunner:
         task = self._task(state)
         context = {"swe_output": task.swe_output, "pm_output": task.pm_output}
         context.update(self._custom_upstream(state, lineup, STATION_QA))
-        # The real execution result of a run seat in front of QA (plan E6); absent on the default lineup.
-        for seat in lineup.seats[: lineup.index(STATION_QA)]:
-            if seat.kind == "run" and (state.get("outputs") or {}).get(seat.id) is not None:
-                context["execution_report"] = state["outputs"][seat.id]
-        result = await self._orch._run_station(STATION_QA, task, context)
+        # The real execution results of the run seats in front of QA (plan E6); absent on the default
+        # lineup. One run seat: its report as it is. Several (live-action-hud plan 10.2a E-c3): each
+        # report under a heading naming its station, in seat order.
+        outputs = state.get("outputs") or {}
+        reports = [(seat, outputs[seat.id]) for seat in lineup.seats[: lineup.index(STATION_QA)]
+                   if seat.kind == "run" and outputs.get(seat.id) is not None]
+        if len(reports) == 1:
+            context["execution_report"] = reports[0][1]
+        elif reports:
+            context["execution_report"] = "\n\n".join(
+                f"## 執行站「{seat.display_name}」（{seat.id}）\n\n{report}" for seat, report in reports
+            )
+        result = await self._orch._run_station(STATION_QA, task, context, **self._token_kw(task))
         if not result.success:
             return {"error": result.error or "QA agent failed"}
         task.qa_output = result.output
-        paths = await self._orch._persist_deliverable(task, STATION_QA, result.output)
+        paths = await self._orch._persist_deliverable(task, STATION_QA, result.output, **self._sequence_kw(state))
         passed = QAAgent.is_pass(task.qa_output)
         update = {
             "qa_output": result.output,
@@ -500,10 +554,10 @@ class PipelineGraphRunner:
                 context["feedback"] = (state.get("review_from") or "", state["review_feedback"])
             elif sent_back_here and state.get("approval_feedback"):
                 context["reviewer_note"] = state["approval_feedback"]
-            result = await orch._run_station(seat.id, task, context)
+            result = await orch._run_station(seat.id, task, context, **self._token_kw(task))
             if not result.success:
                 return {"error": result.error or f"{seat.id.upper()} agent failed"}
-            paths = await orch._persist_deliverable(task, seat.id, result.output)
+            paths = await orch._persist_deliverable(task, seat.id, result.output, **self._sequence_kw(state))
             update: dict = {"outputs": {seat.id: result.output}, "gate_station": seat.id, "deliverables": paths}
             if seat.kind == "make":
                 if sent_back_here:  # the feedback that sent the work here has been used
@@ -544,6 +598,8 @@ class PipelineGraphRunner:
         async def run_seat(state: PipelineState) -> dict:
             task = self._task(state)
             context: dict = {"manifest": self._run_manifest(seat, lineup, state, task)}
+            if task.id in orch._resuming:  # everything may have been restarted, the runner too
+                context["wait_for_runner_s"] = RESUMED_RUNNER_WAIT_S
             channel = self._progress.get(task.id)
             if channel is not None:
                 context["on_progress"] = lambda text, i, n: channel.put(text)
@@ -553,7 +609,8 @@ class PipelineGraphRunner:
             meta = result.meta or {}
             passed = bool(meta.get("passed"))
             paths = await orch._persist_deliverable(
-                task, seat.id, meta.get("report_full") or result.output, name_suffix="_report"
+                task, seat.id, meta.get("report_full") or result.output, name_suffix="_report",
+                **self._sequence_kw(state),
             )
             attempt = (state.get("run_attempts") or {}).get(seat.id, 0) + 1
             await orch._emit(EVENT_RUN_EXECUTED, {
@@ -585,21 +642,21 @@ class PipelineGraphRunner:
             return getattr(task, f"{seat.id}_output", None)
         return (state.get("outputs") or {}).get(seat.id)
 
-    def _intake_text(self, seat: Seat, state: PipelineState, task: Task) -> str:
+    def _intake_text(self, seat: Seat, state: PipelineState, task: Task, lineup: Lineup | None = None) -> str:
         if task.rework_count > 0 and state.get("rework_target") == seat.id:
             failed_qa = state.get("qa_output") if not state.get("qa_passed") else None
             note = state.get("review_feedback") or state.get("approval_feedback") or failed_qa or ""
             return phase_text("intake", rework_note=note)
-        lineup = self._lineup
+        lineup = lineup or self._lineup
         index = lineup.index(seat.id)
         if index == 0:
             return phase_text("intake", title=task.title, first=True)
         count = sum(1 for other in lineup.seats[:index] if self._seat_output(other, state, task) is not None)
         return phase_text("intake", upstream_count=count)
 
-    def _display_name(self, seat_id: str | None) -> str:
+    def _display_name(self, seat_id: str | None, lineup: Lineup | None = None) -> str:
         try:
-            return self._lineup.seat(seat_id).display_name
+            return (lineup or self._lineup).seat(seat_id).display_name
         except KeyError:
             return seat_id or ""
 
@@ -649,7 +706,8 @@ class PipelineGraphRunner:
             else:
                 passed = bool(update.get("run_passed"))
                 target = None if passed else update.get("rework_target")
-                emit(3, "verdict", phase_text("verdict", passed=passed, target_name=runner._display_name(target)),
+                emit(3, "verdict", phase_text("verdict", passed=passed,
+                                             target_name=runner._display_name(target, lineup)),
                      passed=passed, rework_target=target)
             return update
 
@@ -685,16 +743,20 @@ class PipelineGraphRunner:
             agent = runner._orch._agents.get(seat.id)
             model = getattr(getattr(agent, "llm_client", None), "model", None) or getattr(
                 getattr(agent, "config", None), "llm_model", "")
-            emit(1, "intake", runner._intake_text(seat, state, task))
+            emit(1, "intake", runner._intake_text(seat, state, task, lineup))
             emit(2, "thinking", phase_text("thinking", llm_model=model))
-            update = await node(state)
+            if runner._orch.has_live_listener and runner._orch.stream_tokens:
+                update = await runner._pumped(node, state, task, seat, writer)
+            else:
+                update = await node(state)
             if update.get("error"):
                 emit(3, "output", phase_text("output", error=update["error"]))
             elif seat.kind == "check":
                 flag = "qa_passed" if seat.builtin and seat.id == STATION_QA else "check_passed"
                 passed = bool(update.get(flag))
                 target = None if passed else update.get("rework_target")
-                emit(3, "verdict", phase_text("verdict", passed=passed, target_name=runner._display_name(target)),
+                emit(3, "verdict", phase_text("verdict", passed=passed,
+                                             target_name=runner._display_name(target, lineup)),
                      passed=passed, rework_target=target)
             else:
                 emit(3, "output", phase_text("output"))
@@ -702,6 +764,36 @@ class PipelineGraphRunner:
 
         phased.__name__ = seat.id
         return phased
+
+    async def _pumped(self, node, state: PipelineState, task: Task, seat: Seat, writer) -> dict:
+        """Run a seat node while its agent streams: ``agent:token`` events to the custom stream.
+
+        The agent's thread fills the pump through its sink; here, on the event loop, the pump is
+        drained every 50 ms (it throttles to 500 ms / 160 characters itself) and its events are
+        written; the final one once the node is done, before the seat's last ``agent:phase``.
+        """
+
+        pump = TokenPump(task.id, seat.id)
+        self._token_sinks[task.id] = pump.sink
+
+        def write(events: list[dict]) -> None:
+            for data in events:
+                writer({"event": EVENT_AGENT_TOKEN, "data": data})
+
+        node_task = asyncio.ensure_future(node(state))
+        try:
+            while True:
+                done, _ = await asyncio.wait({node_task}, timeout=0.05)
+                write(pump.drain())
+                if done:
+                    break
+        finally:
+            self._token_sinks.pop(task.id, None)
+            if not node_task.done():
+                node_task.cancel()
+        update = node_task.result()
+        write(pump.drain(final=True))
+        return update
 
     async def gate_enter(self, state: PipelineState) -> dict:
         await self._orch._gate_enter(self._task(state), state["gate_station"])
@@ -756,17 +848,17 @@ class PipelineGraphRunner:
 
     # -- driver -----------------------------------------------------------------
 
-    def _config(self, task: Task) -> dict:
+    def _config(self, task: Task, lineup: Lineup | None = None) -> dict:
         # LangGraph 學習: thread_id 把同一個任務的所有 checkpoint 串在一起。它只由專案與任務 id
         # 組成、不含程序或時間，所以後端重啟後用同一個 thread_id 就能在 Postgres 找回同一條執行。
         return {
             "configurable": {"thread_id": f"{self._orch.project_id}:{task.id}"},
             # Each rework lap passes through at most ~9 nodes plus the seats (plan D9, 5.1);
             # the default lineup keeps 20 + 12 * (r + 1).
-            "recursion_limit": 20 + max(12, len(self._lineup.seats) + 9) * (task.max_reworks + 1),
+            "recursion_limit": 20 + max(12, len((lineup or self._lineup).seats) + 9) * (task.max_reworks + 1),
         }
 
-    async def _gate_checkpoint(self, task: Task):
+    async def _gate_checkpoint(self, task: Task, graph=None):
         """The task's latest checkpoint if its graph waits at the gate, else ``None``.
 
         Waiting means the next node is ``gate_wait``: either inside it (interrupt() was reached,
@@ -784,7 +876,7 @@ class PipelineGraphRunner:
         # LangGraph 學習: aget_state(config) 讀這個 thread 最新的 checkpoint（StateSnapshot）：
         # .values 是當時的 state、.next 是接下來要跑的 node、.interrupts 是停住時 interrupt(value)
         # 帶出來的值。重啟後就靠它判斷「這條 thread 停在閘門（要 resume）還是要重來」。
-        snapshot = await self._graph.aget_state(self._config(task))
+        snapshot = await (graph or self._graph).aget_state(self._config(task))
         if "gate_wait" in snapshot.next:
             return snapshot
         # LangGraph 學習: snapshot.next 不含「已經有 pending writes」的 task（node 跑完、writes 已存，
@@ -795,13 +887,32 @@ class PipelineGraphRunner:
             return snapshot
         return None
 
-    async def restore_gate(self, task: Task) -> str | None:
-        """Restart recovery: if ``task`` waits at its gate, put its outputs back on it.
+    async def gate_line(self, task: Task, lines: Mapping[str, Lineup], default: str) -> Lineup | None:
+        """The line ``task`` was running on, as its checkpoint says (plan 10.1).
 
-        Returns the gate's station, or ``None`` when the checkpointer holds no waiting gate.
+        A checkpoint with no ``pipeline_id`` (the default line, or one from before several lines)
+        means ``default``. ``None`` when that line is gone.
         """
 
-        snapshot = await self._gate_checkpoint(task)
+        # LangGraph 學習: aget_state 的 .values 只是 channel 的值，用哪個 graph 讀都一樣；
+        # .next／.tasks 才要用同一個 graph，所以先讀出線，再用那條線的 graph 判斷是否停在閘門。
+        snapshot = await self._graph.aget_state(self._config(task))
+        return lines.get((snapshot.values or {}).get("pipeline_id") or default)
+
+    async def gate_pipeline_id(self, task: Task) -> str | None:
+        """The line kept in ``task``'s checkpoint, or ``None`` (none, or a checkpoint from before lines)."""
+
+        snapshot = await self._graph.aget_state(self._config(task))
+        return (snapshot.values or {}).get("pipeline_id")
+
+    async def restore_gate(self, task: Task, lineup: Lineup | None = None) -> str | None:
+        """Restart recovery: if ``task`` waits at its gate, put its outputs back on it.
+
+        ``lineup`` is the task's line when it is not the default one. Returns the gate's station,
+        or ``None`` when the checkpointer holds no waiting gate.
+        """
+
+        snapshot = await self._gate_checkpoint(task, None if lineup is None else self._compiled(lineup))
         if snapshot is None:
             return None
         values = snapshot.values
@@ -813,29 +924,93 @@ class PipelineGraphRunner:
             return snapshot.interrupts[0].value["station"]
         return values.get("gate_station")
 
-    async def run(self, task: Task) -> Task:
-        config = self._config(task)
+    async def restore_seat(
+        self, task: Task, lineup: Lineup | None = None, since: datetime | None = None
+    ) -> tuple[str, bool] | None:
+        """Restart recovery (phase 2b): the station ``task`` was in, with its outputs back on it.
+
+        Returns ``(seat id, must it run again)``. ``None`` unless the checkpoint's one pending node is
+        a seat of the line: the other nodes write statuses or events of their own, and half of that
+        may be done. An execution seat runs again in a new sandbox, from the files in the checkpoint.
+        Left out: a run that already went on ``MAX_RESUMES`` times, and a checkpoint from before ``since`` (the start of the task's
+        open run): another engine or checkpointer ran the task in between and left it behind.
+        """
+
+        graph = self._graph if lineup is None else self._compiled(lineup)
+        snapshot = await graph.aget_state(self._config(task))
+        # LangGraph 學習: 重啟後怎麼知道停在哪一站？node 要跑完才有新的 checkpoint，所以被打斷的
+        # node 沒有留下任何更新，最新的 checkpoint 仍停在它「之前」，.tasks 就是它。
+        # .next 只列還沒有結果的：在 .tasks 但不在 .next，表示 node 已跑完、結果存成 pending writes，
+        # 只差這一步的 checkpoint，續跑時 LangGraph 直接套用它，不會重跑。
+        pending = [t.name for t in snapshot.tasks]
+        if len(pending) != 1 or pending[0] not in (lineup or self._lineup).ids:
+            return None
+        station = pending[0]
+        again = station in snapshot.next
+        values = snapshot.values
+        if again and values.get("resumes", 0) >= MAX_RESUMES:
+            logger.warning("Task %s was interrupted again after going on %d times; not resuming it",
+                           task.id, MAX_RESUMES)
+            return None
+        # LangGraph 學習: StateSnapshot.created_at 是這個 checkpoint 寫入的時間（ISO 字串、UTC）。
+        if since is not None and snapshot.created_at is not None:
+            created = datetime.fromisoformat(snapshot.created_at).astimezone().replace(tzinfo=None)
+            if created < since:
+                logger.warning("The checkpoint of task %s is older than its run; not resuming it", task.id)
+                return None
+        task.pm_output = values.get("pm_output")
+        task.swe_output = values.get("swe_output")
+        task.qa_output = values.get("qa_output")
+        task.rework_count = values.get("rework_count", task.rework_count)
+        return station, again
+
+    async def run(self, task: Task, lineup: Lineup | None = None) -> Task:
+        """Run ``task`` to the end on ``lineup`` (another line's), else on the runner's own lineup."""
+
+        graph = self._graph if lineup is None else self._compiled(lineup)
+        config = self._config(task, lineup)
         thread_id = config["configurable"]["thread_id"]
         # LangGraph 學習: 開頭先看這個 thread 的 checkpoint：停在閘門 → 不刪、從閘門接著跑
         # （重啟恢復，plan D7）；其他情況（沒有、已跑完、半途中斷）→ 刪掉後全新執行，
         # 否則同一個 thread_id 會從舊 checkpoint 接續 (plan D6)。
-        if await self._gate_checkpoint(task) is not None:
-            return await self._resume_at_gate(task, config)
+        if await self._gate_checkpoint(task, graph) is not None:
+            return await self._resume_at_gate(task, config, graph, lineup)
+        if task.id in self._orch._resuming:
+            # LangGraph 學習: astream(None, config) = 「沒有新輸入，從最新的 checkpoint 接著跑」：
+            # 已完成的 node（PM）不重跑，被打斷的那個從第一行重做。和閘門恢復的差別：閘門是 node
+            # 自己呼叫 interrupt() 停住、在等一個值，要用 Command(resume=值) 回答；這裡是程序被關掉，
+            # 沒有人在等值，給 None 即可。能這樣做靠 durability="sync"（見 _drive）：每一步的
+            # checkpoint 寫進 DB 才往下走，所以重啟後最多重做一站。
+            logger.info("Resuming task %s in the middle of the line (thread %s)", task.id, thread_id)
+            snapshot = await graph.aget_state(config)
+            if snapshot.next:  # a station runs again: count it before it can bring the process down
+                # LangGraph 學習: aupdate_state 不給 as_node 時，當作「最後更新 state 的那個 node」
+                # 回傳了這些值，接著重走它的邊；路由函式只看 state，所以下一站不變。計數存在
+                # checkpoint 裡，程序再被砍掉也還在。
+                await graph.aupdate_state(config, {"resumes": snapshot.values.get("resumes", 0) + 1})
+            return await self._drive(task, config, None, graph)
         await self._checkpointer.adelete_thread(thread_id)
-        return await self._drive(task, config, initial_state(task))
+        state = initial_state(task)
+        base = await self._orch.deliverable_base(task)
+        if base is not None:
+            state["deliverable_base"] = base
+        # The task's line, read back by gate_line after a restart (plan 10.1, 10.2).
+        state["pipeline_id"] = (lineup or self._lineup).pipeline_id
+        return await self._drive(task, config, state, graph)
 
-    async def _resume_at_gate(self, task: Task, config: dict) -> Task:
-        snapshot = await self._gate_checkpoint(task)
+    async def _resume_at_gate(self, task: Task, config: dict, graph=None, lineup: Lineup | None = None) -> Task:
+        graph = graph or self._graph
+        snapshot = await self._gate_checkpoint(task, graph)
         # The wait event stays registered after a decision arrives (only _gate_wait clears it), so
         # a restored gate that was already approved before the worker got here is not replaced.
         if task.id not in self._orch._gate_events:
             # Not restored by the runtime: rebuild what restore_gate would have.
-            station = await self.restore_gate(task)
+            station = await self.restore_gate(task, lineup)
             self._orch._gate_register(task, station)
         logger.info("Resuming task %s at its approval gate (thread %s)",
                     task.id, config["configurable"]["thread_id"])
         if snapshot.interrupts:
-            return await self._drive(task, config, _AT_GATE)
+            return await self._drive(task, config, _AT_GATE, graph)
         # gate_enter has not finished: mark it done without running it. If it finished and only its
         # step checkpoint is missing (not in next, its writes are stored), astream(None) below
         # applies those stored writes without re-running it, so no aupdate_state then.
@@ -843,14 +1018,15 @@ class PipelineGraphRunner:
             # LangGraph 學習: aupdate_state(config, values, as_node=X) 寫一個新 checkpoint，
             # 當作 node X 已經執行完並回傳了 values；next 於是變成 X 的下一站。這裡用來標記
             # gate_enter「已完成」：它的副作用（狀態、閘門事件）在舊程序已做過，不能再做一次。
-            await self._graph.aupdate_state(config, None, as_node="gate_enter")
+            await graph.aupdate_state(config, None, as_node="gate_enter")
         # LangGraph 學習: astream(None, config) 不給新輸入，從 checkpoint 的 next（gate_wait）
         # 接著跑；gate_wait 一進去就 interrupt()，於是又停在閘門等決定。
-        return await self._drive(task, config, None)
+        return await self._drive(task, config, None, graph)
 
-    async def _drive(self, task: Task, config: dict, graph_input) -> Task:
+    async def _drive(self, task: Task, config: dict, graph_input, graph=None) -> Task:
         """Stream the graph to END, answering every gate with the human decision."""
 
+        graph = graph or self._graph
         thread_id = config["configurable"]["thread_id"]
         self._live_tasks[task.id] = task
         try:
@@ -871,7 +1047,7 @@ class PipelineGraphRunner:
                     # 轉到 live 通道。沒有 live 監聽者時只要 "updates"（writer 便不做事）。
                     live = self._orch.has_live_listener
                     modes = ["updates", "custom"] if live else "updates"
-                    async for chunk in self._graph.astream(
+                    async for chunk in graph.astream(
                         graph_input, config, stream_mode=modes, durability="sync"
                     ):
                         if live:
@@ -880,7 +1056,7 @@ class PipelineGraphRunner:
                                 await self._orch._emit_live(chunk["event"], chunk["data"])
                                 continue
                         logger.debug("graph %s update: %s", thread_id, chunk)
-                    snapshot = await self._graph.aget_state(config)
+                    snapshot = await graph.aget_state(config)
                     if not snapshot.next:  # reached END
                         break
                 # Stopped at an interrupt: wait for the human decision on the

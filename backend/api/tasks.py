@@ -42,6 +42,7 @@ from core.deliverables import (
 from core.runtime import ProjectInitFailedError
 from core.task_logs import list_task_logs, resolve_task_log
 from core.task_watcher import append_task
+from models.lineup import DEFAULT_PIPELINE_ID
 from models.task import Approval, Priority
 
 router = APIRouter(prefix="/api", tags=["tasks"])
@@ -55,6 +56,8 @@ class NewTaskRequest(BaseModel):
     priority: Priority = Priority.MEDIUM
     # When the pipeline must pause for a human: never, after SWE, or after QA passes.
     approval: Approval = Approval.NONE
+    # The line the task runs on (live-action-hud plan 10.1); none = the lines' rules decide.
+    pipeline: str | None = Field(default=None, min_length=1, max_length=24)
 
 
 class RejectRequest(BaseModel):
@@ -86,10 +89,13 @@ def create_task(project_id: str, payload: NewTaskRequest, request: Request) -> d
             # DB mode: straight into the database and the queue; tasks.yaml is never touched.
             task = runtime.run_on_loop(
                 runtime.create_task(
-                    project_id, payload.title, payload.description, payload.priority, payload.approval
+                    project_id, payload.title, payload.description, payload.priority, payload.approval,
+                    pipeline_id=payload.pipeline,
                 )
             )
         else:
+            if payload.pipeline not in (None, DEFAULT_PIPELINE_ID):
+                raise ValueError(f"檔案模式只有一條線（{DEFAULT_PIPELINE_ID}），沒有這條線：{payload.pipeline}")
             task = append_task(
                 runtime.project_path(project_id),
                 title=payload.title,
@@ -203,6 +209,33 @@ async def start_task(project_id: str, task_id: str, request: Request) -> dict:
             status_code=409, detail=f"任務 {task_id} 不是等待開始的待辦（已排入佇列、執行中或已結束）"
         ) from exc
     return {"task": task.model_dump(mode="json")}
+
+
+@router.delete("/projects/{project_id}/tasks/{task_id}")
+async def cancel_task(project_id: str, task_id: str, request: Request) -> dict:
+    """DB mode: cancel a task that has not started. ``task`` is ``null`` when it is gone, or the task
+    with its earlier result when only a rerun was called off.
+
+    ``409`` once it has started (or finished), or when not in DB mode.
+    """
+
+    runtime = get_runtime(request)
+    if await asyncio.to_thread(runtime.ensure_project, project_id) is None:
+        raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
+    if runtime.task_store != "db":
+        raise HTTPException(status_code=409, detail="取消任務需要 TASK_STORE=db；檔案模式請直接改 tasks.yaml")
+    try:
+        task = await runtime.cancel_task(project_id, task_id)
+    except ProjectInitFailedError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"專案 {project_id} 在資料庫初始化失敗，無法取消任務；請查看伺服器 log 後重新啟動伺服器再試",
+        ) from exc
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"找不到任務：{task_id}") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="這張任務已經開始或結束了，不能取消") from exc
+    return {"task": None if task is None else task.model_dump(mode="json")}
 
 
 @router.post("/projects/{project_id}/tasks/{task_id}/approve")

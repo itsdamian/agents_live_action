@@ -74,7 +74,7 @@ jobs:
           frontend=$(has '^frontend/')
           # runner: the runner service, the execution package and what drives it, the compose file
           # that adds it, and the workflow itself.
-          runner=$(has '^(runner/|backend/core/execution/|backend/agents/run_agent\.py|backend/api/execution\.py|backend/tests/integration/test_(runner_client|execution_e2e|java_template)_real\.py|compose\.runner\.yml|\.github/)')
+          runner=$(has '^(runner/|backend/core/execution/|backend/agents/run_agent\.py|backend/api/execution\.py|backend/tests/integration/test_(runner_client|execution_e2e|execution_restart|execution_multi_run|java_template)_real\.py|compose\.runner\.yml|\.github/)')
           # backend: everything else that is not docs or specs (the backend tests also read
           # projects/, .gitignore, .env.example and the compose files).
           backend=$(grep -vE '^(frontend/|specs/)|\.md$' <<<"$files" | grep -c . || true)

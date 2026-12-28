@@ -1,8 +1,9 @@
 """SQLAlchemy 2 declarative models for the HUD's database (plan section 4.1, FROZEN).
 
 Tables of phase 1a: projects, tasks, task_runs, task_run_steps, usage_records, agents,
-pipelines. The execution station adds task_run_executions (revision 0002). Later phases add imports, staffing_proposals and gate_decisions through new
-Alembic revisions. LangGraph's checkpointer creates and migrates its own tables
+pipelines. The execution station adds task_run_executions (revision 0002) and
+agents.execution (revision 0003, per-run-agent settings); imports is revision 0004, staffing_proposals
+0005. A later phase adds gate_decisions through a new Alembic revision. LangGraph's checkpointer creates and migrates its own tables
 (``AsyncPostgresSaver.setup()``); they are not modelled here and Alembic ignores them
 (see ``db.migration_filters``).
 
@@ -38,7 +39,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # Stable constraint names: Alembic autogenerate compares them, and downgrades can drop them by name.
@@ -57,6 +58,8 @@ TASK_SOURCES = ("yaml", "todo", "api")
 RUN_OUTCOMES = ("done", "failed")
 STEP_KINDS = ("station", "rework", "gate")
 AGENT_KINDS = ("make", "check", "run")
+PROPOSAL_STATUSES = ("running", "awaiting_review", "applied", "rejected", "failed")
+IMPORT_STATUSES = ("queued", "copying", "done", "failed")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -207,6 +210,8 @@ class AgentRow(Base):
     # null = follow the project default; "mock" or {"provider", "model"} (plan D21). No api_key_env.
     llm: Mapped[dict | str | None] = mapped_column(JSONB, nullable=True)
     max_retries: Mapped[int] = mapped_column(Integer, server_default="3")
+    # Run agents only: own execution settings; null = follow the project's (revision 0003).
+    execution: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
@@ -231,3 +236,40 @@ class PipelineRow(Base):
     pending_seats: Mapped[list[str] | None] = mapped_column(ARRAY(Text), nullable=True)
     route: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ImportRow(Base):
+    """One import of somebody else's code as a project (plan section 8; revision 0004)."""
+
+    __tablename__ = "imports"
+    __table_args__ = (CheckConstraint(_in("status", IMPORT_STATUSES), name="status"),)
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Text)
+    source: Mapped[dict] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(Text)
+    stats: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class StaffingProposalRow(Base):
+    """One staffing proposal (plan section 8; revision 0005)."""
+
+    __tablename__ = "staffing_proposals"
+    __table_args__ = (
+        CheckConstraint(_in("status", PROPOSAL_STATUSES), name="status"),
+        # At most one unfinished proposal per project.
+        Index("uq_staffing_proposals_open", "project_id", unique=True,
+              postgresql_where=text("status IN ('running', 'awaiting_review')")),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    proposal: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    errors: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
+    fallback: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -12,8 +12,8 @@ import styles from "./Desk.module.css";
 
 export interface DeskProps {
   view: DeskView;
-  /** Shows the "×" on the name plate (wired to `PUT /pipelines/main` in F8). */
-  onRemove?: (id: string) => void;
+  /** Shows the "×" on the name plate: takes the seat off this desk's line (`PUT /pipelines/{id}`, F16b). */
+  onRemove?: (id: string, pipelineId: string) => void;
   /** Compact floors (many seats / narrow screens) overlay the badge on the name plate. */
   compact?: boolean;
   /** Clicking the desk (the character at it) toggles the recent-actions card (plan §11.7). */
@@ -48,7 +48,7 @@ function ModelBadge({ view }: { view: DeskView }) {
 
 export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen = false, cardInline = true }: DeskProps) {
   const { desk, agent } = view;
-  const name = agent?.display_name ?? view.id;
+  const name = agent?.display_name ?? view.seat;
   const status = statusText(view);
   const cls = [styles.desk, desk.state === "hello" ? styles.enter : "", desk.state === "leaving" ? styles.leave : ""]
     .filter(Boolean)
@@ -70,16 +70,16 @@ export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen =
           data-desk-button={view.id}
           onClick={() => onToggleCard(view.id)}
         >
-          <Avatar look={agent?.look ?? "cap"} color={agentColor(view.id)} state={desk.state} />
+          <Avatar look={agent?.look ?? "cap"} color={agentColor(view.seat)} state={desk.state} />
         </button>
       ) : (
-        <Avatar look={agent?.look ?? "cap"} color={agentColor(view.id)} state={desk.state} />
+        <Avatar look={agent?.look ?? "cap"} color={agentColor(view.seat)} state={desk.state} />
       )}
       <div className={styles.plate}>
         <b>{name}</b>
         <ModelBadge view={view} />
         {onRemove && (
-          <button type="button" className={styles.x} aria-label={`請 ${name} 離開`} onClick={() => onRemove(view.id)}>
+          <button type="button" className={styles.x} aria-label={`請 ${name} 離開`} onClick={() => onRemove(view.seat, view.pipelineId)}>
             <span aria-hidden="true">×</span>
           </button>
         )}
