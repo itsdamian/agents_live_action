@@ -254,6 +254,15 @@ class ProjectPipelines:
             return False
         return await orch.restore_gate(task)
 
+    async def restore_interrupted(self, task: Task) -> tuple[str, bool] | None:
+        """Restart recovery (phase 2b): hand ``task`` to the line its checkpoint names."""
+
+        if self.engine != "langgraph":
+            return None
+        pipeline_id = await self.default._graph_runner.gate_pipeline_id(task) or self.default_pipeline_id
+        orch = self._orchs.get(pipeline_id)
+        return None if orch is None else await orch.restore_interrupted(task)
+
     # -- gates and what is running ------------------------------------------------------------------
 
     def _holder(self, task_id: str) -> PipelineOrchestrator | None:

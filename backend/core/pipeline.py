@@ -39,7 +39,7 @@ from agents.base_agent import AgentResult, BaseAgent
 from agents.devops_agent import EVENT_DEVOPS_ALERT, AlertLevel
 from agents.qa_agent import QAAgent
 from core.budget_guard import ProjectBudgetGuard
-from core.deliverables import write_deliverable
+from core.deliverables import last_sequence, write_deliverable, write_deliverable_at
 from core.stores import LineupRepository, PipelineRecord, TaskRepository
 from core.task_watcher import write_task_status
 from core.usage_tracker import UsageTracker
@@ -201,6 +201,9 @@ class PipelineOrchestrator:
         # worker resumes them before taking anything from the queue, so the line still runs one
         # task at a time, exactly as when the worker waited at the gate before the restart.
         self._resume_first: list[Task] = []
+        # Of those, the tasks stopped in the middle of a station (phase 2b): the graph runner goes on
+        # from their checkpoint instead of starting them over.
+        self._resuming: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._worker: asyncio.Task | None = None
         # The task the worker took from the queue and has not finished (it may still wait for the
@@ -899,10 +902,10 @@ class PipelineOrchestrator:
                 self._queue.task_done()
 
     async def _resume_restored(self, task: Task) -> None:
-        """Run a task restored at its gate to the end (same error isolation as the queue)."""
+        """Run a task restored after a restart to the end (same error isolation as the queue)."""
 
         try:
-            await self.process_task(task)  # the graph sees the waiting gate and resumes it
+            await self.process_task(task)  # the graph goes on from the task's checkpoint
         except asyncio.CancelledError:
             raise
         except Exception:  # Requirement 6.5: one bad task never kills the loop.
@@ -938,6 +941,31 @@ class PipelineOrchestrator:
         self._gate_register(task, station)
         self._resume_first.append(task)
         return True
+
+    async def restore_interrupted(self, task: Task) -> tuple[str, bool] | None:
+        """Restart recovery (plan section 12, phase 2b): pick up ``task`` at the station it was in.
+
+        ``task`` is stored as ``in_progress``. If its checkpoint says a station comes next, the
+        outputs it had are put back on it and the worker runs it before anything in the queue, from
+        that station on. Returns the station and whether it has to run again (``False``: its answer
+        was already stored, only the step's checkpoint was missing), or ``None`` when there is
+        nothing to go on from; the caller then fails the task. An interrupted execution station is
+        not resumed either: the rule for it stays "failed, run it again".
+        """
+
+        if self.engine != "langgraph":
+            return None
+        lineup = await self._graph_runner.gate_line(task, self._lines, self.default_pipeline_id)
+        if lineup is None:
+            return None
+        other = None if lineup.pipeline_id == self.default_pipeline_id else lineup
+        found = await self._graph_runner.restore_seat(task, other)
+        if found is None:
+            return None
+        self._task_lines[task.id] = lineup.pipeline_id
+        self._resuming.add(task.id)
+        self._resume_first.append(task)
+        return found
 
     async def _refresh_from_store(self, task: Task) -> Task | None:
         """DB mode: re-read a queued task just before it starts (plan D24).
@@ -976,9 +1004,9 @@ class PipelineOrchestrator:
     async def _process_task(self, task: Task) -> Task:
 
         # A lineup change that waited for the previous task is applied before this one starts,
-        # except for a task resumed at its gate after a restart: its checkpoint belongs to the
-        # graph it started on.
-        if task.id not in self._gate_events:
+        # except for a task resumed after a restart (at its gate or in a station): its checkpoint
+        # belongs to the graph it started on.
+        if task.id not in self._gate_events and task.id not in self._resuming:
             await self._apply_pending_lineup()
         pid = self._task_lines.get(task.id)
         if pid not in self._lines:
@@ -1002,6 +1030,7 @@ class PipelineOrchestrator:
                 result = await self._process_task_legacy(task)
         finally:
             self._running.discard(task.id)
+            self._resuming.discard(task.id)
             self._task_lines.pop(task.id, None)
             self.current_pipeline_id = None
             if self.in_flight_task_id == task.id:
@@ -1254,26 +1283,35 @@ class PipelineOrchestrator:
             },
         )
 
+    async def deliverable_base(self, task: Task) -> int | None:
+        """DB mode: the sequence number the files of ``task``'s new run follow on from (Task 52).
+
+        ``None`` in file mode, which keeps numbering from what is on disk at each write.
+        """
+
+        if self._task_repo is None or not self._write_deliverables:
+            return None
+        return await asyncio.to_thread(last_sequence, self.project_path, task.id)
+
     async def _persist_deliverable(
-        self, task: Task, station: str, content: str | None, name_suffix: str = ""
+        self, task: Task, station: str, content: str | None, name_suffix: str = "", *, sequence: int | None = None
     ) -> list[str]:
         """Write a station's output to disk and return the project-relative paths.
 
         File I/O is run off-loop. Persisting deliverables must never break the
-        pipeline, so any failure is logged and treated as "no files written".
+        pipeline, so any failure is logged and treated as "no files written". With ``sequence`` the
+        file names are fixed, so a station that runs again replaces its own files (Task 52).
         """
 
         if not self._write_deliverables or content is None:
             return []
         agent = self._agents[station]
         try:
-            paths = await asyncio.to_thread(
-                write_deliverable,
-                self.project_path,
-                task.id,
-                agent.name + name_suffix,
-                content,
-            )
+            args = (self.project_path, task.id, agent.name + name_suffix, content)
+            if sequence is None:
+                paths = await asyncio.to_thread(write_deliverable, *args)
+            else:
+                paths = await asyncio.to_thread(write_deliverable_at, *args, sequence)
         except OSError:  # pragma: no cover - defensive I/O guard
             logger.exception(
                 "Failed to write deliverable for task %s at station %s (project %s)",

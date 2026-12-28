@@ -179,9 +179,49 @@ def write_deliverable(
     """
 
     task_dir = _deliverables_dir(project_path, task_id)
-    task_dir.mkdir(parents=True, exist_ok=True)
+    return _write_files(task_dir, task_id, agent_name, content, _next_sequence(task_dir))
 
-    sequence = _next_sequence(task_dir)
+
+def last_sequence(project_path: str | Path, task_id: str) -> int:
+    """The highest ``NN`` a task's deliverables have on disk, 0 when there are none."""
+
+    return _next_sequence(_deliverables_dir(project_path, task_id)) - 1
+
+
+def sequence_of(path: str | Path) -> int:
+    """The ``NN`` of a deliverable's file name, 0 when it has none."""
+
+    match = _SEQ_PREFIX_RE.match(Path(path).name)
+    return int(match.group(1)) if match else 0
+
+
+def write_deliverable_at(
+    project_path: str | Path,
+    task_id: str,
+    agent_name: str,
+    content: str,
+    sequence: int,
+) -> list[Path]:
+    """Like :func:`write_deliverable`, but the caller fixes the sequence number, so writing twice is
+    idempotent (live-action-hud plan section 12, phase 2b; Task 52).
+
+    The caller derives ``sequence`` from what identifies this pass of the station: the number the
+    run started from and the files the run has delivered so far. A station that runs again after a
+    restart gets the same number and replaces its own files. What the earlier write left under the
+    same name is removed first: the second answer may have fewer code blocks, or other languages.
+    """
+
+    task_dir = _deliverables_dir(project_path, task_id)
+    if task_dir.is_dir():
+        own = re.compile(rf"{sequence:02d}_{re.escape(agent_name)}(_\d+)?\.[^.]+")
+        for entry in task_dir.iterdir():
+            if entry.is_file() and own.fullmatch(entry.name):
+                entry.unlink()
+    return _write_files(task_dir, task_id, agent_name, content, sequence)
+
+
+def _write_files(task_dir: Path, task_id: str, agent_name: str, content: str, sequence: int) -> list[Path]:
+    task_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{sequence:02d}_{agent_name}"
 
     written: list[Path] = []

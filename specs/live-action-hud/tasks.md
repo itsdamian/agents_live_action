@@ -205,8 +205,10 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 ## M6b 階段 2b：重啟後從中斷的那一站接著跑（plan §12）
 
-- [ ] 52. 〔BE〕交付檔冪等（前置）：`core/deliverables.py` 新增以 `(task, station, run_no, attempt)` 決定檔名的寫法（**本任務可改 `deliverables.py`**，舊函式保留供檔案模式與既有測試）；DB 模式的 seat node 改用新寫法。測試：同一 `(station, run, attempt)` 寫兩次檔案不增加；檔案模式既有交付檔測試未改且綠。— done when: 通過。
-- [ ] 53. 〔BE〕續跑：啟動時 in_progress 任務若 checkpoint 的 `next` 為 seat node 就 `astream(None, config)` 續跑（否則照 MVP 標 failed）；歷史步驟標「重啟後重做」、新的 `usage_records`；學習註記（`durability`、pending writes、`astream(None, ...)`、與 interrupt 恢復的差異）。整合測試：SWE 執行中關閉 runtime → 重啟 → PM 不重跑、SWE 重跑一次、任務 done、交付檔無重複、歷史一筆 run、花費含兩次 SWE。— done when: 連跑 5 次通過。
+- [x] 52. 〔BE〕交付檔冪等（前置）：`core/deliverables.py` 新增以 `(task, station, run_no, attempt)` 決定檔名的寫法（**本任務可改 `deliverables.py`**，舊函式保留供檔案模式與既有測試）；DB 模式的 seat node 改用新寫法。測試：同一 `(station, run, attempt)` 寫兩次檔案不增加；檔案模式既有交付檔測試未改且綠。— done when: 通過。
+  - 結果：`write_deliverable_at(..., sequence)`（先清掉同一序號、同一 agent 的檔再寫，第二次答案的程式碼區塊較少也不留舊檔）、`last_sequence`、`sequence_of`；`write_deliverable` 不變。**檔名仍是 `NN_<agent>.md`**（特徵化、下載與詳情頁都靠它），`(task, station, run, attempt)` 由序號代表：每次執行開始時記下磁碟上的最大序號（state `deliverable_base`，只在 DB 模式），座位的序號＝基準與本次已交付檔（state `deliverables`）的最大值＋1——只看 checkpoint 裡的 state，所以重做同一趟必得同一序號。五種座位都帶。新檔 `tests/test_deliverables_idempotent.py`（5）：寫兩次不增加、只取代自己的檔、檔名與舊寫法相同、退件與第二次執行的檔名與檔案模式逐字相同。
+- [x] 53. 〔BE〕續跑：啟動時 in_progress 任務若 checkpoint 的 `next` 為 seat node 就 `astream(None, config)` 續跑（否則照 MVP 標 failed）；歷史步驟標「重啟後重做」、新的 `usage_records`；學習註記（`durability`、pending writes、`astream(None, ...)`、與 interrupt 恢復的差異）。整合測試：SWE 執行中關閉 runtime → 重啟 → PM 不重跑、SWE 重跑一次、任務 done、交付檔無重複、歷史一筆 run、花費含兩次 SWE。— done when: 連跑 5 次通過。
+  - 結果：`PipelineGraphRunner.restore_seat`（checkpoint 唯一待跑的 node 是座位才續跑；答案已存、只差 checkpoint 時直接套用不重問）、`run()` 對續跑任務 `astream(None, config)`、`PipelineOrchestrator`／`ProjectPipelines.restore_interrupted`（依 checkpoint 的線分派、排在佇列之前、等待中的編制變更不先套用）、runtime `_recover_in_flight`；`HistoryRecorder.mark_redone` 在該站的步驟加 `note`「重啟後重做」（不改資料表與事件；詳情頁本來就顯示 note）。學習註記：`.next`／`.tasks` 的差別、`astream(None)`、與閘門恢復的差異、`durability`、重做時的冪等。**刻意不做**：執行站（run 座位）被打斷仍標 failed——禁改測試 `test_execution_restart_real.py` 釘住此行為，要改須先問使用者；停在兩站之間（intake、rework、閘門進出、done／fail）也照 MVP 標 failed，因為那些 node 自己寫狀態、發事件，可能只做了一半。**花費**：呼叫中途被砍的那次沒有用量回報，無從計入；已回報用量才被砍的會計兩次。新檔 `tests/test_station_resume.py`（11）、`tests/integration/test_station_resume_pg.py`（3，真 Postgres；含第二條線），連跑 5 次全過。
 
 > **QA 關卡 E2**。
 

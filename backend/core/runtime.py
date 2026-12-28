@@ -1739,10 +1739,11 @@ class FactoryRuntime:
         ``awaiting_approval`` tasks whose graph the checkpointer still holds at the gate
         (``PIPELINE_CHECKPOINTER=postgres``) get their gate back: the orchestrator registers it
         and its worker resumes the task before anything else, with no event re-sent and the
-        history run left open (the recorder continues it). The others lost their gate (the
-        in-memory checkpointer died with the process). They and the ``in_progress`` tasks
-        (mid-LLM-call; continuing those is phase 2b) are marked failed, and any unfinished
-        history run of theirs is closed with the reason.
+        history run left open (the recorder continues it). ``in_progress`` tasks stopped inside a
+        station go on from that station the same way (phase 2b): the stations before it do not run
+        again, the interrupted one does, and is billed again. The rest is marked failed, and any
+        unfinished history run closed with the reason: no checkpoint (the in-memory checkpointer
+        died with the process), or stopped in an execution station or between two stations.
         """
 
         orchestrator = self.orchestrators[project_id]
@@ -1755,6 +1756,15 @@ class FactoryRuntime:
                     logger.info("Task %s of project %s waits at its approval gate again",
                                 task.id, project_id)
                     continue
+                if status is Status.IN_PROGRESS:
+                    found = await orchestrator.restore_interrupted(task)
+                    if found is not None:
+                        station, again = found
+                        if again and self.history is not None:
+                            self.history.mark_redone(project_id, task.id, station)
+                        logger.info("Task %s of project %s goes on from station %s after the restart",
+                                    task.id, project_id, station)
+                        continue
                 await self.task_repo.set_status(project_id, task.id, Status.FAILED)
                 if self.run_repo is not None:
                     await self.run_repo.supersede_open_runs(

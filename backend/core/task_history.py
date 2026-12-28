@@ -33,6 +33,8 @@ from core.usage_tracker import UsageTracker
 logger = logging.getLogger(__name__)
 
 REASON_SUPERSEDED = "superseded"
+# Note on the step of a station that a restart interrupted and that ran again (phase 2b).
+NOTE_REDONE = "重啟後重做"
 
 # The seat snapshot of the default line-up (plan §4.2 BUILTIN_SEATS). Until the dynamic line-up
 # exists (Task 24 plugs in the real one) every run is recorded with these three seats.
@@ -102,6 +104,12 @@ class HistoryRecorder:
         self._event_line: ContextVar[str | None] = ContextVar("history_event_line", default=None)
         self._clock = clock
         self._open: dict[tuple[str, str], RunRecord] = {}  # (project, task) -> the run in progress
+        self._redone: dict[tuple[str, str], str] = {}  # (project, task) -> the station run again after a restart
+
+    def mark_redone(self, project_id: str, task_id: str, station: str) -> None:
+        """The task's next step of ``station`` is a repeat after a restart: note that on it."""
+
+        self._redone[(project_id, task_id)] = station
 
     async def handle(self, project_id: str, event: str, data: dict, pipeline_id: str | None = None) -> None:
         """Record what ``event`` (of line ``pipeline_id``, when known) means for the task's history;
@@ -179,8 +187,12 @@ class HistoryRecorder:
                                       station=data.get("station"), status="rework")
         elif status in _STATION_STEP_STATUSES:
             run = await self._run(project_id, data["task"]["id"])
+            note = data.get("error") if status == "error" else None
+            key = (project_id, data["task"]["id"])
+            if key in self._redone and self._redone.pop(key) == data.get("station"):
+                note = f"{NOTE_REDONE}：{note}" if note else NOTE_REDONE
             await self._runs.add_step(run.id, kind="station", at=self._clock(), station=data.get("station"),
-                                      status=status, note=data.get("error") if status == "error" else None)
+                                      status=status, note=note)
 
     async def _refresh_totals(self, run: RunRecord) -> None:
         totals = await self._usage.totals(run.project_id, run.task_id, since=run.started_at)

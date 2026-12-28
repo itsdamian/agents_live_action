@@ -25,6 +25,7 @@ from langgraph.types import Command, interrupt
 
 from agents.custom_agent import parse_verdict
 from agents.qa_agent import QAAgent
+from core.deliverables import sequence_of
 from core.execution.manifest import parse_manifest
 from core.pipeline import EVENT_AGENT_PHASE, EVENT_AGENT_TOKEN, EVENT_RUN_EXECUTED, STATION_PM, STATION_QA, STATION_SWE
 from core.token_pump import TokenPump
@@ -73,6 +74,8 @@ class PipelineState(TypedDict, total=False):
     run_attempts: Annotated[dict[str, int], merge_dicts]  # passes of each run seat in this task
     # -- several lines (plan 10.1): set only for a task on a line other than the default --
     pipeline_id: str
+    # -- DB mode (Task 52): the highest deliverable number on disk when this run started --
+    deliverable_base: int
 
 
 PHASES_PER_SEAT = 3
@@ -392,6 +395,22 @@ class PipelineGraphRunner:
         sink = self._token_sinks.get(task.id)
         return {} if sink is None else {"on_token": sink}
 
+    @staticmethod
+    def _sequence_kw(state: PipelineState) -> dict:
+        """``{"sequence": n}`` for the seat's deliverable (Task 52), nothing in file mode.
+
+        n follows the files this run has delivered up to the checkpoint the seat started from, so
+        a seat that runs again after a restart gets the number it had and replaces its own files.
+        """
+
+        # LangGraph 學習: node 重做時拿到的 state 和第一次完全相同（都來自同一個 checkpoint），
+        # 所以只用 state 算出來的東西（這裡是檔名序號）重做幾次都一樣——這就是讓副作用冪等的方法。
+        # 若改看磁碟上現有的檔案，第一次寫的檔會讓序號往後跳，重做就多出一份。
+        base = state.get("deliverable_base")
+        if base is None:
+            return {}
+        return {"sequence": max([base, *map(sequence_of, state.get("deliverables") or [])]) + 1}
+
     # -- nodes ------------------------------------------------------------------
     # LangGraph 學習: node 是一個接收 state、回傳「state 更新」的函式；
     # 回傳的 dict 只含要改的欄位，其餘欄位不變。
@@ -427,7 +446,7 @@ class PipelineGraphRunner:
         if not result.success:
             return {"error": result.error or "PM agent failed"}
         task.pm_output = result.output
-        paths = await self._orch._persist_deliverable(task, STATION_PM, result.output)
+        paths = await self._orch._persist_deliverable(task, STATION_PM, result.output, **self._sequence_kw(state))
         # PM holds the gate when it is the last make seat (after_swe) or the last seat with no
         # check (after_qa), plan D17: (pm, qa), (pm,).
         update = {"pm_output": result.output, "gate_station": STATION_PM, "deliverables": paths}
@@ -447,7 +466,7 @@ class PipelineGraphRunner:
         if not result.success:
             return {"error": result.error or "SWE agent failed"}
         task.swe_output = result.output
-        paths = await self._orch._persist_deliverable(task, STATION_SWE, result.output)
+        paths = await self._orch._persist_deliverable(task, STATION_SWE, result.output, **self._sequence_kw(state))
         update = {
             "swe_output": result.output,
             "approval_feedback": None,
@@ -478,7 +497,7 @@ class PipelineGraphRunner:
         if not result.success:
             return {"error": result.error or "QA agent failed"}
         task.qa_output = result.output
-        paths = await self._orch._persist_deliverable(task, STATION_QA, result.output)
+        paths = await self._orch._persist_deliverable(task, STATION_QA, result.output, **self._sequence_kw(state))
         passed = QAAgent.is_pass(task.qa_output)
         update = {
             "qa_output": result.output,
@@ -530,7 +549,7 @@ class PipelineGraphRunner:
             result = await orch._run_station(seat.id, task, context, **self._token_kw(task))
             if not result.success:
                 return {"error": result.error or f"{seat.id.upper()} agent failed"}
-            paths = await orch._persist_deliverable(task, seat.id, result.output)
+            paths = await orch._persist_deliverable(task, seat.id, result.output, **self._sequence_kw(state))
             update: dict = {"outputs": {seat.id: result.output}, "gate_station": seat.id, "deliverables": paths}
             if seat.kind == "make":
                 if sent_back_here:  # the feedback that sent the work here has been used
@@ -580,7 +599,8 @@ class PipelineGraphRunner:
             meta = result.meta or {}
             passed = bool(meta.get("passed"))
             paths = await orch._persist_deliverable(
-                task, seat.id, meta.get("report_full") or result.output, name_suffix="_report"
+                task, seat.id, meta.get("report_full") or result.output, name_suffix="_report",
+                **self._sequence_kw(state),
             )
             attempt = (state.get("run_attempts") or {}).get(seat.id, 0) + 1
             await orch._emit(EVENT_RUN_EXECUTED, {
@@ -894,6 +914,35 @@ class PipelineGraphRunner:
             return snapshot.interrupts[0].value["station"]
         return values.get("gate_station")
 
+    async def restore_seat(self, task: Task, lineup: Lineup | None = None) -> tuple[str, bool] | None:
+        """Restart recovery (phase 2b): the station ``task`` was in, with its outputs back on it.
+
+        Returns ``(seat id, must it run again)``. ``None`` unless the checkpoint's one pending node is
+        a seat of the line: the other nodes write statuses or events of their own, and half of that
+        may be done. An execution seat that would have to run again is left out too.
+        """
+
+        graph = self._graph if lineup is None else self._compiled(lineup)
+        snapshot = await graph.aget_state(self._config(task))
+        # LangGraph 學習: 重啟後怎麼知道停在哪一站？node 要跑完才有新的 checkpoint，所以被打斷的
+        # node 沒有留下任何更新，最新的 checkpoint 仍停在它「之前」，.tasks 就是它。
+        # .next 只列還沒有結果的：在 .tasks 但不在 .next，表示 node 已跑完、結果存成 pending writes，
+        # 只差這一步的 checkpoint，續跑時 LangGraph 直接套用它，不會重跑。
+        pending = [t.name for t in snapshot.tasks]
+        seats = {seat.id: seat for seat in (lineup or self._lineup).seats}
+        if len(pending) != 1 or pending[0] not in seats:
+            return None
+        station = pending[0]
+        again = station in snapshot.next
+        if again and seats[station].kind == "run":
+            return None
+        values = snapshot.values
+        task.pm_output = values.get("pm_output")
+        task.swe_output = values.get("swe_output")
+        task.qa_output = values.get("qa_output")
+        task.rework_count = values.get("rework_count", task.rework_count)
+        return station, again
+
     async def run(self, task: Task, lineup: Lineup | None = None) -> Task:
         """Run ``task`` to the end on ``lineup`` (another line's), else on the runner's own lineup."""
 
@@ -905,8 +954,19 @@ class PipelineGraphRunner:
         # 否則同一個 thread_id 會從舊 checkpoint 接續 (plan D6)。
         if await self._gate_checkpoint(task, graph) is not None:
             return await self._resume_at_gate(task, config, graph, lineup)
+        if task.id in self._orch._resuming:
+            # LangGraph 學習: astream(None, config) = 「沒有新輸入，從最新的 checkpoint 接著跑」：
+            # 已完成的 node（PM）不重跑，被打斷的那個從第一行重做。和閘門恢復的差別：閘門是 node
+            # 自己呼叫 interrupt() 停住、在等一個值，要用 Command(resume=值) 回答；這裡是程序被關掉，
+            # 沒有人在等值，給 None 即可。能這樣做靠 durability="sync"（見 _drive）：每一步的
+            # checkpoint 寫進 DB 才往下走，所以重啟後最多重做一站。
+            logger.info("Resuming task %s in the middle of the line (thread %s)", task.id, thread_id)
+            return await self._drive(task, config, None, graph)
         await self._checkpointer.adelete_thread(thread_id)
         state = initial_state(task)
+        base = await self._orch.deliverable_base(task)
+        if base is not None:
+            state["deliverable_base"] = base
         # The task's line, read back by gate_line after a restart (plan 10.1, 10.2).
         state["pipeline_id"] = (lineup or self._lineup).pipeline_id
         return await self._drive(task, config, state, graph)
