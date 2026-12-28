@@ -193,7 +193,7 @@ docker compose -f docker-compose.yml -f compose.runner.yml up --build
 
 runner 是整個專案裡**唯一**掛載 `/var/run/docker.sock` 的服務，能操作它的人就等於控制宿主機的 Docker。
 所以它刻意做得很小：沒有 LLM 程式碼、不讀 `.env`、不對外開埠、只在自己的網路（只有 backend 一起加入）、每個
-呼叫都要帶共用密鑰（首次啟動時隨機產生，放在 volume）。backend 重啟時，正停在執行站的任務標為失敗（`interrupted by restart`，按重跑即可；停在其他站的任務會從那一站接著跑），沒被刪除的沙盒會在存活時間（總逾時＋上述 TTL）到期後自己消失，不需要手動清理；runner 掛掉時，執行站以 `error` 結束、不退回 SWE。沙盒的參數寫死在 runner 裡，不能由專案或 agent 改：
+呼叫都要帶共用密鑰（首次啟動時隨機產生，放在 volume）。backend 重啟時，正停在執行站的任務會開一個新沙盒、從第一個指令重跑這一站（前面的站不重做），同一座位留下的舊沙盒會先刪掉；整組服務一起重啟時最多等 runner 60 秒。其他沒被刪除的沙盒會在存活時間（總逾時＋上述 TTL）到期後自己消失，不需要手動清理；runner 掛掉時，執行站以 `error` 結束、不退回 SWE。沙盒的參數寫死在 runner 裡，不能由專案或 agent 改：
 無網路、非 root（uid 65534）、唯讀根目錄（只有工作區與 `/tmp` 可寫，`/tmp` 可執行但上限 256 MB）、丟掉所有
 capabilities、`no-new-privileges`、記憶體 1 GB、程序數 256、工作區 20 MB；映像檔必須在允許清單內（字串完全相符）。
 **只在自己的機器使用，不要把服務暴露在公開網路。** 這是對 live-action-hud 規格「匯入的程式碼不會被執行」的

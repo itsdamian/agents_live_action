@@ -50,7 +50,8 @@ def create_workspace(spec: str = Form(...), files: UploadFile = File(...),
     if len(data) > MAX_UPLOAD:
         raise HTTPException(status_code=413, detail="upload too large")
     try:
-        ws_id = mgr.create(parsed.get("image"), parsed.get("env"), parsed.get("ttl_s", 600), data)
+        ws_id = mgr.create(parsed.get("image"), parsed.get("env"), parsed.get("ttl_s", 600), data,
+                           parsed.get("owner"))
     except SandboxError as e:
         raise to_http(e) from e
     return {"id": ws_id}

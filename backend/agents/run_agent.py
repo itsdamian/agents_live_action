@@ -5,8 +5,9 @@ so the pipeline can drive it through the same ``_run_station`` path. ``success=F
 infrastructure error (runner down, workspace cannot be built): the task fails without a rework.
 A build/test failure is ``success=True`` with ``meta["passed"] == False``.
 
-``context`` keys: ``manifest`` (a parsed :class:`Manifest`, required) and ``on_progress``
-(optional ``callable(text, index, total)``, called from the worker thread before each command).
+``context`` keys: ``manifest`` (a parsed :class:`Manifest`, required), ``on_progress`` (optional
+``callable(text, index, total)``, called from the worker thread before each command) and
+``wait_for_runner_s`` (optional: give a runner that does not answer yet this long to start).
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ from models.lineup import short_image_name
 from models.task import Task
 
 logger = logging.getLogger(__name__)
+
+RUNNER_POLL_S = 1.0
 
 # The sandbox lives total_timeout_s + this long if nobody deletes it (RUNNER_TTL_MARGIN_S, default 120).
 
@@ -77,6 +80,7 @@ class RunAgent:
             if manifest.empty:
                 outcome.empty_manifest = True
             else:
+                self._wait_for_runner(context.get("wait_for_runner_s") or 0, on_progress)
                 self._execute(task, manifest, project_path, outcome, on_progress)
         except (RunnerError, WorkspaceError) as exc:
             error = str(exc)
@@ -120,6 +124,26 @@ class RunAgent:
         runs += [CommandRun(list(c.argv), required=False, suggested=True) for c in manifest.commands if c.run]
         return runs
 
+    def _wait_for_runner(self, seconds: float, on_progress) -> None:
+        """Return when the runner answers, or when the time is up (``create`` then says what is wrong)."""
+
+        health = getattr(self.runner, "health", None)
+        if seconds <= 0 or health is None:
+            return
+        deadline, told = time.monotonic() + seconds, False
+        while True:
+            try:
+                if health().get("docker"):
+                    return
+            except RunnerError:
+                pass
+            if time.monotonic() >= deadline:
+                return
+            if on_progress and not told:
+                on_progress("等待 runner 啟動…", 0, 0)
+                told = True
+            time.sleep(RUNNER_POLL_S)
+
     def _execute(self, task, manifest, project_path, outcome, on_progress) -> None:
         tar = build_workspace(project_path or ".", manifest.files, self.settings.exclude)
         runs = self._plan(manifest)
@@ -132,9 +156,12 @@ class RunAgent:
         cmd_timeouts = [c.timeout_s for c in self.settings.commands] + [self.settings.total_timeout_s] * (
             len(runs) - len(self.settings.commands)
         )
+        owner = {}
+        if getattr(self.runner, "takes_owner", False):  # a task is in one seat at a time
+            owner["owner"] = f"{Path(project_path or '.').resolve().name}/{task.id}/{self.name}"
         ws_id = self.runner.create(
             self.settings.image, dict(self.settings.env), tar,
-            ttl_s=self.settings.total_timeout_s + config.get_runner_ttl_margin_s(), label=task.id,
+            ttl_s=self.settings.total_timeout_s + config.get_runner_ttl_margin_s(), label=task.id, **owner,
         )
         try:
             deadline = time.monotonic() + self.settings.total_timeout_s

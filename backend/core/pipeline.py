@@ -950,8 +950,7 @@ class PipelineOrchestrator:
         that station on. Returns the station and whether it has to run again (``False``: its answer
         was already stored, only the step's checkpoint was missing), or ``None`` when there is
         nothing to go on from; the caller then fails the task. ``since`` is when the task's open run
-        started: an older checkpoint belongs to another run. An interrupted execution station is
-        not resumed either: the rule for it stays "failed, run it again".
+        started: an older checkpoint belongs to another run.
         """
 
         if self.engine != "langgraph":

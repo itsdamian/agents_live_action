@@ -1878,7 +1878,7 @@ class FactoryRuntime:
         station go on from that station the same way (phase 2b): the stations before it do not run
         again, the interrupted one does, and is billed again. The rest is marked failed, and any
         unfinished history run closed with the reason: no checkpoint (the in-memory checkpointer
-        died with the process), stopped in an execution station or between two stations, resumed too
+        died with the process), stopped between two stations, resumed too
         often already, a paused budget, or an error while restoring that task.
         """
 

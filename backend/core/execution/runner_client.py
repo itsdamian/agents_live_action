@@ -63,6 +63,10 @@ CREATE_TIMEOUT_S = 1200.0
 
 
 class RemoteRunner:
+    # ``create`` takes ``owner``: the runner first removes the sandbox the same owner still has, left
+    # behind by a backend that was killed (it would hold one of the few places until its TTL).
+    takes_owner = True
+
     def __init__(self, url: str, token_file: str, client: httpx.Client | None = None) -> None:
         if not url:
             raise RunnerUnavailable("RUNNER_URL 沒有設定")
@@ -112,8 +116,8 @@ class RemoteRunner:
 
     # -- protocol --
 
-    def create(self, image, env, tar, ttl_s=600, label=None) -> str:
-        spec = json.dumps({"image": image, "env": env, "ttl_s": ttl_s})
+    def create(self, image, env, tar, ttl_s=600, label=None, owner=None) -> str:
+        spec = json.dumps({"image": image, "env": env, "ttl_s": ttl_s, **({"owner": owner} if owner else {})})
         resp = self._request(
             "POST", "/v1/workspaces",
             data={"spec": spec}, files={"files": ("workspace.tar", tar, "application/x-tar")},

@@ -350,7 +350,7 @@ RUN_LINE = Lineup("main", (*DEFAULT_LINEUP.seats[:2], RUNNER, DEFAULT_LINEUP.sea
 @pytest.mark.parametrize(("after", "found"), [
     ("intake", ("pm", True)),
     ("pm", ("swe", True)),
-    ("swe", None),  # in the execution station: failed as before
+    ("swe", ("runner", True)),  # in the execution station: a new sandbox
     ("runner", ("qa", True)),
     ("qa", None),  # in ``done``: it writes the status and events itself
 ])

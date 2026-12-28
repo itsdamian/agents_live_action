@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 # How often one run of a task may go on after a restart. A task that brings the backend down each time
 # would otherwise be started, and billed, again without end (the container restarts by itself).
 MAX_RESUMES = 3
+# How long the execution station of a resumed task waits for a runner that is still starting.
+RESUMED_RUNNER_WAIT_S = 60
 
 # Marker for PipelineGraphRunner._drive: the graph already waits at an interrupt, so the first
 # step is to wait for the decision, not to stream.
@@ -596,6 +598,8 @@ class PipelineGraphRunner:
         async def run_seat(state: PipelineState) -> dict:
             task = self._task(state)
             context: dict = {"manifest": self._run_manifest(seat, lineup, state, task)}
+            if task.id in orch._resuming:  # everything may have been restarted, the runner too
+                context["wait_for_runner_s"] = RESUMED_RUNNER_WAIT_S
             channel = self._progress.get(task.id)
             if channel is not None:
                 context["on_progress"] = lambda text, i, n: channel.put(text)
@@ -927,8 +931,8 @@ class PipelineGraphRunner:
 
         Returns ``(seat id, must it run again)``. ``None`` unless the checkpoint's one pending node is
         a seat of the line: the other nodes write statuses or events of their own, and half of that
-        may be done. Left out too: an execution seat that would have to run again, a run that already
-        went on ``MAX_RESUMES`` times, and a checkpoint from before ``since`` (the start of the task's
+        may be done. An execution seat runs again in a new sandbox, from the files in the checkpoint.
+        Left out: a run that already went on ``MAX_RESUMES`` times, and a checkpoint from before ``since`` (the start of the task's
         open run): another engine or checkpointer ran the task in between and left it behind.
         """
 
@@ -939,13 +943,10 @@ class PipelineGraphRunner:
         # .next 只列還沒有結果的：在 .tasks 但不在 .next，表示 node 已跑完、結果存成 pending writes，
         # 只差這一步的 checkpoint，續跑時 LangGraph 直接套用它，不會重跑。
         pending = [t.name for t in snapshot.tasks]
-        seats = {seat.id: seat for seat in (lineup or self._lineup).seats}
-        if len(pending) != 1 or pending[0] not in seats:
+        if len(pending) != 1 or pending[0] not in (lineup or self._lineup).ids:
             return None
         station = pending[0]
         again = station in snapshot.next
-        if again and seats[station].kind == "run":
-            return None
         values = snapshot.values
         if again and values.get("resumes", 0) >= MAX_RESUMES:
             logger.warning("Task %s was interrupted again after going on %d times; not resuming it",
