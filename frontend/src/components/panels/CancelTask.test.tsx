@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { vi } from "vitest";
@@ -46,18 +46,60 @@ it("calls off a rerun, keeping the task", async () => {
   expect(onCancelled).toHaveBeenCalledWith(false);
 });
 
-it("keeps the focus inside the panel when the button goes with its card", async () => {
-  const api = stubApi({ cancelTask: vi.fn().mockResolvedValue({ task: null }) });
+/** A panel whose card leaves when `gone` is called. */
+function inSheet(cancelTask: ReturnType<typeof vi.fn>) {
+  let gone = () => {};
   function Wall() {
     const [there, setThere] = useState(true);
-    return <Sheet title="便條牆" onClose={() => {}}>{there && <CancelTask taskId="t1" title="加登入頁" ranBefore={false} onCancelled={() => setThere(false)} />}</Sheet>;
+    gone = () => setThere(false);
+    return (
+      <Sheet title="便條牆" onClose={() => {}}>
+        {there && <CancelTask taskId="t1" title="加登入頁" ranBefore={false} onCancelled={() => setThere(false)} />}
+        <CancelTask taskId="t2" title="另一張" ranBefore={false} />
+      </Sheet>
+    );
   }
-  const { container } = renderWith(<Wall />, db(), { api, projectId: "demo" });
+  const { container } = renderWith(<Wall />, db(), { api: stubApi({ cancelTask }), projectId: "demo" });
+  return { sheet: () => container.querySelector("[data-sheet]"), leave: () => act(() => gone()) };
+}
+const confirm = async () => {
   await userEvent.click(button());
   await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "取消任務" }));
-  await screen.findByText("已取消「加登入頁」。");
-  expect(screen.queryByRole("button", { name: /加登入頁/ })).toBeNull();
-  expect(container.querySelector("[data-sheet]")).toHaveFocus();
+};
+
+describe("focus when the card goes", () => {
+  it("moves to the panel after a cancel", async () => {
+    const { sheet } = inSheet(vi.fn().mockResolvedValue({ task: null }));
+    await confirm();
+    await screen.findByText("已取消「加登入頁」。");
+    expect(sheet()).toHaveFocus();
+  });
+
+  it("moves to the panel when the task had just started", async () => {
+    const { sheet, leave } = inSheet(vi.fn().mockRejectedValue(new ApiRequestError(409, "已經開始")));
+    await confirm();
+    await screen.findByRole("alert");
+    expect(button()).toHaveFocus();
+    leave();
+    expect(sheet()).toHaveFocus();
+  });
+
+  it("moves to the panel when it goes while the question is open", async () => {
+    const { sheet, leave } = inSheet(vi.fn());
+    await userEvent.click(button());
+    leave();
+    expect(sheet()).toHaveFocus();
+  });
+
+  it("stays in another card's question", async () => {
+    let answer = (_: unknown) => {};
+    inSheet(vi.fn().mockReturnValue(new Promise((r) => { answer = r; })));
+    await confirm();
+    await userEvent.click(screen.getByRole("button", { name: /另一張/ }));
+    await act(async () => answer({ task: null }));
+    expect(screen.queryByRole("button", { name: /加登入頁/ })).toBeNull();
+    expect(within(screen.getByRole("alertdialog")).getByRole("button", { name: "先不要" })).toHaveFocus();
+  });
 });
 
 it("says why when it has just started", async () => {

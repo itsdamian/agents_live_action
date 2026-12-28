@@ -2112,10 +2112,12 @@ class FactoryRuntime:
                 raise KeyError(task_id)
             if task.status not in (Status.DONE, Status.FAILED):
                 raise ValueError(f"Task {task_id} is {task.status.value}; only done or failed tasks can be rerun")
-            if self.run_repo is not None and not await self.run_repo.list_runs(project_id, task_id):
-                # Finished without a run on record (from before the history): keep its result, which the
-                # new status overwrites, and which calling off the rerun brings back.
-                run = await self.run_repo.open_run(project_id, task_id, started_at=task.updated_at, imported=True)
+            runs = await self.run_repo.list_runs(project_id, task_id) if self.run_repo is not None else []
+            if self.run_repo is not None and (not runs or runs[0].outcome is None):
+                # Finished without that on record (from before the history, or the write failed): keep its
+                # result, which the new status overwrites and which calling off the rerun brings back.
+                run = runs[0] if runs else await self.run_repo.open_run(
+                    project_id, task_id, started_at=task.updated_at, imported=True)
                 await self.run_repo.finish_run(run.id, outcome=task.status.value, finished_at=task.updated_at,
                                                rework_count=task.rework_count)
             await self.task_repo.set_rework_count(project_id, task_id, 0)

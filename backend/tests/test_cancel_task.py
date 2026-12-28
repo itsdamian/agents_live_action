@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from datetime import datetime
 
 import pytest
@@ -89,6 +90,25 @@ def test_a_finished_task_without_a_run_on_record_survives_a_cancelled_rerun(tmp_
         assert client.post(_url(f"/tasks/{done}/rerun")).status_code == 202
         assert _cancel(client, done).json()["task"]["status"] == "done"
         assert _status(client, done) == "done"
+
+
+def test_a_result_the_history_failed_to_write_survives_a_cancelled_rerun(tmp_path, monkeypatch):
+    _project(tmp_path, [])
+    world = World()
+
+    async def down(*args, **kwargs):
+        raise RuntimeError("database down")
+
+    with world.client(tmp_path) as client:
+        with monkeypatch.context() as broken:
+            broken.setattr(world.runs, "finish_run", down)
+            done = _create(client, "its run was never closed")
+            _wait(client, done, "done")
+            time.sleep(0.3)  # the history writes after the status
+        _blocked(client)
+        assert client.post(_url(f"/tasks/{done}/rerun")).status_code == 202
+        assert _cancel(client, done).json()["task"]["status"] == "done"
+        assert [r["outcome"] for r in client.get(_url(f"/tasks/{done}")).json()["runs"]] == ["done"]
 
 
 def test_a_pending_task_whose_run_was_cut_short_is_kept_as_failed(tmp_path, held):

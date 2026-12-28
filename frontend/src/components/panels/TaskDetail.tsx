@@ -43,6 +43,8 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
   const [tab, setTab] = useState<TabId>("overview");
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [gone, setGone] = useState(false);
+  const seen = useRef(false); // it was there when the panel opened
   const [loading, setLoading] = useState(true);
   const toasts = useToasts();
   const [starting, setStarting] = useState(false);
@@ -62,9 +64,11 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
         setDetail(synthesizeTaskDetail(state, taskId) ?? synthesizeFromHistory(await env.api.replayHistory(), taskId));
       } else if (project) {
         setDetail(await env.api.taskDetail(project, taskId));
+        seen.current = true;
       }
     } catch (err) {
-      setError(err instanceof ApiRequestError ? err.detail : "載入失敗，請再試一次。");
+      if (err instanceof ApiRequestError && err.status === 404 && seen.current) setGone(true);
+      else setError(err instanceof ApiRequestError ? err.detail : "載入失敗，請再試一次。");
     } finally {
       setLoading(false);
     }
@@ -126,7 +130,9 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
         ))}
       </div>
       <div role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`} className={styles.panel} tabIndex={0}>
-        {error ? (
+        {gone ? (
+          <p className={ui.hint} role="status">這張任務已經不在了，可能是被取消了。</p>
+        ) : error ? (
           <div role="alert">
             <p className={ui.err}>{error}</p>
             <button type="button" className={ui.btn} onClick={() => void load()}>重試</button>

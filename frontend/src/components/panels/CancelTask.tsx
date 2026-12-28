@@ -1,7 +1,7 @@
 // 「取消」 on a task that has not started (plan §17 O2). It asks first; a task that ran before only
 // loses the rerun and goes back to its last result.
 
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
@@ -27,18 +27,27 @@ export function CancelTask({ taskId, title, ranBefore, className, onCancelled }:
   const busy = useRef(false);
   const button = useRef<HTMLButtonElement>(null);
   const project = env.projectId ?? state.projectId;
+
+  // The button goes with its card (cancelled, or started in the meantime): focus on it, or on its
+  // question, then moves to the panel instead of falling out of it. Focus elsewhere is left alone.
+  useLayoutEffect(() => {
+    const el = button.current;
+    const sheet = el?.closest<HTMLElement>("[data-sheet]");
+    return () => {
+      const at = document.activeElement;
+      if (at !== null && (at === el || el?.nextElementSibling?.contains(at))) sheet?.focus({ preventScroll: true });
+    };
+  }, []);
+
   if (env.mode === "replay" || state.taskStore !== "db" || !project) return null;
 
   async function cancel() {
     setAsking(false);
     if (busy.current) return;
     busy.current = true;
-    // The button goes with its card: the focus then moves to the panel, not out of it.
-    const sheet = button.current?.closest<HTMLElement>("[data-sheet]");
     try {
       const { task } = await env.api.cancelTask(project!, taskId);
       toasts.push({ kind: "success", text: task ? `已取消重跑「${title}」。` : `已取消「${title}」。` });
-      sheet?.focus({ preventScroll: true });
       onCancelled?.(task === null);
     } catch (err) {
       toasts.push({ kind: "error", text: err instanceof ApiRequestError ? err.detail : "取消失敗，請再試一次。" });
