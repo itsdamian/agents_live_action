@@ -730,7 +730,9 @@ class TaskWatcher(FileSystemEventHandler):
             return
         self._watch_dir.mkdir(parents=True, exist_ok=True)
         observer = Observer()
-        observer.schedule(self, str(self._watch_dir), recursive=True)
+        # On Linux a watch on a symbolic link is on the link itself and reports nothing: follow it here.
+        target = self._watch_dir.resolve() if self._watch_dir.is_symlink() else self._watch_dir
+        observer.schedule(self, str(target), recursive=True)
         observer.start()
         self._observer = observer
         logger.info("TaskWatcher started, watching %s", self._watch_dir)
