@@ -1,7 +1,7 @@
 // 「取消」 on a task that has not started (plan §17 O2). It asks first; a task that ran before only
 // loses the rerun and goes back to its last result.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
@@ -24,28 +24,33 @@ export function CancelTask({ taskId, title, ranBefore, className, onCancelled }:
   const state = useFactoryState();
   const toasts = useToasts();
   const [asking, setAsking] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const busy = useRef(false);
+  const button = useRef<HTMLButtonElement>(null);
   const project = env.projectId ?? state.projectId;
   if (env.mode === "replay" || state.taskStore !== "db" || !project) return null;
 
   async function cancel() {
     setAsking(false);
-    setBusy(true);
+    if (busy.current) return;
+    busy.current = true;
+    // The button goes with its card: the focus then moves to the panel, not out of it.
+    const sheet = button.current?.closest<HTMLElement>("[data-sheet]");
     try {
       const { task } = await env.api.cancelTask(project!, taskId);
       toasts.push({ kind: "success", text: task ? `已取消重跑「${title}」。` : `已取消「${title}」。` });
+      sheet?.focus({ preventScroll: true });
       onCancelled?.(task === null);
     } catch (err) {
       toasts.push({ kind: "error", text: err instanceof ApiRequestError ? err.detail : "取消失敗，請再試一次。" });
     } finally {
-      setBusy(false);
+      busy.current = false;
     }
   }
 
   const label = ranBefore ? "取消重跑" : "取消任務";
   return (
     <>
-      <button type="button" className={className ?? ui.btn} disabled={busy} aria-label={`${label}：${title}`} onClick={() => setAsking(true)}>
+      <button ref={button} type="button" className={className ?? ui.btn} aria-label={`${label}：${title}`} onClick={() => setAsking(true)}>
         {label}
       </button>
       {asking && (

@@ -34,6 +34,7 @@ from core.stores import (
     TaskMeta,
     UsageTotals,
     agent_sort_key,
+    highest_task_number,
     priority_rank,
 )
 from core.usage_tracker import UsageRecord
@@ -178,6 +179,7 @@ class PgTaskRepository:
                     {"p": project_id},
                 )
             ).scalar_one()
+            highest = max(highest, highest_task_number(await self._cancelled(session, project_id)))
             task = Task(
                 id=f"task-{highest + 1:03d}",
                 title=title,
@@ -260,9 +262,31 @@ class PgTaskRepository:
         if back_to is not None:
             values = {"status": Status(back_to).value, "rework_count": rework_count, "updated_at": self._clock()}
             return await self._update(project_id, task_id, values, still_pending)
-        stmt = delete(TaskRow).where(TaskRow.project_id == project_id, TaskRow.id == task_id, still_pending)
-        async with self._sessions.begin() as session:
-            return (await session.execute(stmt)).rowcount > 0
+        stmt = (
+            delete(TaskRow)
+            .where(TaskRow.project_id == project_id, TaskRow.id == task_id, still_pending)
+            .returning(TaskRow.source_hash)
+        )
+        async with self._sessions.begin() as session:  # one transaction: gone and remembered, or neither
+            await _lock(session, f"tasks:{project_id}")
+            removed = (await session.execute(stmt)).first()
+            if removed is None:
+                return False
+            project = await session.get(Project, project_id, with_for_update=True)
+            if project is not None:
+                settings = dict(project.settings or {})
+                cancelled = dict(settings.get("cancelled_tasks", {}))
+                cancelled[task_id] = sorted({*cancelled.get(task_id, []), *filter(None, [removed.source_hash])})
+                project.settings = {**settings, "cancelled_tasks": cancelled}
+            return True
+
+    async def _cancelled(self, session, project_id: str) -> dict[str, list[str]]:
+        project = await session.get(Project, project_id)
+        return {} if project is None else (project.settings or {}).get("cancelled_tasks", {})
+
+    async def is_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        async with self._sessions() as session:
+            return source_hash in (await self._cancelled(session, project_id)).get(task_id, [])
 
 
 class PgUsageRepository:
@@ -565,16 +589,6 @@ class PgProjectRepository:
             if row is None:
                 return False
             row.settings = {**(row.settings or {}), "execution": deepcopy(execution)}
-            return True
-
-    async def add_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
-        async with self._sessions.begin() as session:
-            row = await session.get(Project, project_id, with_for_update=True)
-            if row is None:
-                return False
-            settings = dict(row.settings or {})
-            settings["cancelled_tasks"] = {**settings.get("cancelled_tasks", {}), task_id: source_hash}
-            row.settings = settings
             return True
 
     async def set_source(self, project_id: str, source: dict) -> bool:

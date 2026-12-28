@@ -883,7 +883,7 @@ class FactoryRuntime:
         pending_seats = None
         if self._lineup_in_db():
             pending_seats = await self._load_lineup(project_id, orchestrator)
-        importer = await self._importer(project_id)
+        importer = TaskImporter(self.task_repo, project_id)
         for path in await asyncio.to_thread(watcher.existing_task_files):
             await importer.import_file(path)
         await self._recover_in_flight(project_id)
@@ -1999,22 +1999,31 @@ class FactoryRuntime:
                 if task.status is not Status.PENDING or orchestrator.has_begun(task_id):
                     raise ValueError(f"Task {task_id} has started; it can not be cancelled")
                 runs = await self.run_repo.list_runs(project_id, task_id) if self.run_repo is not None else []
-                last = next((r for r in runs if r.outcome is not None), None)
-                if last is not None:
+                fresh = None
+                if runs:  # it ran before (rerun_task makes sure of a run); a run cut short is a failed one
+                    last = next((r for r in runs if r.outcome is not None), None)
+                    fresh = task.model_copy(update={
+                        "status": Status(last.outcome) if last is not None else Status.FAILED,
+                        "rework_count": last.rework_count if last is not None else 0,
+                    })
                     done = await self.task_repo.cancel_pending(
-                        project_id, task_id, back_to=Status(last.outcome), rework_count=last.rework_count)
+                        project_id, task_id, back_to=fresh.status, rework_count=fresh.rework_count)
                 else:
-                    meta = await self.task_repo.get_meta(project_id, task_id)
-                    if meta is not None and meta.source_hash and self.project_repo is not None:
-                        # First: if the removal fails, the note is harmless while the task exists.
-                        await self.project_repo.add_cancelled(project_id, task_id, meta.source_hash)
                     done = await self.task_repo.cancel_pending(project_id, task_id)
                 if not done:
                     raise ValueError(f"Task {task_id} has started; it can not be cancelled")
                 orchestrator.drop_queued(task_id)
                 self._held.get(project_id, set()).discard(task_id)
-            await self._refresh_task_cache(project_id)
-            fresh = await self.task_repo.get(project_id, task_id)
+            # It is cancelled now, whatever happens below: tell every window in any case.
+            others = [t for t in self._task_cache.get(project_id, []) if t.id != task_id]
+            self._task_cache[project_id] = others if fresh is None else [*others, fresh]
+            try:
+                if any(r.outcome is None for r in runs):
+                    await self.run_repo.supersede_open_runs(
+                        project_id, task_id, reason="cancelled", finished_at=datetime.now())
+                await self._refresh_task_cache(project_id)
+            except Exception:
+                logger.exception("Could not reload project %s after cancelling task %s", project_id, task_id)
         await self.event_bus.publish(project_id, EVENT_TASK_CANCELLED, {
             "task_id": task_id,
             "task": None if fresh is None else fresh.model_dump(mode="json"),
@@ -2023,10 +2032,6 @@ class FactoryRuntime:
         })
         return fresh
 
-    async def _importer(self, project_id: str) -> TaskImporter:
-        settings = await self.project_repo.get_settings(project_id) if self.project_repo is not None else None
-        return TaskImporter(self.task_repo, project_id, (settings or {}).get("cancelled_tasks"))
-
     async def _import_changed(self, project_id: str, path: Path) -> None:
         """Import one changed file and enqueue whatever is newly pending (on the event loop)."""
 
@@ -2034,7 +2039,7 @@ class FactoryRuntime:
         if orchestrator is None or not path.is_file():
             return
         async with self._lock_for(project_id):
-            result = await (await self._importer(project_id)).import_file(path)
+            result = await TaskImporter(self.task_repo, project_id).import_file(path)
             self._enqueue_found(project_id, orchestrator, result.to_enqueue)
             await self._refresh_task_cache(project_id)
 
@@ -2107,6 +2112,12 @@ class FactoryRuntime:
                 raise KeyError(task_id)
             if task.status not in (Status.DONE, Status.FAILED):
                 raise ValueError(f"Task {task_id} is {task.status.value}; only done or failed tasks can be rerun")
+            if self.run_repo is not None and not await self.run_repo.list_runs(project_id, task_id):
+                # Finished without a run on record (from before the history): keep its result, which the
+                # new status overwrites, and which calling off the rerun brings back.
+                run = await self.run_repo.open_run(project_id, task_id, started_at=task.updated_at, imported=True)
+                await self.run_repo.finish_run(run.id, outcome=task.status.value, finished_at=task.updated_at,
+                                               rework_count=task.rework_count)
             await self.task_repo.set_rework_count(project_id, task_id, 0)
             await self.task_repo.set_status(project_id, task_id, Status.PENDING)
             fresh = await self.task_repo.get(project_id, task_id)

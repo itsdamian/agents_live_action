@@ -70,10 +70,10 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
     }
   }, [env.api, project, taskId, replay]);
 
-  // Load on open, and again whenever the task moves to another status.
+  // Load on open, and again whenever the task moves to another status or one is cancelled.
   useEffect(() => {
     void load();
-  }, [load, status]);
+  }, [load, status, state.cancelled]);
 
   /** `POST .../start`: a pending task that AUTO_START_TASKS=off kept in the to-do tray joins the queue. */
   async function start() {

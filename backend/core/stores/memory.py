@@ -6,7 +6,6 @@ repositories. They follow the same contract tests as the PostgreSQL versions.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -24,6 +23,7 @@ from core.stores import (
     AgentRecord,
     PipelineRecord,
     agent_sort_key,
+    highest_task_number,
     MigratedTask,
     RunRecord,
     StepRecord,
@@ -56,6 +56,7 @@ class InMemoryTaskRepository:
     def __init__(self, *, clock: Clock = datetime.now) -> None:
         self._clock = clock
         self._rows: dict[tuple[str, str], _TaskRow] = {}
+        self._cancelled: dict[str, dict[str, set[str]]] = {}  # project -> removed id -> its entries' hashes
         self._seq = 0
 
     def _row(self, project_id: str, task_id: str) -> _TaskRow | None:
@@ -116,11 +117,8 @@ class InMemoryTaskRepository:
         title = title.strip()
         if not title:
             raise ValueError("Task title must not be empty.")
-        highest = 0
-        for row in self._project_rows(project_id):
-            match = re.fullmatch(r"task-(\d+)", row.task.id)
-            if match:
-                highest = max(highest, int(match.group(1)))
+        used = [*(r.task.id for r in self._project_rows(project_id)), *self._cancelled.get(project_id, {})]
+        highest = highest_task_number(used)
         now = self._clock()
         task = Task(
             id=f"task-{highest + 1:03d}",
@@ -183,11 +181,16 @@ class InMemoryTaskRepository:
             return False
         if back_to is None:
             del self._rows[(project_id, task_id)]
+            hashes = self._cancelled.setdefault(project_id, {}).setdefault(task_id, set())
+            hashes.update(filter(None, [row.meta.source_hash]))
         else:
             row.task.status = Status(back_to)
             row.task.rework_count = rework_count
             row.task.updated_at = self._clock()
         return True
+
+    async def is_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        return source_hash in self._cancelled.get(project_id, {}).get(task_id, ())
 
 
 class InMemoryUsageRepository:
@@ -376,12 +379,6 @@ class InMemoryProjectRepository:
         if project_id not in self._projects:
             return False
         self._projects[project_id]["execution"] = deepcopy(execution)
-        return True
-
-    async def add_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
-        if project_id not in self._projects:
-            return False
-        self._projects[project_id].setdefault("cancelled_tasks", {})[task_id] = source_hash
         return True
 
     async def set_source(self, project_id: str, source: dict) -> bool:

@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -77,11 +77,10 @@ class ImportResult:
 
 
 class TaskImporter:
-    """Imports the tasks of one project. ``cancelled``: id -> content hash of its cancelled entries."""
+    """Imports the tasks of one project."""
 
-    def __init__(self, repo: TaskRepository, project_id: str, cancelled: Mapping[str, str] | None = None) -> None:
+    def __init__(self, repo: TaskRepository, project_id: str) -> None:
         self._repo = repo
-        self._cancelled = cancelled or {}
         self._project_id = project_id
 
     async def import_file(self, path: str | Path) -> ImportResult:
@@ -114,7 +113,8 @@ class TaskImporter:
             result.skipped_checked.append(task.id)
             return
         digest = compute_source_hash(task)
-        if self._cancelled.get(task.id) == digest and await self._repo.get(self._project_id, task.id) is None:
+        if (await self._repo.is_cancelled(self._project_id, task.id, digest)
+                and await self._repo.get(self._project_id, task.id) is None):
             result.skipped_cancelled.append(task.id)
             return
         # The status written in the file is never trusted, not even for a new id: a new task

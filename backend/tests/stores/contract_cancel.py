@@ -30,14 +30,20 @@ class CancelContract:
 
         asyncio.run(scenario())
 
-    def test_cancelled_entries_are_remembered_beside_the_other_settings(self, repos):
-        projects, _, _ = repos
+    def test_a_removed_id_is_remembered_and_never_given_again(self, repos):
+        projects, tasks, _ = repos
 
         async def scenario():
-            assert await projects.add_cancelled("p", "a", "h1") is False  # no project row
             await projects.create_from_migration("p", settings={"llm": "mock"}, tasks=[])
-            for tid, digest in (("a", "h1"), ("b", "h2"), ("a", "h3")):
-                assert await projects.add_cancelled("p", tid, digest) is True
-            assert await projects.get_settings("p") == {"llm": "mock", "cancelled_tasks": {"a": "h3", "b": "h2"}}
+            for digest in ("h1", "h2"):  # two sources may use one id
+                await tasks.insert_if_absent("p", make("task-007"), source="yaml", source_hash=digest)
+                assert await tasks.is_cancelled("p", "task-007", digest) is False
+                assert await tasks.cancel_pending("p", "task-007") is True
+            assert [await tasks.is_cancelled("p", "task-007", d) for d in ("h1", "h2", "h3")] == [True, True, False]
+            assert await tasks.is_cancelled("other", "task-007", "h1") is False
+            assert (await tasks.create("p", "next")).id == "task-008"
+            assert await tasks.cancel_pending("p", "task-008") is True  # made in the UI: no hash
+            assert (await tasks.create("p", "next")).id == "task-009"
+            assert (await projects.get_settings("p"))["llm"] == "mock"
 
         asyncio.run(scenario())

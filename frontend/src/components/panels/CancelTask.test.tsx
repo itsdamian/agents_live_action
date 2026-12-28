@@ -1,10 +1,12 @@
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { vi } from "vitest";
 import { ApiRequestError } from "../../net/api";
 import { apply, ready } from "../../test/factories";
 import { renderWith, stubApi } from "../../test/render";
 import { CancelTask } from "./CancelTask";
+import { Sheet } from "./Sheet";
 
 const db = () => ({ ...ready(), taskStore: "db" as const });
 const mount = (over: Record<string, unknown> = {}, props = {}, env = {}, state = db()) => {
@@ -44,13 +46,27 @@ it("calls off a rerun, keeping the task", async () => {
   expect(onCancelled).toHaveBeenCalledWith(false);
 });
 
+it("keeps the focus inside the panel when the button goes with its card", async () => {
+  const api = stubApi({ cancelTask: vi.fn().mockResolvedValue({ task: null }) });
+  function Wall() {
+    const [there, setThere] = useState(true);
+    return <Sheet title="便條牆" onClose={() => {}}>{there && <CancelTask taskId="t1" title="加登入頁" ranBefore={false} onCancelled={() => setThere(false)} />}</Sheet>;
+  }
+  const { container } = renderWith(<Wall />, db(), { api, projectId: "demo" });
+  await userEvent.click(button());
+  await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "取消任務" }));
+  await screen.findByText("已取消「加登入頁」。");
+  expect(screen.queryByRole("button", { name: /加登入頁/ })).toBeNull();
+  expect(container.querySelector("[data-sheet]")).toHaveFocus();
+});
+
 it("says why when it has just started", async () => {
   const { onCancelled } = mount({ cancelTask: vi.fn().mockRejectedValue(new ApiRequestError(409, "這張任務已經開始或結束了，不能取消")) });
   await userEvent.click(button());
   await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "取消任務" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("已經開始或結束");
   expect(onCancelled).not.toHaveBeenCalled();
-  expect(button()).toBeEnabled();
+  expect(button()).toHaveFocus();
 });
 
 it("is not offered in replay or file mode", () => {

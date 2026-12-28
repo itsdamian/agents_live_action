@@ -93,7 +93,7 @@ export function NoteWall({ initial = "outbox" }: NoteWallProps) {
             {g.items.map((item) => (
               <li key={item.task_id}>
                 <NoteCard item={item} onOpen={() => panels.open({ kind: "task-detail", taskId: item.task_id })} />
-                {item.status === "pending" && <CancelTask taskId={item.task_id} title={item.title} ranBefore={item.runs > 0} className={`${ui.btn} ${styles.cancel}`} />}
+                {item.status === "pending" && <CancelTask taskId={item.task_id} title={item.title} ranBefore={item.runs > 0} className={`${ui.btn} ${styles.cancel}`} onCancelled={history.retry} />}
               </li>
             ))}
           </ul>

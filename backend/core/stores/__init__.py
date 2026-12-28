@@ -26,7 +26,8 @@ Conventions
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+import re
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol, runtime_checkable
@@ -54,6 +55,12 @@ def priority_rank(priority: Priority) -> int:
     """Scheduling rank of a priority (0 = most urgent)."""
 
     return _PRIORITY_RANK[Priority(priority)]
+
+
+def highest_task_number(ids: Iterable[str]) -> int:
+    """The highest NNN of the ``task-NNN`` among ``ids`` (0 without any)."""
+
+    return max((int(m.group(1)) for i in ids if (m := re.fullmatch(r"task-(\d+)", i))), default=0)
 
 
 class NotSupportedInFileMode(NotImplementedError):
@@ -224,7 +231,12 @@ class TaskRepository(Protocol):
 
         Without ``back_to`` the task is removed; with it (a rerun that is called off) the task gets
         that status and ``rework_count`` back. Atomic: it never touches a task that has started.
+        A removed task's id is remembered (``projects.settings.cancelled_tasks``: id -> the content
+        hashes of its cancelled file entries), so ``create`` never gives it to another task.
         """
+
+    async def is_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
+        """Whether this very entry of a task file was cancelled (and so must not be imported again)."""
 
 
 @runtime_checkable
@@ -246,10 +258,6 @@ class ProjectRepository(Protocol):
 
         ``False`` (nothing written) when the project row does not exist.
         """
-
-    async def add_cancelled(self, project_id: str, task_id: str, source_hash: str) -> bool:
-        """Remember in ``settings.cancelled_tasks`` that this entry of a task file was cancelled, so
-        reading the file again does not bring it back; ``False`` when the row does not exist."""
 
     async def set_source(self, project_id: str, source: dict) -> bool:
         """Record where an imported project came from; ``False`` when the row does not exist."""

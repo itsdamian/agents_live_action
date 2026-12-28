@@ -49,8 +49,8 @@ export function useHistory(statuses: TaskStatus[], pipeline: string | null): His
   const latest = useRef(state); // replay mixes the tasks it finished itself into the recorded notes
   latest.current = state;
   const key = `${statuses.join(",")}|${pipeline ?? ""}`;
-  // A finished, created or cancelled task changes what the wall should list.
-  const refreshKey = `${state.counters.completed + state.counters.failed + state.counters.created}|${state.cancelled}`;
+  // A finished, created or cancelled task (or a reconnect, which may have missed one) changes what the wall should list.
+  const refreshKey = `${state.counters.completed + state.counters.failed + state.counters.created}|${state.cancelled}|${state.snapshotCount}`;
   const lastKey = useRef(key);
 
   const fetchPage = useCallback(
