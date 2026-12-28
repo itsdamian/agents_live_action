@@ -1,6 +1,9 @@
 """A new workspace replaces the one its owner still has. No Docker needed."""
 import io
 import tarfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -78,3 +81,40 @@ def test_others_are_left_alone(docker_):
 def test_a_bad_owner_is_refused(docker_, owner):
     with pytest.raises(BadRequest):
         manager(docker_).create("img", {}, 60, tar(), owner)
+
+
+def test_an_earlier_request_still_waiting_for_a_place_gives_up(docker_):
+    m = SandboxManager(docker_, ["img"], max_workspaces=1, queue_timeout_s=5)
+    other = m.create("img", {}, 60, tar(), "p/other/runner")
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(m.create, "img", {}, 60, tar(), "p/t/runner")
+        time.sleep(0.1)
+        second = pool.submit(m.create, "img", {}, 60, tar(), "p/t/runner")
+        time.sleep(0.1)
+        m.delete(other)
+        new = second.result(5)
+        with pytest.raises(Busy):
+            first.result(5)
+    assert list(docker_.live) == [f"ala-ws-{new}"] and m._asking == {}
+    m.delete(new)
+    m.delete(m.create("img", {}, 60, tar()))  # the place is free again
+
+
+def test_an_earlier_request_that_was_starting_its_container_is_undone(docker_, monkeypatch):
+    m, start = manager(docker_, places=2), threading.Event()
+    make = m._create_locked_slot
+
+    def slow(*args):
+        if not start.is_set():
+            start.set()
+            time.sleep(0.3)
+        return make(*args)
+
+    monkeypatch.setattr(m, "_create_locked_slot", slow)
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(m.create, "img", {}, 60, tar(), "p/t/runner")
+        assert start.wait(5)
+        new = m.create("img", {}, 60, tar(), "p/t/runner")
+        with pytest.raises(Busy):
+            first.result(5)
+    assert list(docker_.live) == [f"ala-ws-{new}"] and list(m._held) == [new] and m._owners == {"p/t/runner": new}

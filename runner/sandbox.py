@@ -198,6 +198,7 @@ class SandboxManager:
         self._slots = threading.BoundedSemaphore(max(1, max_workspaces))
         self._held: dict[str, threading.Timer] = {}
         self._owners: dict[str, str] = {}  # owner -> its latest workspace
+        self._asking: dict[str, object] = {}  # owner -> its latest ``create`` still under way
 
     def release(self, ws_id: str) -> None:
         """Give a workspace's slot back. Idempotent."""
@@ -250,23 +251,44 @@ class SandboxManager:
         if owner is not None and not (isinstance(owner, str) and 0 < len(owner) <= MAX_OWNER_CHARS):
             raise BadRequest(f"owner must be a string of 1 to {MAX_OWNER_CHARS} characters")
         archive = repack_tar(files_tar)
+        if owner is None:
+            return self._create(image, env, ttl_s, archive)
+        # An earlier ``create`` of this owner may still wait for a place or an image, with nobody left
+        # to use what it makes: the latest one wins, the others give up.
+        mine = object()
         with self._lock:
-            left_behind = self._owners.get(owner) if owner is not None else None
-        if left_behind is not None:
-            self.delete(left_behind)
+            left_behind = self._owners.get(owner)
+            self._asking[owner] = mine
+        try:
+            if left_behind is not None:
+                self.delete(left_behind)
+            return self._create(image, env, ttl_s, archive, owner, mine)
+        finally:
+            with self._lock:
+                if self._asking.get(owner) is mine:
+                    del self._asking[owner]
+
+    def _create(self, image: str, env: dict[str, str], ttl_s: int, archive: bytes,
+                owner: str | None = None, mine: object | None = None) -> str:
         if not self._slots.acquire(timeout=self.queue_timeout_s):
             raise Busy("too many running workspaces; timed out waiting for a free slot")
         ok = False
         try:
+            if owner is not None and self._asking.get(owner) is not mine:
+                raise Busy("replaced by a newer request of the same owner")
             ws_id = self._create_locked_slot(image, env, ttl_s, archive)
             ok = True
-            if owner is not None:
-                with self._lock:
-                    if ws_id in self._held:
-                        self._owners[owner] = ws_id
         finally:
             if not ok:
                 self._slots.release()
+        if owner is not None:
+            with self._lock:
+                replaced = self._asking.get(owner) is not mine
+                if not replaced and ws_id in self._held:
+                    self._owners[owner] = ws_id
+            if replaced:
+                self.delete(ws_id)
+                raise Busy("replaced by a newer request of the same owner")
         return ws_id
 
     def _create_locked_slot(self, image: str, env: dict[str, str], ttl_s: int, archive: bytes) -> str:
