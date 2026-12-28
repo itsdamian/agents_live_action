@@ -58,6 +58,10 @@ logger = logging.getLogger(__name__)
 TASKS_FILENAME = "tasks.yaml"
 TODO_FILENAME = "TODO.md"
 
+# ``<project>/source/`` holds imported code (live-action-hud plan section 8). A tasks.yaml or TODO.md
+# in there belongs to that code: it is data, never work for the pipeline.
+IMPORTED_SOURCE_DIR = "source"
+
 # Callback invoked with each newly-detected pending task.
 TaskCallback = Callable[[Task], None]
 
@@ -634,7 +638,7 @@ class TaskWatcher(FileSystemEventHandler):
         self._process_file_if_watched(Path(event.src_path))
 
     def _process_file_if_watched(self, path: Path) -> None:
-        if path.name not in (TASKS_FILENAME, TODO_FILENAME):
+        if path.name not in (TASKS_FILENAME, TODO_FILENAME) or self._is_imported_source(path):
             return
         if self._on_file_changed is not None:
             try:
@@ -704,8 +708,17 @@ class TaskWatcher(FileSystemEventHandler):
             return []
         found: list[Path] = []
         for name in (TASKS_FILENAME, TODO_FILENAME):
-            found.extend(sorted(self._watch_dir.rglob(name)))
+            found.extend(sorted(p for p in self._watch_dir.rglob(name) if not self._is_imported_source(p)))
         return found
+
+    def _is_imported_source(self, path: Path) -> bool:
+        """Whether ``path`` is below ``source/`` of the watched project."""
+
+        # The observer may report the real path of a watch_dir that was given through a symlink.
+        for base in (self._watch_dir, self._watch_dir.resolve()):
+            if path.is_relative_to(base):
+                return path.relative_to(base).parts[:1] == (IMPORTED_SOURCE_DIR,)
+        return False
 
     # -- observer lifecycle --------------------------------------------------
 

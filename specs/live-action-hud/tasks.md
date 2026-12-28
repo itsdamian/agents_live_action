@@ -216,10 +216,14 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 
 ## M7 階段 3：匯入＋編制規劃
 
-- [ ] 32. 〔BE〕`TaskWatcher` 忽略第一層為 `source` 的路徑（`_process_file_if_watched`、`_existing_task_files`）；新測試檔（scan_now 與真實 Observer）。— done when: 通過；既有 watcher 測試綠。
-- [ ] 33. 〔BE〕GitHub 下載手動驗證＋網址解析：先 `curl -sI https://codeload.github.com/octocat/Hello-World/tar.gz/master`、`curl -sI https://github.com/octocat/Hello-World/archive/HEAD.tar.gz`、`curl -s https://api.github.com/repos/octocat/Hello-World | grep default_branch`，結果寫進「結果：」（與 plan §8 假設不同就停下來問）；`core/importer.py` 的 `parse_github_url`（≥15 正反例測試）。— done when: 通過。
-- [ ] 34. 〔BE〕本機匯入（plan §8）：`resolve_local_source`、`copy_local_tree`、`config.get_import_root()`；compose 唯讀掛載 `${IMPORT_ROOT:-./imports}`、`.gitignore` 加 `imports/`。測試：`..`、絕對路徑、symlink 逃逸（目錄與檔案）、`.env`、`node_modules`、檔數／單檔／總量上限、失敗不留目錄。— done when: 通過。
-- [ ] 35. 〔BE〕GitHub tarball：`download_github_tarball`（transport 可注入、手動轉址白名單、30 MB／60 秒）、`extract_tarball`（只取 regular file、去第一層、記 sha、`..`／絕對路徑／連結／裝置檔略過）。測試以 `httpx.MockTransport` 與測試內產生的惡意 tar.gz；以 monkeypatch `socket` 證明不連網。— done when: 通過。
+- [x] 32. 〔BE〕`TaskWatcher` 忽略第一層為 `source` 的路徑（`_process_file_if_watched`、`_existing_task_files`）；新測試檔（scan_now 與真實 Observer）。— done when: 通過；既有 watcher 測試綠。
+  結果（2026-12-28）：watcher 監看的是專案資料夾，所以「第一層」以它為準；經 symlink 給的路徑也認得。`tests/test_task_watcher_source_dir.py` 4 測試；既有 watcher 測試未改、全綠。
+- [x] 33. 〔BE〕GitHub 下載手動驗證＋網址解析：先 `curl -sI https://codeload.github.com/octocat/Hello-World/tar.gz/master`、`curl -sI https://github.com/octocat/Hello-World/archive/HEAD.tar.gz`、`curl -s https://api.github.com/repos/octocat/Hello-World | grep default_branch`，結果寫進「結果：」（與 plan §8 假設不同就停下來問）；`core/importer.py` 的 `parse_github_url`（≥15 正反例測試）。— done when: 通過。
+  結果（2026-12-28）：codeload `tar.gz/master` 200（`application/x-gzip`）；`archive/HEAD.tar.gz` 302 → `codeload…/tar.gz/<sha>`；API `default_branch: master`，三者與 plan §8 相符。一個細節不同：以分支名下載時第一層資料夾是 `<repo>-<分支>`，不含 sha；改讀 tar 檔頭的 `comment`（git archive 寫入的 commit），需求不變。38 個正反例。
+- [x] 34. 〔BE〕本機匯入（plan §8）：`resolve_local_source`、`copy_local_tree`、`config.get_import_root()`；compose 唯讀掛載 `${IMPORT_ROOT:-./imports}`、`.gitignore` 加 `imports/`。測試：`..`、絕對路徑、symlink 逃逸（目錄與檔案）、`.env`、`node_modules`、檔數／單檔／總量上限、失敗不留目錄。— done when: 通過。
+  結果（2026-12-28）：`copy_local_tree` 與 35 共用 `_TreeWriter`（上限、`O_EXCL|O_NOFOLLOW`、出錯移除自己建的目錄）。排除名稱不分大小寫；指定的路徑本身也不能是被排除的資料夾。
+- [x] 35. 〔BE〕GitHub tarball：`download_github_tarball`（transport 可注入、手動轉址白名單、30 MB／60 秒）、`extract_tarball`（只取 regular file、去第一層、記 sha、`..`／絕對路徑／連結／裝置檔略過）。測試以 `httpx.MockTransport` 與測試內產生的惡意 tar.gz；以 monkeypatch `socket` 證明不連網。— done when: 通過。
+  結果（2026-12-28）：不用 `tarfile` 的解壓，逐檔讀寫；另加「解開後總量 500 MB」與單次讀取上限擋 gzip 炸彈；`trust_env=False`，不會帶出 `~/.netrc` 的帳密。32–35 共 155 測試（含既有 watcher）；另以真實的 octocat/Hello-World 手動跑過一次下載與解壓。單元 2174（langgraph）／1894（legacy）。
 - [ ] 36. 〔BE〕匯入工作：`imports` 表 migration（0002）、`ImportRepository`、`ImportService`（Semaphore、`.import-<uuid>`、rename、`ensure_project`、`import:progress`）、`api/imports.py`。測試（InMemory＋整合）：成功、衝突 409、`IMPORT_ROOT` 未設 409、失敗無殘留、匯入的 repo 含 pending 任務時佇列為空。— done when: 通過。
 - [ ] 37. 〔BE〕掃描：`core/staffing_scan.py`（純函式、總量上限）與三種假 repo 的測試。— done when: 通過。
 - [ ] 38. 〔BE〕提案 schema 與 Mock 規則：`models/staffing.py`（`extra="forbid"`）、`validate_proposal`、`extract_json_block`、`mock_proposal`；測試（Mock 結果逐字、≥10 種不合格、JSON 擷取邊界）。— done when: 通過。

@@ -55,9 +55,13 @@ services:
       # AUTO_START_TASKS=false: pending tasks found in a project's tasks.yaml wait in the to-do tray
       # until you press 開始 (default true: they run at once, as the quickstart demo relies on).
       - AUTO_START_TASKS=${AUTO_START_TASKS:-true}
+      # Where the backend finds the folders that may be imported (the read-only mount below).
+      - IMPORT_ROOT=/app/import-src
     volumes:
       # Two-way sync: projects placed on the host appear inside the container
       - ./projects:/app/projects
+      # Local code to import: put a folder here, or point IMPORT_ROOT at one on the host. Read-only.
+      - ${IMPORT_ROOT:-./imports}:/app/import-src:ro
     env_file:
       - path: .env
         required: false

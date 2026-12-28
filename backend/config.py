@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 
 from pydantic import BaseModel
 
@@ -184,6 +185,13 @@ MOCK_STEP_DELAY_MS_ENV = "MOCK_STEP_DELAY_MS"
 _warned_mock_step_delay: set[str] = set()
 MOCK_STREAM_CHUNK_DELAY_MS_ENV = "MOCK_STREAM_CHUNK_DELAY_MS"
 _warned_mock_stream_chunk_delay: set[str] = set()
+
+
+def get_import_root() -> Path | None:
+    """``IMPORT_ROOT``: the folder whose subfolders may be imported as projects; ``None`` = off."""
+
+    value = os.getenv("IMPORT_ROOT", "").strip()
+    return Path(value) if value else None
 
 
 def _non_negative_ms(env: str, warned: set[str]) -> int:
