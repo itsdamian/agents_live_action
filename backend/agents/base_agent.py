@@ -30,6 +30,7 @@ Requirements:
 from __future__ import annotations
 
 import logging
+import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -86,6 +87,15 @@ NO_EXECUTION_NOTE = {
         "不能只因為缺少執行輸出就判 FAIL；可以列出應該執行的指令。"
     ),
 }
+
+# Told to real LLMs when the task is written in Chinese, Japanese or Korean: the built-in prompts are
+# English, and a reviewer reading English prompts and reports tends to answer in English.
+ANSWER_LANGUAGE_NOTE = (
+    "Write your answer in the language of the task's title and description (Traditional Chinese stays "
+    "Traditional Chinese). Keep code, identifiers, commands, file paths and any required verdict line, "
+    "such as 'Result: PASS' or 'Result: FAIL', exactly as specified, in English."
+)
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 # With a run (execution) seat in the lineup (execution-station plan E6): the make seats in front
 # of it hand over files, the reviewers behind it get the real execution report.
@@ -265,6 +275,9 @@ class BaseAgent(ABC):
                 note = EXECUTION_REPORT_NOTE[lang]
         return f"{system_prompt}\n\n{note}" if system_prompt else note
 
+    # Whether the task being processed is written in Chinese, Japanese or Korean (set by _run).
+    _cjk_task: bool = False
+
     def call_llm(self, prompt: str, system_prompt: str | None = None) -> str:
         """Call the LLM with exponential-backoff retry, capturing the exchange.
 
@@ -288,6 +301,8 @@ class BaseAgent(ABC):
         resolved_system_prompt = (
             system_prompt if system_prompt is not None else self.config.system_prompt
         )
+        if self._cjk_task and not self.llm_client.is_mock:
+            resolved_system_prompt = "\n\n".join(filter(None, [resolved_system_prompt, ANSWER_LANGUAGE_NOTE]))
         attempts = max(1, self.config.max_retries)
 
         retryer = Retrying(
@@ -405,6 +420,7 @@ class BaseAgent(ABC):
         self._interactions = []
         self._input_tokens = 0
         self._output_tokens = 0
+        self._cjk_task = bool(_CJK_RE.search(f"{task.title}\n{task.description}"))
         start = time.perf_counter()
 
         try:

@@ -48,6 +48,8 @@ MODEL_PRICES: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-3-haiku"): (0.00025, 0.00125),
     # Claude 5 family (2026-11 list prices). When server-side fallback kicks in,
     # a different model actually bills the call, so spend is an estimate.
+    ("anthropic", "claude-opus-5-6"): (0.0040, 0.0200),
+    ("anthropic", "claude-sonnet-5-6"): (0.0020, 0.0100),
     ("anthropic", "claude-opus-5-5"): (0.0040, 0.0200),
     ("anthropic", "claude-sonnet-5-5"): (0.0020, 0.0100),
     ("anthropic", "claude-haiku-5-5"): (0.0001, 0.0005),

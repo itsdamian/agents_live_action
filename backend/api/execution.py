@@ -1,6 +1,6 @@
 """Execution station REST endpoints (execution-station plan E5, section "Data Model / API Changes").
 
-* ``GET /api/execution/templates`` -- the built-in templates (Go, Java).
+* ``GET /api/execution/templates`` -- the built-in templates, one per language.
 * ``GET /api/projects/{p}/execution`` -- ``{"settings", "runner": {"mode", "ok"}, "images", "run_seats"}``.
 * ``PUT /api/projects/{p}/execution`` -- replace the project's settings (the whole object). Since
   plan 10.2a these are the master switch (``enabled``) and the defaults every run agent follows unless

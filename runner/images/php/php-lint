@@ -1,0 +1,5 @@
+#!/bin/sh
+# php -l on every PHP file of the project; prints only what is wrong.
+files=$(find . -name '*.php' -not -path './vendor/*')
+[ -n "$files" ] || { echo "no PHP files found" >&2; exit 1; }
+find . -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n 50 php -d display_errors=stderr -d log_errors=0 -l > /dev/null

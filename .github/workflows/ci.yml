@@ -74,7 +74,7 @@ jobs:
           frontend=$(has '^frontend/')
           # runner: the runner service, the execution package and what drives it, the compose file
           # that adds it, and the workflow itself.
-          runner=$(has '^(runner/|backend/core/execution/|backend/agents/run_agent\.py|backend/api/execution\.py|backend/tests/integration/test_(runner_client|execution_e2e|execution_restart|execution_multi_run|java_template)_real\.py|compose\.runner\.yml|\.github/)')
+          runner=$(has '^(runner/|backend/core/execution/|backend/agents/run_agent\.py|backend/api/execution\.py|backend/tests/integration/test_(runner_client|execution_e2e|execution_restart|execution_multi_run|java_template|language_templates)_real\.py|compose\.runner\.yml|\.github/)')
           # backend: everything else that is not docs or specs (the backend tests also read
           # projects/, .gitignore, .env.example and the compose files).
           backend=$(grep -vE '^(frontend/|specs/)|\.md$' <<<"$files" | grep -c . || true)
@@ -145,8 +145,8 @@ jobs:
         working-directory: runner/spike
         run: python spike_docker.py
       # Real runner subprocess + real sandboxes: alpine for the client, the pinned golang image
-      # (pulled by the test) and the Java image (built by the test from runner/images/java).
-      - name: Execution tests against the real runner (Go and Java)
+      # (pulled by the test) and the other sandbox images (built by the tests from runner/images).
+      - name: Execution tests against the real runner (every template)
         working-directory: backend
         run: pytest -m "integration and execution" -q
       - name: No sandbox container is left behind
@@ -253,6 +253,8 @@ jobs:
         run: docker build -t ala-runner:ci runner
       - name: Build the Java sandbox image (not pushed; tag as in compose.runner.yml)
         run: docker build -t ala-sandbox-java:21-1 runner/images/java
+      - name: Build the other sandbox images (not pushed)
+        run: docker compose -f docker-compose.yml -f compose.runner.yml build sandbox-python sandbox-node sandbox-rust sandbox-cpp sandbox-php sandbox-dotnet
 
   secrets:
     name: secrets

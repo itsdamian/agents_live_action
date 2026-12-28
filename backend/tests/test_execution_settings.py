@@ -166,8 +166,8 @@ def test_get_template_returns_independent_copies():
 
 
 def test_unknown_template():
-    with pytest.raises(ExecutionSettingsError, match="rust"):
-        templates.get_template("rust")
+    with pytest.raises(ExecutionSettingsError, match="cobol"):
+        templates.get_template("cobol")
 
 
 def test_list_templates_shape():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from core.execution.languages import LANGUAGE_HINTS, LANGUAGE_TEMPLATES, mock_language_manifest
 from core.execution.settings import ExecutionSettings, ExecutionSettingsError, parse_execution_settings
 
 # Pinned by digest (the multi-arch index of golang:1.27-bookworm, looked up 2026-12-01).
@@ -55,7 +56,7 @@ _JAVA: dict[str, Any] = {
     "max_suggested": 3,
 }
 
-_TEMPLATES: dict[str, dict[str, Any]] = {"go": _GO, "java": _JAVA}
+_TEMPLATES: dict[str, dict[str, Any]] = {"go": _GO, "java": _JAVA, **LANGUAGE_TEMPLATES}
 
 # Added to the file-manifest note of a real LLM (agents/base_agent.py): what the sandbox has.
 TEMPLATE_HINTS: dict[str, dict[str, str]] = {
@@ -74,6 +75,7 @@ TEMPLATE_HINTS: dict[str, dict[str, str]] = {
             f"離線環境只有 JDK 與 org.junit.jupiter:junit-jupiter:{JUNIT_VERSION}（test scope）：不要指定 plugin 版本，也不要加其他相依套件。"
         ),
     },
+    **LANGUAGE_HINTS,
 }
 
 
@@ -95,7 +97,7 @@ def list_templates() -> list[dict[str, Any]]:
 
 
 def template_images() -> list[str]:
-    return [t["image"] for t in _TEMPLATES.values()]
+    return list(dict.fromkeys(t["image"] for t in _TEMPLATES.values()))  # two templates may share one
 
 
 def image_allowlist() -> list[str]:
@@ -200,7 +202,7 @@ def mock_manifest(template: str, broken: bool = False) -> str | None:
         }
         lang = None
     else:
-        return None
+        return mock_language_manifest(template, broken)
     return "".join(
         f"```{lang or ('xml' if path.endswith('.xml') else 'java')} path={path}\n{body}```\n" for path, body in files.items()
     )

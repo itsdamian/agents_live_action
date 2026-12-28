@@ -274,7 +274,8 @@ def test_null_is_refused_where_a_value_is_required():
 
 
 def test_every_whitelisted_model_has_a_price():
-    assert ANTHROPIC_MODELS == ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
+    assert ANTHROPIC_MODELS == ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5",
+                                "claude-haiku-5-5", "claude-fable-5-2")
     for model in ANTHROPIC_MODELS:
         assert ("anthropic", model) in MODEL_PRICES, model
 
