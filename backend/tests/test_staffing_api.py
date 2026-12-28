@@ -332,6 +332,23 @@ def test_after_a_cut_off_accept_the_newest_decision_counts(world, monkeypatch, r
 
 
 @langgraph_only
+def test_a_cut_off_accept_saved_before_no_change_existed(world, monkeypatch):
+    with world.client() as client:
+        pid, _ = begin(client)
+        cut_off(world, monkeypatch, client, pid, wrote=False)
+        graph = world.runtime._staffing._graph
+        original = graph._graph.aget_state
+
+        async def old(config):
+            snapshot = await original(config)
+            snapshot.values.pop("no_change", None)
+            return snapshot
+
+        monkeypatch.setattr(graph._graph, "aget_state", old)
+        assert client.post(f"{URL}/{pid}/decision", json={"action": "reject"}).json()["status"] == "rejected"
+
+
+@langgraph_only
 @pytest.mark.parametrize("action", ["accept", "reject"])
 def test_an_accept_that_took_effect_is_recorded_whatever_comes_next(world, monkeypatch, action):
     with world.client() as client:

@@ -223,7 +223,7 @@ class StaffingGraph:
             # An earlier decision was cut off on its way through ``apply``.
             candidate = snapshot.values.get("candidate")
             # (A candidate that changes nothing looks applied either way: the newest decision is safe.)
-            if candidate and not snapshot.values["no_change"] and await self._ops.is_applied(project_id, candidate):
+            if candidate and not snapshot.values.get("no_change") and await self._ops.is_applied(project_id, candidate):
                 await self._graph.aupdate_state(config, self._applied(candidate, "now"), as_node="apply")
                 return {**self._outcome(await self._graph.aget_state(config)), "decision_used": False}
             # Nothing was written: only the newest decision counts. LangGraph 學習: aupdate_state(...,

@@ -260,6 +260,6 @@ def mock_proposal(scan: dict, existing: Mapping[str, str]) -> dict:
             seat["id"], n = f"{name}-{n}", n + 1
     summary = f"看到{'、'.join(found)}，在預設編制之外安排了專門的同事。" if found else "沒有特別的線索，建議沿用預設編制。"
     if left_out:
-        summary = (f"看到{'、'.join(found)}，但自訂 agent 已經有 {MAX_CUSTOM_AGENTS} 個，不能再加人。"
+        summary = (f"看到{'、'.join(found)}，但自訂 agent 最多 {MAX_CUSTOM_AGENTS} 個，名額不夠，沒有把建議的人都排進來。"
                    "先刪除用不到的，再評估一次。")
     return {"summary": summary, "seats": line}

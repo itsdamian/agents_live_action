@@ -148,6 +148,6 @@ def test_a_deleted_agent_gives_one_message():
 def test_the_mock_respects_the_limit_and_agents_that_leave():
     full = {f"a{i}": "make" for i in range(16)}
     data = mock_proposal(scan(frontend=True), full)
-    assert ids(data) == ["pm", "swe", "qa"] and "已經有 16 個" in data["summary"]
+    assert ids(data) == ["pm", "swe", "qa"] and "最多 16 個，名額不夠" in data["summary"]
     assert validate_proposal(data, full)[1] == []
     assert ids(mock_proposal(scan(frontend=True), {"designer": "leaving"})) == ["pm", "designer-2", "swe", "qa"]
