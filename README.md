@@ -255,6 +255,17 @@ projects/
 找到的待辦任務會留在待辦匣，到任務詳情按「開始這張任務」才排入佇列（只適用 `TASK_STORE=db`，也就是 Docker 預設；
 在畫面上新增的任務一律立刻開始；重啟後仍未開始的任務會再次等待）。
 
+### 匯入現有程式碼
+
+按畫面上的「匯入專案」，兩種來源：
+
+- **本機資料夾**：把程式碼放進 `imports/`（不進版控），或用 `IMPORT_ROOT=/路徑 docker compose up` 指到別的資料夾。容器只能讀，不能改。
+- **GitHub 公開 repo**：貼 `https://github.com/<擁有者>/<repo>`，可另填分支。不支援私有 repo。
+
+匯入是複製一份到 `projects/<id>/source/`，之後原本的資料夾改了也不會跟著變。`.env*`、`.git`、`node_modules`、建置結果、
+快取與所有 symlink 都不會匯入；上限 50 MB、5000 個檔案，超過 2 MB 的單一檔案會略過。匯入的內容裡即使有 `tasks.yaml`
+或 `TODO.md` 也不會被執行。需要資料庫模式（Docker 預設就是）。
+
 ### tasks.yaml 格式
 
 ```yaml

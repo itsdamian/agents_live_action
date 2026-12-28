@@ -7,7 +7,7 @@ import { useCallback, useState } from "react";
 import { deskMetrics } from "../../lib/layout";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import { useViewportWidth } from "../../hooks/useViewport";
-import { useFactoryState } from "../../state/FactoryProvider";
+import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import { defaultLineId, seatOf } from "../../state/deskKey";
 import { selectBusyFloors, selectDeskKeys, selectDeskViews, selectNotes, selectStats } from "../../state/selectors";
 import { SHEET_BREAKPOINT, Sheet } from "../panels/Sheet";
@@ -32,6 +32,7 @@ function emptyText(state: ReturnType<typeof useFactoryState>): string {
 
 export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = false }: StageProps) {
   const state = useFactoryState();
+  const { noProjects } = useFactoryEnv();
   const width = useViewportWidth();
   const reduced = useReducedMotion();
   const stats = selectStats(state);
@@ -56,7 +57,7 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
 
   return (
     <section ref={setStage} className={styles.stage} aria-label="工廠現場" data-reduced-motion={reduced || undefined}>
-      {state.pipelines.length === 0 && <p className={styles.empty}>{emptyText(state)}</p>}
+      {state.pipelines.length === 0 && <p className={styles.empty}>{noProjects ? "還沒有專案。按上面的「匯入專案」帶一個進來，或在 projects/ 新增一個資料夾後重新整理。" : emptyText(state)}</p>}
       {tabbed && (
         <div role="tablist" aria-label="樓層" className={styles.tabs}>
           {state.pipelines.map((p) => {

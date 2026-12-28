@@ -20,6 +20,9 @@ import type {
   HistoryQuery,
   HistoryResponse,
   ImportAgentsResponse,
+  ImportSource,
+  ImportStatusResponse,
+  LocalDirsResponse,
   NewAgentRequest,
   NewAgentResponse,
   NewTaskRequest,
@@ -138,6 +141,9 @@ export function createApi(fetchImpl?: ApiFetch) {
   return {
     health: () => get<HealthResponse>("/api/health"),
     projects: () => get<ProjectsResponse>("/api/projects"),
+    localDirs: () => get<LocalDirsResponse>("/api/imports/local-dirs"),
+    startImport: (req: { project_id: string; source: ImportSource }) => send<{ import_id: string }>("POST", "/api/imports", req),
+    importStatus: (id: string) => get<ImportStatusResponse>(`/api/imports/${enc(id)}`),
 
     tasks: (project: string) => get<TasksResponse>(`${p(project)}/tasks`),
     createTask: (project: string, req: NewTaskRequest) => send<NewTaskResponse>("POST", `${p(project)}/tasks`, req),

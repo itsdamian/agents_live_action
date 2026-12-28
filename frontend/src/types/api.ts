@@ -60,6 +60,25 @@ export interface ProjectsResponse {
   providers: string[];
 }
 
+/** Importing code as a new project (plan §8). */
+export type ImportSource = { type: "local"; path: string } | { type: "github"; url: string; ref?: string };
+export interface LocalDirsResponse {
+  enabled: boolean;
+  dirs: string[];
+}
+export interface ImportStats {
+  files: number;
+  bytes: number;
+  skipped: Record<string, number>;
+  sha?: string;
+}
+export interface ImportStatusResponse {
+  status: "queued" | "copying" | "done" | "failed";
+  project_id: string;
+  stats: ImportStats | null;
+  error?: string;
+}
+
 /** `GET /api/health`; `force_mock` is added by backend Task 3b. */
 export interface HealthResponse {
   status: string;

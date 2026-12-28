@@ -149,6 +149,15 @@ describe("live mode", () => {
     expect(FakeSocket.all.at(-1)!.url).toMatch(/\/ws\/alpha$/);
   });
 
+  it("a server without any project says so instead of staying on 連線中", async () => {
+    render(<FactoryProvider search="" fetch={vi.fn(async () => jsonResponse({ projects: [] }))} createSocket={(url) => new FakeSocket(url)}><App /></FactoryProvider>);
+    expect(screen.getByTestId("connection")).toHaveTextContent("連線中…");
+    await flush();
+    expect(screen.getByTestId("connection")).toHaveTextContent("還沒有專案");
+    expect(screen.getByText(/按上面的「匯入專案」帶一個進來/)).toBeInTheDocument();
+    expect(FakeSocket.all).toHaveLength(0);
+  });
+
   it("reports a project-list failure as a connection error", async () => {
     const failing = vi.fn(async () => new Response(JSON.stringify({ detail: "boom" }), { status: 500, statusText: "Err", headers: { "Content-Type": "application/json" } }));
     render(

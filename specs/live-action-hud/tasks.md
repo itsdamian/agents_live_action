@@ -230,7 +230,8 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 - [ ] 38. 〔BE〕提案 schema 與 Mock 規則：`models/staffing.py`（`extra="forbid"`）、`validate_proposal`、`extract_json_block`、`mock_proposal`；測試（Mock 結果逐字、≥10 種不合格、JSON 擷取邊界）。— done when: 通過。
 - [ ] 39. 〔BE〕編制規劃 graph（D19）：`staffing_proposals` 表（0003）、`ProposalRepository`、`core/staffing_graph.py`、`StaffingService`（Postgres checkpointer、thread_id；LLM 用 Task 25b 的 `project_llm_client()`）；學習註記（`Send`、map-reduce、重試迴圈、可編輯 interrupt、再次 interrupt）。測試：Mock 停在 review 且無寫入；scripted LLM 3 次壞 JSON → fallback；accept 寫入；不合格修改再停（§15 待驗證項）；reject；沒有文件跳過 summarize；injection 樣本不影響 provider；專案預設改為 Claude（假 SDK）時 propose 用該 model；整合測試：停在 review 時重建 service 仍可 accept。— done when: 通過；AC23 grep 加上 `staffing_graph.py`。
 - [ ] 40. 〔BE〕staffing API 與事件（plan §7.2）；測試（start → awaiting_review → accept → applied；重複 decision 409；預算暫停 409；同專案第二個 start 409）。— done when: 通過。
-- [ ] F14. 〔FE〕匯入對話框（本機下拉＋子路徑、GitHub 網址＋分支、`lib/importRules.ts` 與後端同規則並測試、進度、完成後切換專案）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成一次本機匯入。
+- [x] F14. 〔FE〕匯入對話框（本機下拉＋子路徑、GitHub 網址＋分支、`lib/importRules.ts` 與後端同規則並測試、進度、完成後切換專案）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成一次本機匯入。
+  結果（2026-12-28）：進度用輪詢 `GET /api/imports/{id}`（斷線、關掉面板都會等到結果；關掉後完成只跳通知，不強制切換專案）。實測時發現沒有任何專案的伺服器會永遠停在「連線中…」，改成「還沒有專案」加上怎麼做。獨立 Docker 環境（`FORCE_MOCK=true`）以瀏覽器完成本機匯入與 GitHub 匯入（octocat/Hello-World）。
 - [ ] F15. 〔FE〕提案審查（候選桌子半透明、理由與 fallback 標記、逐位編輯（含模型）、增刪、排序、422 錯誤留在畫面、接受後 `agent:joined`）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成「匯入 → 評估 → 修改 → 接受」。
 
 > **QA 關卡 F**。
