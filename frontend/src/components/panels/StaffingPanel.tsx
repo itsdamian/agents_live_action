@@ -297,6 +297,7 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
           const wrong = seatErrors[d.key] ?? {};
           const look = (d.known ? state.agents[d.seat.id]?.look : d.seat.look) as Look | undefined;
           const expanded = open.has(d.key);
+          const duty = d.known ? state.agents[d.seat.id]?.duty : d.seat.duty;
           return (
             <li key={d.key} className={styles.seat} data-new={!d.known || undefined} data-wrong={Object.keys(wrong).length > 0 || undefined}>
               <div className={styles.desk}><Avatar look={look ?? "cap"} color={agentColor(d.seat.id)} state="still" /></div>
@@ -306,10 +307,8 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
                   <span className={styles.badge}>{KIND_LABELS[kindOf(d)]}</span>
                   {!d.known && <span className={styles.badge} data-new>新同事</span>}
                 </p>
-                {(d.known ? state.agents[d.seat.id]?.duty : d.seat.duty) && (
-                  <p className={styles.duty}>{d.known ? state.agents[d.seat.id]!.duty : d.seat.duty}</p>
-                )}
-                {d.seat.reason && <p className={styles.reason}>{d.seat.reason}</p>}
+                {duty && <p className={styles.duty}>{duty}</p>}
+                {d.seat.reason && d.seat.reason !== duty && <p className={styles.reason}>{d.seat.reason}</p>}
               </div>
               <div className={styles.buttons}>
                 <button type="button" className={`${ui.btn} ${ui.small}`} data-focus={`up-${d.key}`} aria-label={`${name} 往前`} aria-disabled={i === 0 || undefined} onClick={() => move(i, -1)}>↑</button>
