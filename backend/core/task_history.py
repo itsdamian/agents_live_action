@@ -148,6 +148,7 @@ class HistoryRecorder:
 
     async def _start(self, project_id: str, task_id: str) -> None:
         now = self._clock()
+        self._redone.pop((project_id, task_id), None)  # it was about the run before this one
         # A run left open (the task was re-queued, or a crash) will never be finished.
         await self._runs.supersede_open_runs(project_id, task_id, reason=REASON_SUPERSEDED, finished_at=now)
         self._open[(project_id, task_id)] = await self._runs.open_run(
@@ -211,3 +212,4 @@ class HistoryRecorder:
             rework_count=task.get("rework_count", 0),
         )
         self._open.pop((project_id, task["id"]), None)
+        self._redone.pop((project_id, task["id"]), None)

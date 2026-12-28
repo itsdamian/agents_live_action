@@ -378,7 +378,7 @@ docker compose -p hud-live down -v
   - 原型原始檔：[`specs/live-action-hud/prototype/agent-live-stage.html`](specs/live-action-hud/prototype/agent-live-stage.html)
 - 動態編制：在畫面上新增、移除 agent，有任務在跑時等這張結束才套用
 - 模型選擇：專案預設＋個別 agent 的 Claude 模型，`FORCE_MOCK` 與缺少金鑰時改用 Mock 並在畫面上說明
-- PostgreSQL 是任務、歷史、花費、agent 編制的事實來源；核准閘門在重啟後可續跑；做到一半的任務從被打斷的那一站接著跑，前面的站不重跑、那一站重新計費，歷史標「重啟後重做」（LangGraph Postgres checkpointer）
+- PostgreSQL 是任務、歷史、花費、agent 編制的事實來源；核准閘門在重啟後可續跑；做到一半的任務從被打斷的那一站接著跑，前面的站不重跑、那一站重新計費，歷史標「重啟後重做」（LangGraph Postgres checkpointer）。同一次執行最多接續 3 次，預算暫停時不接續，兩者都標失敗、可手動重跑；`AUTO_START_TASKS=false` 只管待辦任務，做到一半的仍會接續
 
 之後的階段（尚未開始）：LLM 輸出逐字串流、匯入專案並由 LLM 建議 agent 編制、多條 pipeline（序列與平行）、
 拆成 api／worker 兩個程序＋Redis。

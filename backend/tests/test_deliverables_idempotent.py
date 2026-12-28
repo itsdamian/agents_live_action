@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -41,6 +42,29 @@ def test_the_second_write_replaces_the_first_and_only_its_own_files(tmp_path):
     # No code block of the first answer is left over.
     assert names(tmp_path) == ["01_PM_agent.md", "02_SWE_agent.md", "02_SWE_agent_1.py", "02_SWE_agent_x.md"]
     assert read_station_outputs(tmp_path, "t") == {"pm_output": "spec", "swe_output": ONE_BLOCK}
+
+
+def test_a_failed_rewrite_keeps_the_first_answer(tmp_path, monkeypatch):
+    write_deliverable_at(tmp_path, "t", "SWE_agent", TWO_BLOCKS, 2)
+    original = Path.write_text
+
+    def full_disk(self, text, *args, **kwargs):
+        if "SWE_agent_1" in self.name:
+            raise OSError("No space left on device")
+        return original(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        write_deliverable_at(tmp_path, "t", "SWE_agent", ONE_BLOCK, 2)
+    assert names(tmp_path) == ["02_SWE_agent.md", "02_SWE_agent_1.py", "02_SWE_agent_2.go"]
+    assert read_station_outputs(tmp_path, "t") == {"swe_output": TWO_BLOCKS}
+
+
+def test_leftovers_of_a_write_cut_off_by_a_crash_go_with_the_next_one(tmp_path):
+    (tmp_path / "deliverables" / "t").mkdir(parents=True)
+    (tmp_path / "deliverables" / "t" / ".02_SWE_agent_2.go.tmp").write_text("half", encoding="utf-8")
+    write_deliverable_at(tmp_path, "t", "SWE_agent", ONE_BLOCK, 2)
+    assert names(tmp_path) == ["02_SWE_agent.md", "02_SWE_agent_1.py"]
 
 
 def test_the_names_are_the_ones_write_deliverable_gives(tmp_path):

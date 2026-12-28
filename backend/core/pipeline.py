@@ -942,14 +942,15 @@ class PipelineOrchestrator:
         self._resume_first.append(task)
         return True
 
-    async def restore_interrupted(self, task: Task) -> tuple[str, bool] | None:
+    async def restore_interrupted(self, task: Task, since: datetime | None = None) -> tuple[str, bool] | None:
         """Restart recovery (plan section 12, phase 2b): pick up ``task`` at the station it was in.
 
         ``task`` is stored as ``in_progress``. If its checkpoint says a station comes next, the
         outputs it had are put back on it and the worker runs it before anything in the queue, from
         that station on. Returns the station and whether it has to run again (``False``: its answer
         was already stored, only the step's checkpoint was missing), or ``None`` when there is
-        nothing to go on from; the caller then fails the task. An interrupted execution station is
+        nothing to go on from; the caller then fails the task. ``since`` is when the task's open run
+        started: an older checkpoint belongs to another run. An interrupted execution station is
         not resumed either: the rule for it stays "failed, run it again".
         """
 
@@ -959,7 +960,7 @@ class PipelineOrchestrator:
         if lineup is None:
             return None
         other = None if lineup.pipeline_id == self.default_pipeline_id else lineup
-        found = await self._graph_runner.restore_seat(task, other)
+        found = await self._graph_runner.restore_seat(task, other, since)
         if found is None:
             return None
         self._task_lines[task.id] = lineup.pipeline_id
@@ -1291,7 +1292,11 @@ class PipelineOrchestrator:
 
         if self._task_repo is None or not self._write_deliverables:
             return None
-        return await asyncio.to_thread(last_sequence, self.project_path, task.id)
+        try:
+            return await asyncio.to_thread(last_sequence, self.project_path, task.id)
+        except OSError:  # deliverables never break the pipeline: number them the old way
+            logger.exception("Can not read the deliverables of task %s (project %s)", task.id, self.project_id)
+            return None
 
     async def _persist_deliverable(
         self, task: Task, station: str, content: str | None, name_suffix: str = "", *, sequence: int | None = None

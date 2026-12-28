@@ -211,6 +211,8 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
   - 結果：`PipelineGraphRunner.restore_seat`（checkpoint 唯一待跑的 node 是座位才續跑；答案已存、只差 checkpoint 時直接套用不重問）、`run()` 對續跑任務 `astream(None, config)`、`PipelineOrchestrator`／`ProjectPipelines.restore_interrupted`（依 checkpoint 的線分派、排在佇列之前、等待中的編制變更不先套用）、runtime `_recover_in_flight`；`HistoryRecorder.mark_redone` 在該站的步驟加 `note`「重啟後重做」（不改資料表與事件；詳情頁本來就顯示 note）。學習註記：`.next`／`.tasks` 的差別、`astream(None)`、與閘門恢復的差異、`durability`、重做時的冪等。**刻意不做**：執行站（run 座位）被打斷仍標 failed——禁改測試 `test_execution_restart_real.py` 釘住此行為，要改須先問使用者；停在兩站之間（intake、rework、閘門進出、done／fail）也照 MVP 標 failed，因為那些 node 自己寫狀態、發事件，可能只做了一半。**花費**：呼叫中途被砍的那次沒有用量回報，無從計入；已回報用量才被砍的會計兩次。新檔 `tests/test_station_resume.py`（11）、`tests/integration/test_station_resume_pg.py`（3，真 Postgres；含第二條線），連跑 5 次全過。
 
 > **QA 關卡 E2**。
+>
+> 結果（2026-12-28）：FAIL → 已修，每項都有回歸測試。F1（退步）：恢復某張任務時出錯使整個專案停擺 → 逐張捕捉，只有那張標 failed。F2（退步）：交付檔資料夾讀不到時任務失敗 → 退回舊的編號方式。F3（自動接續沒有花費上限）：同一次執行最多接續 `MAX_RESUMES = 3` 次（計數存在 checkpoint）、預算暫停時不接續，都標 failed（執行者採保守預設，使用者可改）；`AUTO_START_TASKS=false` 不影響接續，README 註明。F4：「重啟後重做」標記跨到下一次執行 → 執行開始與結束時清除。F5：重寫失敗會丟掉前一份 → 先寫暫存檔再置換。F6：換過引擎或 checkpointer 後接到舊 checkpoint → 比執行開始時間早的 checkpoint 不接續。QA 的 24 個攻擊測試中 23 個通過；剩下 1 個預設砍 8 次都要重新開工，與新上限相反。Docker 實測兩次（SWE 中途 `docker kill`）：斷線提示、重連、PM 不重跑、歷史一筆且只有 SWE 標「重啟後重做」。單元 2074（langgraph）／1794（legacy）、pg 145 全綠。
 
 ## M7 階段 3：匯入＋編制規劃
 

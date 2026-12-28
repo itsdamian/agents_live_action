@@ -16,6 +16,7 @@ import logging
 import operator
 import queue
 from collections.abc import Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -36,6 +37,10 @@ if TYPE_CHECKING:
     from core.pipeline import PipelineOrchestrator
 
 logger = logging.getLogger(__name__)
+
+# How often one run of a task may go on after a restart. A task that brings the backend down each time
+# would otherwise be started, and billed, again without end (the container restarts by itself).
+MAX_RESUMES = 3
 
 # Marker for PipelineGraphRunner._drive: the graph already waits at an interrupt, so the first
 # step is to wait for the decision, not to stream.
@@ -76,6 +81,7 @@ class PipelineState(TypedDict, total=False):
     pipeline_id: str
     # -- DB mode (Task 52): the highest deliverable number on disk when this run started --
     deliverable_base: int
+    resumes: int  # how often this run went on after a restart (phase 2b, at most MAX_RESUMES)
 
 
 PHASES_PER_SEAT = 3
@@ -914,12 +920,16 @@ class PipelineGraphRunner:
             return snapshot.interrupts[0].value["station"]
         return values.get("gate_station")
 
-    async def restore_seat(self, task: Task, lineup: Lineup | None = None) -> tuple[str, bool] | None:
+    async def restore_seat(
+        self, task: Task, lineup: Lineup | None = None, since: datetime | None = None
+    ) -> tuple[str, bool] | None:
         """Restart recovery (phase 2b): the station ``task`` was in, with its outputs back on it.
 
         Returns ``(seat id, must it run again)``. ``None`` unless the checkpoint's one pending node is
         a seat of the line: the other nodes write statuses or events of their own, and half of that
-        may be done. An execution seat that would have to run again is left out too.
+        may be done. Left out too: an execution seat that would have to run again, a run that already
+        went on ``MAX_RESUMES`` times, and a checkpoint from before ``since`` (the start of the task's
+        open run): another engine or checkpointer ran the task in between and left it behind.
         """
 
         graph = self._graph if lineup is None else self._compiled(lineup)
@@ -937,6 +947,16 @@ class PipelineGraphRunner:
         if again and seats[station].kind == "run":
             return None
         values = snapshot.values
+        if again and values.get("resumes", 0) >= MAX_RESUMES:
+            logger.warning("Task %s was interrupted again after going on %d times; not resuming it",
+                           task.id, MAX_RESUMES)
+            return None
+        # LangGraph 學習: StateSnapshot.created_at 是這個 checkpoint 寫入的時間（ISO 字串、UTC）。
+        if since is not None and snapshot.created_at is not None:
+            created = datetime.fromisoformat(snapshot.created_at).astimezone().replace(tzinfo=None)
+            if created < since:
+                logger.warning("The checkpoint of task %s is older than its run; not resuming it", task.id)
+                return None
         task.pm_output = values.get("pm_output")
         task.swe_output = values.get("swe_output")
         task.qa_output = values.get("qa_output")
@@ -961,6 +981,12 @@ class PipelineGraphRunner:
             # 沒有人在等值，給 None 即可。能這樣做靠 durability="sync"（見 _drive）：每一步的
             # checkpoint 寫進 DB 才往下走，所以重啟後最多重做一站。
             logger.info("Resuming task %s in the middle of the line (thread %s)", task.id, thread_id)
+            snapshot = await graph.aget_state(config)
+            if snapshot.next:  # a station runs again: count it before it can bring the process down
+                # LangGraph 學習: aupdate_state 不給 as_node 時，當作「最後更新 state 的那個 node」
+                # 回傳了這些值，接著重走它的邊；路由函式只看 state，所以下一站不變。計數存在
+                # checkpoint 裡，程序再被砍掉也還在。
+                await graph.aupdate_state(config, {"resumes": snapshot.values.get("resumes", 0) + 1})
             return await self._drive(task, config, None, graph)
         await self._checkpointer.adelete_thread(thread_id)
         state = initial_state(task)

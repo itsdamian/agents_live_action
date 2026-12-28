@@ -1743,7 +1743,8 @@ class FactoryRuntime:
         station go on from that station the same way (phase 2b): the stations before it do not run
         again, the interrupted one does, and is billed again. The rest is marked failed, and any
         unfinished history run closed with the reason: no checkpoint (the in-memory checkpointer
-        died with the process), or stopped in an execution station or between two stations.
+        died with the process), stopped in an execution station or between two stations, resumed too
+        often already, a paused budget, or an error while restoring that task.
         """
 
         orchestrator = self.orchestrators[project_id]
@@ -1752,25 +1753,38 @@ class FactoryRuntime:
             (Status.AWAITING_APPROVAL, REASON_GATE_LOST),
         ):
             for task in await self.task_repo.list_tasks(project_id, statuses=[status]):
-                if status is Status.AWAITING_APPROVAL and await orchestrator.restore_gate(task):
-                    logger.info("Task %s of project %s waits at its approval gate again",
-                                task.id, project_id)
-                    continue
-                if status is Status.IN_PROGRESS:
-                    found = await orchestrator.restore_interrupted(task)
-                    if found is not None:
-                        station, again = found
-                        if again and self.history is not None:
-                            self.history.mark_redone(project_id, task.id, station)
-                        logger.info("Task %s of project %s goes on from station %s after the restart",
-                                    task.id, project_id, station)
+                try:
+                    if await self._restore(project_id, orchestrator, task):
                         continue
+                except Exception:  # one task that can not be read back never keeps the project idle
+                    logger.exception("Could not restore task %s of project %s", task.id, project_id)
                 await self.task_repo.set_status(project_id, task.id, Status.FAILED)
                 if self.run_repo is not None:
                     await self.run_repo.supersede_open_runs(
                         project_id, task.id, reason=reason, finished_at=datetime.now()
                     )
                 logger.warning("Task %s of project %s marked failed: %s", task.id, project_id, reason)
+
+    async def _restore(self, project_id: str, orchestrator, task: Task) -> bool:
+        """Put one interrupted task back on its line; ``False`` when it has to be marked failed."""
+
+        if task.status is Status.AWAITING_APPROVAL:
+            if not await orchestrator.restore_gate(task):
+                return False
+            logger.info("Task %s of project %s waits at its approval gate again", task.id, project_id)
+            return True
+        if orchestrator.is_budget_paused():  # going on would spend: the user reruns it when it is lifted
+            logger.warning("Task %s of project %s is not resumed: the budget is paused", task.id, project_id)
+            return False
+        run = await self.run_repo.find_open_run(project_id, task.id) if self.run_repo is not None else None
+        found = await orchestrator.restore_interrupted(task, run.started_at if run is not None else None)
+        if found is None:
+            return False
+        station, again = found
+        if again and self.history is not None:
+            self.history.mark_redone(project_id, task.id, station)
+        logger.info("Task %s of project %s goes on from station %s after the restart", task.id, project_id, station)
+        return True
 
     def _file_changed_handler(self, project_id: str):
         """Watcher callback (watchdog thread): hand the changed file to the event loop."""

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
 
 from agents.base_agent import BaseAgent
 from core.budget_guard import ProjectBudgetGuard
@@ -254,14 +255,14 @@ class ProjectPipelines:
             return False
         return await orch.restore_gate(task)
 
-    async def restore_interrupted(self, task: Task) -> tuple[str, bool] | None:
+    async def restore_interrupted(self, task: Task, since: datetime | None = None) -> tuple[str, bool] | None:
         """Restart recovery (phase 2b): hand ``task`` to the line its checkpoint names."""
 
         if self.engine != "langgraph":
             return None
         pipeline_id = await self.default._graph_runner.gate_pipeline_id(task) or self.default_pipeline_id
         orch = self._orchs.get(pipeline_id)
-        return None if orch is None else await orch.restore_interrupted(task)
+        return None if orch is None else await orch.restore_interrupted(task, since)
 
     # -- gates and what is running ------------------------------------------------------------------
 

@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from datetime import datetime
 
 import pytest
 
 import config
 from core.llm_client import MockLLMClient
-from core.pipeline_graph import PipelineGraphRunner, initial_state
+from core.pipeline_graph import MAX_RESUMES, PipelineGraphRunner, initial_state
 from core.runtime import REASON_INTERRUPTED
-from core.task_history import NOTE_REDONE
+from core.stores.memory import InMemoryRunRepository
+from core.task_history import NOTE_REDONE, HistoryRecorder, TrackerUsage
+from core.usage_tracker import UsageTracker
 from models.lineup import DEFAULT_LINEUP, Lineup, Seat
 from models.task import Status
 from tests.pipeline_harness import QA_FAIL_REPORT, deliverable_names, make_orchestrator, make_project, make_task
@@ -234,6 +237,108 @@ def test_without_the_checkpoint_the_task_fails_as_before(tmp_path, calls):
         assert _stations(await _finish(world, Status.FAILED), "working") == []
         runs, _ = await _history(world)
         assert [(r.outcome, r.reason) for r in runs] == [("failed", REASON_INTERRUPTED)]
+
+    asyncio.run(scenario())
+
+
+# -- QA gate E2 --
+
+
+def test_a_task_that_can_not_be_read_back_fails_alone(tmp_path, calls):
+    """F1: the error used to leave the whole project idle, and again at every start."""
+
+    async def scenario():
+        world = World(tmp_path)
+        _write_project(world.root, "none")
+        await _kill_during(world, calls, "SWE_agent")
+        await world.tasks.insert_if_absent(PROJECT, make_task(id="other"), source="ui")
+        original = world.saver.aget_tuple
+
+        async def broken(cfg):
+            if cfg["configurable"]["thread_id"].endswith(f":{TASK}"):
+                raise RuntimeError("corrupt checkpoint")
+            return await original(cfg)
+
+        world.saver.aget_tuple = broken
+        await _finish(world, Status.FAILED)
+        for _ in range(3):
+            if (await world.tasks.get(PROJECT, "other")).status is Status.DONE:
+                break
+            await _finish(world, Status.FAILED)
+        assert (await world.tasks.get(PROJECT, "other")).status is Status.DONE
+
+    asyncio.run(scenario())
+
+
+def test_an_unreadable_deliverables_folder_does_not_fail_the_task(tmp_path, calls, monkeypatch):
+    def denied(*args):
+        raise PermissionError("no access")
+
+    monkeypatch.setattr("core.pipeline.last_sequence", denied)
+
+    async def scenario():
+        world = World(tmp_path)
+        _write_project(world.root, "none")
+        await _finish(world)
+
+    asyncio.run(scenario())
+
+
+def test_a_task_that_keeps_bringing_the_process_down_is_given_up(tmp_path, calls):
+    """F3: at most MAX_RESUMES times, so a crash loop can not spend without end."""
+
+    async def scenario():
+        world = World(tmp_path)
+        _write_project(world.root, "none")
+        for n in range(1, MAX_RESUMES + 2):
+            calls.reached.clear()
+            calls.release.clear()
+            await _kill_during(world, calls, "SWE_agent", n=n)
+        await _finish(world, Status.FAILED)
+        assert calls.count == {"PM_agent": 1, "SWE_agent": MAX_RESUMES + 1}
+
+    asyncio.run(scenario())
+
+
+def test_nothing_is_resumed_while_the_budget_is_paused(tmp_path, calls, monkeypatch):
+    async def scenario():
+        world = World(tmp_path)
+        _write_project(world.root, "none")
+        await _kill_during(world, calls, "SWE_agent")
+        monkeypatch.setattr("core.pipeline.PipelineOrchestrator.is_budget_paused", lambda self: True)
+        await _finish(world, Status.FAILED)
+        assert calls.count == {"PM_agent": 1, "SWE_agent": 1}
+
+    asyncio.run(scenario())
+
+
+def test_a_checkpoint_older_than_the_open_run_is_not_resumed(tmp_path, calls):
+    """F6: another engine or checkpointer ran the task again in between."""
+
+    async def scenario():
+        world = World(tmp_path)
+        _write_project(world.root, "none")
+        await _kill_during(world, calls, "SWE_agent")
+        await world.runs.supersede_open_runs(PROJECT, TASK, reason="x", finished_at=datetime.now())
+        await world.runs.open_run(PROJECT, TASK, started_at=datetime.now(), seats=[])
+        await _finish(world, Status.FAILED)
+        assert calls.count == {"PM_agent": 1, "SWE_agent": 1}
+
+    asyncio.run(scenario())
+
+
+def test_the_mark_does_not_outlive_its_run():
+    async def scenario():
+        runs = InMemoryRunRepository()
+        recorder = HistoryRecorder(runs, usage=TrackerUsage(UsageTracker()))
+        task = {"id": TASK, "rework_count": 0}
+        await recorder.handle(PROJECT, "task:created", {"task": task})
+        recorder.mark_redone(PROJECT, TASK, "pm")
+        await recorder.handle(PROJECT, "task:failed", {"task": task, "reason": "x"})
+        await recorder.handle(PROJECT, "task:created", {"task": task})
+        await recorder.handle(PROJECT, "station:update", {"task": task, "station": "pm", "status": "done"})
+        newest = (await runs.list_runs(PROJECT, TASK))[0]
+        assert [s.note for s in await runs.list_steps(newest.id)] == [None]
 
     asyncio.run(scenario())
 

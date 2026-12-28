@@ -30,6 +30,7 @@ explicit ``project_path`` and paths are never hardcoded (steering
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -179,7 +180,30 @@ def write_deliverable(
     """
 
     task_dir = _deliverables_dir(project_path, task_id)
-    return _write_files(task_dir, task_id, agent_name, content, _next_sequence(task_dir))
+    task_dir.mkdir(parents=True, exist_ok=True)
+
+    sequence = _next_sequence(task_dir)
+    prefix = f"{sequence:02d}_{agent_name}"
+
+    written: list[Path] = []
+    md_path = task_dir / f"{prefix}.md"
+    md_path.write_text(content or "", encoding="utf-8")
+    written.append(md_path)
+
+    if _is_swe_agent(agent_name):
+        for index, (language, code) in enumerate(extract_code_blocks(content), start=1):
+            code_path = task_dir / f"{prefix}_{index}{extension_for_language(language)}"
+            code_path.write_text(code, encoding="utf-8")
+            written.append(code_path)
+
+    logger.info(
+        "Wrote %d deliverable file(s) for task %s (%s) under %s",
+        len(written),
+        task_id,
+        agent_name,
+        task_dir,
+    )
+    return written
 
 
 def last_sequence(project_path: str | Path, task_id: str) -> int:
@@ -207,41 +231,35 @@ def write_deliverable_at(
 
     The caller derives ``sequence`` from what identifies this pass of the station: the number the
     run started from and the files the run has delivered so far. A station that runs again after a
-    restart gets the same number and replaces its own files. What the earlier write left under the
-    same name is removed first: the second answer may have fewer code blocks, or other languages.
+    restart gets the same number and replaces its own files. The new files are written aside and
+    moved into place, so a failed write leaves the earlier answer as it was; then what only the
+    earlier answer had is removed (it may have had more code blocks, or other languages).
     """
 
     task_dir = _deliverables_dir(project_path, task_id)
-    if task_dir.is_dir():
-        own = re.compile(rf"{sequence:02d}_{re.escape(agent_name)}(_\d+)?\.[^.]+")
-        for entry in task_dir.iterdir():
-            if entry.is_file() and own.fullmatch(entry.name):
-                entry.unlink()
-    return _write_files(task_dir, task_id, agent_name, content, sequence)
-
-
-def _write_files(task_dir: Path, task_id: str, agent_name: str, content: str, sequence: int) -> list[Path]:
     task_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{sequence:02d}_{agent_name}"
-
-    written: list[Path] = []
-    md_path = task_dir / f"{prefix}.md"
-    md_path.write_text(content or "", encoding="utf-8")
-    written.append(md_path)
-
+    files = [(f"{prefix}.md", content or "")]
     if _is_swe_agent(agent_name):
-        for index, (language, code) in enumerate(extract_code_blocks(content), start=1):
-            code_path = task_dir / f"{prefix}_{index}{extension_for_language(language)}"
-            code_path.write_text(code, encoding="utf-8")
-            written.append(code_path)
-
-    logger.info(
-        "Wrote %d deliverable file(s) for task %s (%s) under %s",
-        len(written),
-        task_id,
-        agent_name,
-        task_dir,
-    )
+        files += [(f"{prefix}_{index}{extension_for_language(language)}", code)
+                  for index, (language, code) in enumerate(extract_code_blocks(content), start=1)]
+    aside = [(task_dir / f".{name}.tmp", task_dir / name) for name, _ in files]
+    try:
+        for (temp, _), (_, text) in zip(aside, files, strict=True):
+            temp.write_text(text, encoding="utf-8")
+        for temp, final in aside:
+            os.replace(temp, final)
+    finally:
+        for temp, _ in aside:
+            temp.unlink(missing_ok=True)
+    written = [final for _, final in aside]
+    # Its older files, and temporary ones of a write the process did not survive.
+    own = re.compile(rf"{re.escape(prefix)}(_\d+)?\.[^.]+|\.{re.escape(prefix)}(_\d+)?\.[^.]+\.tmp")
+    for entry in task_dir.iterdir():
+        if entry.is_file() and own.fullmatch(entry.name) and entry not in written:
+            entry.unlink()
+    logger.info("Wrote %d deliverable file(s) for task %s (%s) under %s",
+                len(written), task_id, agent_name, task_dir)
     return written
 
 
