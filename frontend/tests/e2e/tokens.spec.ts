@@ -2,7 +2,8 @@
 // LIVE_TOKENS): a bubble shows the text growing while its desk works, the task finishes, no console
 // errors. No backend, no network.
 
-import { expect, test, type BrowserContext } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { expect, test, type BrowserContext, type Locator } from "@playwright/test";
 
 async function offline(context: BrowserContext) {
   await context.routeWebSocket(/.*/, (ws) => void ws.close({ code: 1008, reason: "e2e: no backend" }));
@@ -44,3 +45,54 @@ test("tokens: a working desk's bubble streams its answer, the task finishes, cle
   await expect(page.locator("[data-tokens]")).toHaveCount(0, { timeout: 5_000 });
   expect(problems).toEqual([]);
 });
+
+// The end of a bubble's text must really be on screen: only a browser lays text out, so the unit
+// tests cannot see a mark that is in the DOM but clipped away.
+const recorded = readFileSync(new URL("../../public/replay/tokens.jsonl", import.meta.url), "utf8")
+  .trim().split("\n").map((line) => JSON.parse(line) as { t: number; event: string; data: Record<string, unknown> });
+const LONG_LINE = "a long line of the answer that wraps over and over ".repeat(4) + "END";
+
+/** Is the last character of the text inside the bubble's visible box? */
+const endVisible = (text: Locator) =>
+  text.evaluate((el) => {
+    const node = el.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(node, node.length - 1);
+    range.setEnd(node, node.length);
+    const end = range.getBoundingClientRect();
+    for (let box = el.parentElement; box && !box.hasAttribute("data-desk"); box = box.parentElement) {
+      if (getComputedStyle(box).overflowY !== "hidden") continue;
+      const b = box.getBoundingClientRect();
+      if (end.bottom > b.bottom + 1 || end.top < b.top - 1) return false;
+    }
+    const own = el.getBoundingClientRect();
+    return end.height > 0 && end.bottom <= own.bottom + 1;
+  });
+
+for (const width of [1280, 390]) {
+  for (const kind of ["interrupted", "truncated"] as const) {
+    test(`tokens: the end of a long ${kind} answer is on screen at ${width}px`, async ({ page, context }) => {
+      const first = recorded.findIndex((e) => e.event === "agent:token" && e.data.station === "swe");
+      const start = recorded.slice(0, first);
+      const t = recorded[first]!.t;
+      const token = (seq: number, text: string, over = {}) =>
+        ({ t: t + seq, event: "agent:token", data: { ...recorded[first]!.data, seq, text, ...over } });
+      const done = recorded.find((e) => e.event === "station:update" && e.data.station === "swe" && e.data.status === "done")!;
+      const rest = kind === "truncated"
+        ? [token(1, LONG_LINE), token(2, "", { final: true, truncated: true })]
+        : [
+            token(1, "said before the failure\n\n"),
+            { ...done, t: t + 2, data: { ...done.data, status: "error", success: false, error: "refusal" } }, // before the last tokens, as the backend sends it
+            token(3, `${LONG_LINE}\n\n`),
+            token(4, "", { final: true }),
+          ];
+      const body = [...start, ...rest].map((e) => JSON.stringify(e)).join("\n") + "\n";
+      await context.route("**/replay/long-answer.jsonl", (r) => r.fulfill({ status: 200, contentType: "text/plain", body }));
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto("/?replay=long-answer&speed=10");
+      const text = page.locator(`[data-desk="swe"] [data-tokens="${kind === "truncated" ? "streaming" : "interrupted"}"] [data-bubble-text]`);
+      await expect(text).toHaveText(kind === "truncated" ? /END…（以下省略）$/ : /END（中斷）$/);
+      expect(await endVisible(text)).toBe(true);
+    });
+  }
+}

@@ -56,7 +56,9 @@ export function Bubble({ deskId, state, text, typed }: BubbleProps) {
     // The streaming text is decoration; a screen reader gets the phase text.
     return (
       <div className={styles.bubble} data-state={state} data-tokens={tokens?.interrupted ? "interrupted" : "streaming"}>
-        <span className={styles.text} data-bubble-text aria-hidden>{streamed}</span>
+        <span className={styles.stream} aria-hidden>
+          <span className={styles.streamText} data-bubble-text>{streamed}</span>
+        </span>
         <span className={styles.srOnly}>{tokens?.interrupted ? `${text}（中斷）` : text}</span>
       </div>
     );
@@ -77,10 +79,14 @@ export const REDUCED_TOKEN_MS = 500;
 export const INTERRUPTED_MARK = "（中斷）";
 export const TRUNCATED_MARK = "…（以下省略）";
 
-/** The bubble text while a desk streams (or failed mid-stream), or null to show the phase text. */
+/**
+ * The bubble text while a desk streams (or failed mid-stream), or null to show the phase text.
+ * Blank lines are left out: they would push the text itself out of a three-line bubble.
+ */
 function streamedText(tokens: TokenView | null, state: DeskStateName): string | null {
-  if (!tokens || tokens.text === "") return null;
+  if (!tokens || tokens.text.trim() === "") return null;
   if (!tokens.interrupted && state !== "working") return null;
   const suffix = tokens.interrupted ? INTERRUPTED_MARK : tokens.truncated ? TRUNCATED_MARK : "";
-  return lastLines(tokens.text + suffix);
+  const lines = tokens.text.split("\n").filter((line) => line.trim() !== "");
+  return lastLines(lines.join("\n").trimEnd() + suffix);
 }

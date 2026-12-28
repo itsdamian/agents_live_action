@@ -61,6 +61,15 @@ describe("Bubble with streamed tokens", () => {
     expect(shown()!.endsWith("6")).toBe(true);
   });
 
+  it("blank lines never push the text out: a failure right after one still shows what was said", () => {
+    const live = createLiveText();
+    mount(live);
+    act(() => live.applyToken(tok(1, "the answer\n\n\n")));
+    expect(shown()).toBe("the answer");
+    act(() => live.interruptTokens("swe"));
+    expect(shown()).toBe(`the answer${INTERRUPTED_MARK}`);
+  });
+
   it("a reset clears what was shown", () => {
     const live = createLiveText();
     mount(live);
