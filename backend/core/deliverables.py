@@ -40,8 +40,9 @@ logger = logging.getLogger(__name__)
 DELIVERABLES_DIRNAME = "deliverables"
 
 # Fenced code block: ```lang\n...\n``` — ``lang`` is optional. DOTALL so the
-# body can span multiple lines; non-greedy so consecutive blocks don't merge.
-_CODE_BLOCK_RE = re.compile(r"```([\w+#.-]*)\r?\n(.*?)```", re.DOTALL)
+# body can span multiple lines; non-greedy so consecutive blocks don't merge. Attributes after the
+# language (``path=slug.go``, the run station's file format) are skipped.
+_CODE_BLOCK_RE = re.compile(r"```([\w+#.-]*)(?:[ \t][^\n`]*)?\r?\n(.*?)```", re.DOTALL)
 
 # Matches the leading ``NN_`` sequence prefix on a deliverable filename.
 _SEQ_PREFIX_RE = re.compile(r"^(\d+)_")
