@@ -135,7 +135,7 @@ export function FactoryProvider({
         const key = deskKey(ev.pipeline_id, ev.data.station, defaultLineId(pipelinesRef.current));
         if (ev.data.status === "working") liveText.startTokens(key, ev.data.task.id);
         else if (ev.data.status === "error") liveText.interruptTokens(key, ev.data.task.id);
-      } else if (ev.event === "snapshot") liveText.clearAll();
+      } else if (ev.event === "snapshot") liveText.clearTokens();
       dispatch({ ...ev, now: clockRef.current() });
     };
 

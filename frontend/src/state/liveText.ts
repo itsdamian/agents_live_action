@@ -47,6 +47,9 @@ export interface LiveTextStore {
   startTokens(stationId: string, taskId: string): void;
   clear(stationId: string): void;
   clearAll(): void;
+  /** Every desk's token text (a snapshot starts it over). The typewriter's text stays: its bubble
+      types only when the text changes, so clearing it would leave the bubble empty. */
+  clearTokens(): void;
   subscribe(listener: Listener): () => void;
 }
 
@@ -110,6 +113,12 @@ export function createLiveText(): LiveTextStore {
       }
       failed.clear();
       texts.clear();
+      tokenViews.clear();
+      emit();
+    },
+    clearTokens: () => {
+      failed.clear();
+      if (tokenViews.size === 0) return;
       tokenViews.clear();
       emit();
     },
