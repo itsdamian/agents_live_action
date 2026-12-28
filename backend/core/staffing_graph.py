@@ -26,7 +26,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
-from models.lineup import DISPLAY_NAME_MAX, DUTY_MAX, LOOKS, PROMPT_MAX
+from models.lineup import DISPLAY_NAME_MAX, DUTY_MAX, LOOKS, MAX_CUSTOM_AGENTS, PROMPT_MAX
 from models.staffing import (
     MAX_PROPOSED_SEATS,
     MIN_SEATS,
@@ -92,6 +92,7 @@ class StaffingState(TypedDict, total=False):
     fallback: bool
     decision: dict
     candidate: dict  # the accepted proposal with the person's changes, until it is applied
+    no_change: bool  # the candidate is what the project has anyway
     status: str  # set at the end: applied | rejected
     effective: str
 
@@ -125,7 +126,7 @@ PROPOSE_SYSTEM = f"""你替一個軟體專案規劃 AI agent 的編制：一條�
 - pm：把需求拆成規格
 - swe：照規格寫程式
 - qa：測試並決定過不過
-- 使用者訊息裡列出的「專案已經有的 agent」。職責合適就沿用，不要另外新增一個做同樣事情的。
+- 使用者訊息裡列出的「專案已經有的 agent」。職責合適就沿用，不要另外新增一個做同樣事情的；kind 是 leaving 的正要離開，不能用。
 
 規則：
 - 共 {MIN_SEATS}–{MAX_PROPOSED_SEATS} 個座位，順序就是工作順序；沒有明確好處就不要多加。
@@ -152,7 +153,7 @@ def propose_prompt(state: StaffingState, agents: Mapping[str, dict], seats: list
     parts = ["專案掃描結果：", untrusted(json.dumps(facts, ensure_ascii=False, indent=1))]
     for item in sorted(state.get("summaries", []), key=lambda s: s["order"]):
         parts += ["文件摘要：", untrusted(f"{item['path']}\n{item['text']}")]
-    parts.append(f"目前的座位：{'、'.join(seats)}")
+    parts.append(f"目前的座位：{'、'.join(seats)}。最多還能新增 {max(0, MAX_CUSTOM_AGENTS - len(agents))} 個 agent。")
     if agents:
         # Their names and duties may come from an earlier proposal, so from the project's text.
         parts += ["專案已經有的 agent（新增的 agent 不能用這些 id）：",
@@ -221,7 +222,8 @@ class StaffingGraph:
         if snapshot.next != ("review",):
             # An earlier decision was cut off on its way through ``apply``.
             candidate = snapshot.values.get("candidate")
-            if candidate and await self._ops.is_applied(project_id, candidate):
+            # (A candidate that changes nothing looks applied either way: the newest decision is safe.)
+            if candidate and not snapshot.values["no_change"] and await self._ops.is_applied(project_id, candidate):
                 await self._graph.aupdate_state(config, self._applied(candidate, "now"), as_node="apply")
                 return {**self._outcome(await self._graph.aget_state(config)), "decision_used": False}
             # Nothing was written: only the newest decision counts. LangGraph 學習: aupdate_state(...,
@@ -336,7 +338,11 @@ class StaffingGraph:
         proposal, errors = validate_proposal(data, self._kinds(state["project_id"]), allow_llm=True)
         # LangGraph 學習: 不合格就帶著 errors 走回 review，那裡的 interrupt() 會再停一次。每次進入 node 都是
         # 新的 task，所以不會誤用上一次的 resume 值。提案保持原樣，錯的修改留在畫面上由使用者改。
-        return {"errors": errors} if proposal is None else {"errors": [], "candidate": proposal.to_dict()}
+        if proposal is None:
+            return {"errors": errors}
+        candidate = proposal.to_dict()
+        return {"errors": [], "candidate": candidate,
+                "no_change": await self._ops.is_applied(state["project_id"], candidate)}
 
     @staticmethod
     def _after_check(state: StaffingState) -> str:

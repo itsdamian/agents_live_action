@@ -41,7 +41,8 @@ def test_a_good_proposal_round_trips():
     (proposal({"id": "swe", "reason": "a\x00"}, DESIGNER), ""),
     (proposal({"id": "swe"}, {**DESIGNER, "prompt": "\ud800"}), ""),
     (proposal({"id": "qa"}, {"id": "swe"}), "seats"),
-    (proposal({"id": "swe"}, {"id": "ghost"}), "seats[1].display_name"),
+    (proposal({"id": "swe"}, {"id": "ghost"}), "seats[1].id"),
+    (proposal({"id": "swe"}, {"id": "going"}), "seats[1].id"),
     (proposal({"id": "swe"}, {**DESIGNER, "id": "taken"}), "seats[1].id"),
     (proposal({"id": "swe"}, {**DESIGNER, "id": "devops"}), "seats[1].id"),
     (proposal({"id": "swe"}, {**DESIGNER, "kind": "run"}), "seats[1].kind"),
@@ -55,7 +56,7 @@ def test_a_good_proposal_round_trips():
     (proposal(summary="字" * 501), "summary"),
 ])
 def test_bad_proposals(data, field):
-    found, errors = validate_proposal(data, {"taken": "make", "runner": "run", "critic": "check"})
+    found, errors = validate_proposal(data, {"taken": "make", "runner": "run", "critic": "check", "going": "leaving"})
     assert found is None and field in [e["field"] for e in errors]
     assert all(e["message"] for e in errors)
 
@@ -137,3 +138,16 @@ def test_an_agent_the_project_has_is_seated_by_its_id():
 
 def test_a_written_out_escape_is_only_text():
     assert validate_proposal(proposal({"id": "swe", "reason": "\\u0000"}, DESIGNER), {})[1] == []
+
+
+def test_a_deleted_agent_gives_one_message():
+    _, errors = validate_proposal(proposal({"id": "swe"}, {"id": "ghost"}), {})
+    assert len(errors) == 1 and "沒有「ghost」" in errors[0]["message"]
+
+
+def test_the_mock_respects_the_limit_and_agents_that_leave():
+    full = {f"a{i}": "make" for i in range(16)}
+    data = mock_proposal(scan(frontend=True), full)
+    assert ids(data) == ["pm", "swe", "qa"] and "已經有 16 個" in data["summary"]
+    assert validate_proposal(data, full)[1] == []
+    assert ids(mock_proposal(scan(frontend=True), {"designer": "leaving"})) == ["pm", "designer-2", "swe", "qa"]

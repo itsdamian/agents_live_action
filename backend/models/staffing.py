@@ -28,6 +28,7 @@ from models.lineup import (
 MIN_SEATS = 2
 MAX_PROPOSED_SEATS = 6
 SUMMARY_MAX = 500
+LEAVING = "leaving"  # the "kind" of an agent that is being deleted: its id is taken, it takes no seat
 REASON_MAX = 200
 _BUILTIN = {seat.id: seat for seat in BUILTIN_SEATS}
 _AGENT_FIELDS = ("display_name", "duty", "kind", "look", "prompt")
@@ -130,6 +131,7 @@ def validate_proposal(
         errors.append(_error("seats", f"一個專案最多 {MAX_CUSTOM_AGENTS} 個自訂 agent"))
     roster: dict[str, object] = {**_BUILTIN, **existing}
     seen: set[str] = set()
+    unknown = False
     for i, seat in enumerate(proposal.seats):
         at = f"seats[{i}]"
         if len(seat.reason) > REASON_MAX:
@@ -142,6 +144,10 @@ def validate_proposal(
             errors.append(_error(f"{at}.id", f"「{seat.id}」已經坐在前面了，同一個 id 不能用兩次"))
             continue
         seen.add(seat.id)
+        if seat.id not in _BUILTIN and not seat.new and existing.get(seat.id, LEAVING) == LEAVING:
+            errors.append(_error(f"{at}.id", f"專案裡沒有「{seat.id}」這個 agent（可能已經刪除），請移除這個座位"))
+            unknown = True
+            continue
         if seat.id in existing and not seat.new:
             errors += [_error(f"{at}.llm", e["message"]) for e in validate_llm_for_kind(existing[seat.id], seat.llm)]
             continue
@@ -158,7 +164,7 @@ def validate_proposal(
             own.append(_error("kind", "提案的 agent 只能是 make 或 check"))
         errors += [_error(f"{at}.{e['field']}", e["message"]) for e in own]
         roster[seat.id] = Seat(seat.id, seat.kind or "make", False, "", "", "")
-    if right_size:  # its own limits would only confuse; a repeated id is reported at its seat
+    if right_size and not unknown:  # its own limits would only confuse; a repeated id is reported at its seat
         errors += validate_lineup(list(dict.fromkeys(seat.id for seat in proposal.seats)), roster)
     return (None, _unique(errors)) if errors else (proposal, [])
 
@@ -236,14 +242,24 @@ def mock_proposal(scan: dict, existing: Mapping[str, str]) -> dict:
         found += risky
         seats.append({**_SECURITY, "reason": f"專案有{'、'.join(risky)}，出貨前要檢查安全。"})
     seats.append(base["qa"])
-    for i, seat in enumerate(seats):
+    room, left_out, line = MAX_CUSTOM_AGENTS - len(existing), False, []
+    for seat in seats:
         if seat["id"] in _BUILTIN:
+            line.append(seat)
             continue
         if existing.get(seat["id"]) == seat["kind"]:  # hired before, perhaps changed by a person since
-            seats[i] = {"id": seat["id"], "reason": seat["reason"]}
+            line.append({"id": seat["id"], "reason": seat["reason"]})
             continue
+        if room <= 0:
+            left_out = True
+            continue
+        room -= 1
+        line.append(seat)
         name, n = seat["id"], 2
         while seat["id"] in existing:
             seat["id"], n = f"{name}-{n}", n + 1
     summary = f"看到{'、'.join(found)}，在預設編制之外安排了專門的同事。" if found else "沒有特別的線索，建議沿用預設編制。"
-    return {"summary": summary, "seats": seats}
+    if left_out:
+        summary = (f"看到{'、'.join(found)}，但自訂 agent 已經有 {MAX_CUSTOM_AGENTS} 個，不能再加人。"
+                   "先刪除用不到的，再評估一次。")
+    return {"summary": summary, "seats": line}

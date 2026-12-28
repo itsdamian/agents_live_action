@@ -186,15 +186,26 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
     setFocus(null);
   }, [focus]);
 
-  const nameOf = (d: Draft) => (d.known ? (state.agents[d.seat.id]?.display_name ?? d.seat.id.toUpperCase()) : d.seat.display_name?.trim() || "新同事");
+  /** The name of somebody in the project; with the id when two share a name. */
+  const agentName = (id: string) => {
+    const name = state.agents[id]?.display_name ?? id.toUpperCase();
+    return Object.values(state.agents).some((a) => a.id !== id && a.display_name === name) ? `${name}（${id}）` : name;
+  };
+  const nameOf = (d: Draft) => (d.known ? agentName(d.seat.id) : d.seat.display_name?.trim() || "新同事");
   const ids = drafts.map((d) => d.seat.id);
   const away = [...new Set([...BUILTIN, ...Object.keys(state.agents)])].filter((id) => !ids.includes(id));
   const kindOf = (d: Draft) => (d.known ? (state.agents[d.seat.id]?.kind ?? (d.seat.id === "qa" ? "check" : "make")) : d.seat.kind) ?? "make";
   const leaving = lineup.seatsOf(lineup.defaultLine).filter((id) => !ids.includes(id));
   const full = drafts.length >= SEATS.max;
 
-  const edit = (key: number, change: Partial<ProposedSeat>) =>
-    setDrafts((list) => list.map((d) => (d.key === key ? { ...d, seat: { ...d.seat, ...change } } : d)));
+  /** Change the seats. What was wrong with the line as a whole may no longer be true. */
+  function change(update: (list: Draft[]) => Draft[]) {
+    setDrafts(update);
+    setErrors([]);
+  }
+
+  const edit = (key: number, fields: Partial<ProposedSeat>) =>
+    change((list) => list.map((d) => (d.key === key ? { ...d, seat: { ...d.seat, ...fields } } : d)));
 
   const toggle = (key: number) =>
     setOpen((set) => {
@@ -208,12 +219,12 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
     if (to < 0 || to >= drafts.length) return;
     const next = [...drafts];
     [next[index], next[to]] = [next[to]!, next[index]!];
-    setDrafts(next);
+    change(() => next);
     setFocus(`${by < 0 ? "up" : "down"}-${drafts[index]!.key}`);
   }
 
   function remove(key: number) {
-    setDrafts((list) => list.filter((d) => d.key !== key));
+    change((list) => list.filter((d) => d.key !== key));
     setFocus("title");
   }
 
@@ -223,7 +234,7 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
     const seat: ProposedSeat = id
       ? { id, reason: "" }
       : { id: deriveAgentId("", [...ids, ...Object.keys(state.agents)]), reason: "", display_name: "", duty: "", kind: "make", look: "beret", prompt: "" };
-    setDrafts((list) => [...list, { key, known: id !== null, seat }]);
+    change((list) => [...list, { key, known: id !== null, seat }]);
     if (id) {
       setFocus(`up-${key}`);
     } else {
@@ -319,7 +330,7 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
               {!d.known && !expanded && d.seat.prompt && (
                 // Always in sight: a model wrote it after reading the project's files.
                 <div className={styles.prompt} tabIndex={0} role="group" aria-label={`給 ${name} 的指示`}>
-                  <span>給他的指示</span>
+                  <span>給他的指示（{Array.from(d.seat.prompt).length} 字）</span>
                   <p>{d.seat.prompt}</p>
                 </div>
               )}
@@ -331,14 +342,14 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
       <div className={ui.actions}>
         {away.map((id) => (
           <button key={id} type="button" className={`${ui.btn} ${ui.small}`} aria-disabled={full || undefined} onClick={() => add(id)}>
-            加入 {state.agents[id]?.display_name ?? id.toUpperCase()}
+            加入 {agentName(id)}
           </button>
         ))}
         <button type="button" className={`${ui.btn} ${ui.small}`} aria-disabled={full || undefined} onClick={() => add(null)}>加一位新同事</button>
         <span className={ui.hint}>共 {SEATS.min}–{SEATS.max} 個座位</span>
       </div>
       {leaving.length > 0 && (
-        <p className={ui.hint}>接受後，{leaving.map((id) => state.agents[id]?.display_name ?? id).join("、")} 會離開這條線到板凳，不會被刪除。</p>
+        <p className={ui.hint}>接受後，{leaving.map(agentName).join("、")} 會離開這條線到板凳，不會被刪除。</p>
       )}
       {drafts.length > 0 && !drafts.some((d) => kindOf(d) === "check") && (
         <p className={ui.hint}>這個編制沒有把關的同事，成品不會有人檢查。</p>

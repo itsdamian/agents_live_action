@@ -229,7 +229,7 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
 - [x] 37. 〔BE〕掃描：`core/staffing_scan.py`（純函式、總量上限）與三種假 repo 的測試。— done when: 通過。
   結果（2026-12-28）：`core/staffing_scan.py`；最多 6 份文件、合計 24,000 字。
 - [x] 38. 〔BE〕提案 schema 與 Mock 規則：`models/staffing.py`（`extra="forbid"`）、`validate_proposal`、`extract_json_block`、`mock_proposal`；測試（Mock 結果逐字、≥10 種不合格、JSON 擷取邊界）。— done when: 通過。
-  結果（2026-12-28）：`models/staffing.py`；提案 2–6 席；`llm` 只接受人填的，模型寫的會被擋下；提案不能帶執行站。
+  結果（2026-12-28）：`models/staffing.py`；提案 2–6 席；`llm` 只接受人填的，模型寫的會被擋下；提案不能新增執行站，但可以沿用專案已有的。
 - [x] 39. 〔BE〕編制規劃 graph（D19）：`staffing_proposals` 表（0003）、`ProposalRepository`、`core/staffing_graph.py`、`StaffingService`（Postgres checkpointer、thread_id；LLM 用 Task 25b 的 `project_llm_client()`）；學習註記（`Send`、map-reduce、重試迴圈、可編輯 interrupt、再次 interrupt）。測試：Mock 停在 review 且無寫入；scripted LLM 3 次壞 JSON → fallback；accept 寫入；不合格修改再停（§15 待驗證項）；reject；沒有文件跳過 summarize；injection 樣本不影響 provider；專案預設改為 Claude（假 SDK）時 propose 用該 model；整合測試：停在 review 時重建 service 仍可 accept。— done when: 通過；AC23 grep 加上 `staffing_graph.py`。
   結果（2026-12-28）：遷移編號是 0005。另分出 `core/staffing_ops.py`（graph 對外的動作）。§15 的「再次 interrupt」驗證可行：不合格的修改走回 review 會再停一次。等待審核的提案重啟後可繼續決定；還在評估中的重啟後標 failed。QA 關卡 F 後：新 agent 與座位在同一個交易寫入（座位先寫成 pending，重啟會接完）；中斷的接受沒有寫入時以最新的決定為準，已經生效時回 `decision_used: false`；提案可以沿用專案已有的 agent（只寫 id）。依前例更新 `test_checkpointing.py`（AC23 名單，本任務要求）、`test_db_models.py`、`test_migrations.py`。
 - [x] 40. 〔BE〕staffing API 與事件（plan §7.2）；測試（start → awaiting_review → accept → applied；重複 decision 409；預算暫停 409；同專案第二個 start 409）。— done when: 通過。

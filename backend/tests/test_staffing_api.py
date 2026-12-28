@@ -296,7 +296,12 @@ def cut_off(world, monkeypatch, client, proposal_id, *, wrote, body=None):
             await original(self, *args)
         raise RuntimeError("the process ends here")
 
+    known, asked = FactoryRuntime.staffing_applied, []
+
     async def unknown(self, *args):
+        asked.append(1)
+        if len(asked) == 1:  # check_edit's question, before anything is written
+            return await known(self, *args)
         raise RuntimeError("the process ends here")
 
     with monkeypatch.context() as patch:
@@ -356,7 +361,13 @@ def test_the_process_ends_right_after_the_agents_were_written(world, monkeypatch
         with monkeypatch.context() as patch:
             patch.setattr(world.lineups, "replace_all", write_once)
             patch.setattr(FactoryRuntime, "_request_lineup", gone)
-            patch.setattr(FactoryRuntime, "staffing_applied", gone)
+            known, asked = FactoryRuntime.staffing_applied, []
+
+            async def once(self, *args):
+                asked.append(1)
+                return await (known if len(asked) == 1 else gone)(self, *args)
+
+            patch.setattr(FactoryRuntime, "staffing_applied", once)
             with pytest.raises(RuntimeError):
                 client.post(f"{URL}/{pid}/decision", json={"action": "accept"})
     monkeypatch.undo()
@@ -441,6 +452,65 @@ def test_a_new_model_reaches_the_other_lines(world):
             "seats": [{"id": "swe", "llm": "mock"}, {"id": "qa"}]}})
         assert line._agents["swe"] is not old
         assert line._agents["swe"] is world.runtime._line_agents["shop"]["fast"]["swe"]
+
+
+@langgraph_only
+@pytest.mark.parametrize("failing", [1, 2])
+def test_a_refused_model_does_not_stay_on_any_line(world, monkeypatch, failing):
+    """The write of the first or of the second line fails: both run on the old agents again."""
+
+    model = {"provider": "anthropic", "model": "claude-sonnet-5-5"}
+    with world.client() as client:
+        client.post("/api/projects/shop/pipelines", json={"id": "fast", "name": "快線", "seats": ["swe"]})
+        pid, _ = begin(client)
+        original, calls = world.lineups.save_pipeline, []
+
+        async def fail_once(*args):
+            calls.append(args)
+            if len(calls) == failing:
+                raise RuntimeError("database")
+            return await original(*args)
+
+        monkeypatch.setattr(world.lineups, "save_pipeline", fail_once)
+        built = []
+        make = FactoryRuntime._build_roster_agents
+
+        def remember(self, project_id, records):
+            agents, effective = make(self, project_id, records)
+            built.append((agents, {r.id: r.llm for r in records}))
+            return agents, effective
+
+        monkeypatch.setattr(FactoryRuntime, "_build_roster_agents", remember)
+        body = {"action": "accept", "proposal": {"seats": [{"id": "pm"}, {"id": "swe", "llm": model}, {"id": "qa"}]}}
+        assert client.post(f"{URL}/{pid}/decision", json=body).status_code == 422
+        for line in world.runtime.orchestrators["shop"]._orchs.values():
+            llm = next(llms for agents, llms in built if agents["swe"] is line._agents["swe"])
+            assert llm["swe"] is None
+        assert client.post(f"{URL}/{pid}/decision", json={"action": "reject"}).json()["status"] == "rejected"
+
+
+@langgraph_only
+def test_a_cut_off_accept_that_changes_nothing_does_not_hide_the_next_decision(world, monkeypatch):
+    with world.client() as client:
+        pid, _ = begin(client)
+        same = {"action": "accept", "proposal": {"seats": [{"id": "pm"}, {"id": "swe"}, {"id": "qa"}]}}
+
+        async def gone(self, *args):
+            raise RuntimeError("the process ends here")
+
+        original, asked = FactoryRuntime.staffing_applied, []
+
+        async def once(self, *args):  # answers check_edit, not the failed apply
+            asked.append(1)
+            return await (original if len(asked) == 1 else gone)(self, *args)
+
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError):
+            patch.setattr(FactoryRuntime, "apply_staffing", gone)
+            patch.setattr(FactoryRuntime, "staffing_applied", once)
+            client.post(f"{URL}/{pid}/decision", json=same)
+        edited = {"action": "accept", "proposal": {"seats": [{"id": "swe"}, {"id": "qa"}]}}
+        assert client.post(f"{URL}/{pid}/decision", json=edited).json()["decision_used"] is True
+        assert seats(client) == ["swe", "qa"]
 
 
 @langgraph_only

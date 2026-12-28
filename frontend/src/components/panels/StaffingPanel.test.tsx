@@ -90,6 +90,7 @@ describe("StaffingPanel (F15)", () => {
     // The message goes with its seat.
     await click("設計師 往前");
     expect((await cards())[0]).toHaveTextContent("職責要填");
+    expect(screen.queryByText("至少一席是 make")).not.toBeInTheDocument();
   });
 
   it("rejects without sending the changes", async () => {
@@ -111,7 +112,7 @@ describe("StaffingPanel (F15)", () => {
   it("shows a new colleague's instructions without opening the form, and warns when nobody checks", async () => {
     mount();
     await cards();
-    expect(screen.getByRole("group", { name: "給 設計師 的指示" })).toHaveTextContent("你是設計師。");
+    expect(screen.getByRole("group", { name: "給 設計師 的指示" })).toHaveTextContent("給他的指示（6 字）你是設計師。");
     expect(screen.queryByText(/沒有把關的同事/)).not.toBeInTheDocument();
     await click("移除 QA");
     expect(screen.getByText(/沒有把關的同事/)).toBeInTheDocument();
@@ -133,9 +134,8 @@ describe("StaffingPanel (F15)", () => {
     });
     await cards();
     await click("接受這個編制");
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("這份提案已經在別的地方被接受並套用了，你在這裡的修改沒有用上。");
-    expect(alert).toHaveFocus();
+    await screen.findByText("這份提案已經在別的地方被接受並套用了，你在這裡的修改沒有用上。");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveFocus());
     expect(screen.getByRole("button", { name: "再評估一次" })).toBeInTheDocument();
   });
 
