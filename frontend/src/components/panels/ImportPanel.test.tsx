@@ -79,6 +79,8 @@ describe("ImportPanel (F14)", () => {
     await screen.findByLabelText("專案 id");
     await submit();
     expect(await screen.findByRole("alert")).toHaveTextContent("已經有這個專案了。");
+    await waitFor(() => expect(screen.getByLabelText("專案 id")).toHaveFocus());
+    expect(screen.getByLabelText("專案 id")).toHaveAttribute("aria-invalid", "true");
     await submit();
     expect(await screen.findByRole("alert")).toHaveTextContent("檔案太多");
     expect(screen.getByLabelText("專案 id")).toHaveValue("demo-app");
@@ -86,15 +88,30 @@ describe("ImportPanel (F14)", () => {
     expect(selectProject).not.toHaveBeenCalled();
   });
 
+  it("goes on suggesting an id after a failed try", async () => {
+    mount({ startImport: vi.fn().mockRejectedValue(new ApiRequestError(422, "找不到這個資料夾。")) });
+    await userEvent.type(await screen.findByLabelText("裡面的子路徑（選填）"), "apii");
+    await submit();
+    expect(await screen.findByRole("alert")).toHaveTextContent("找不到這個資料夾。");
+    await userEvent.type(screen.getByLabelText("裡面的子路徑（選填）"), "{Backspace}");
+    expect(screen.getByLabelText("專案 id")).toHaveValue("api");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("waits through the queue and a lost connection", async () => {
-    const { selectProject } = mount({
+    const { api, selectProject } = mount({
       importStatus: vi.fn().mockResolvedValueOnce(answer("queued")).mockRejectedValueOnce(new ApiRequestError(0, "無法連線到伺服器"))
         .mockResolvedValue(answer("done", { stats: STATS })),
     });
     await screen.findByLabelText("專案 id");
     await submit();
     expect(await screen.findByText("排隊中…")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "開始匯入" })).toBeDisabled();
+    // Locked, but focus stays in the panel so Escape and Tab go on working.
+    expect(screen.getByRole("button", { name: "開始匯入" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "開始匯入" })).toHaveFocus();
+    expect(screen.getByLabelText("專案 id")).toBeDisabled();
+    await submit();
+    expect(api.startImport).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(/等它回來/, {}, { timeout: POLL_MS * 3 })).toBeInTheDocument();
     await waitFor(() => expect(selectProject).toHaveBeenCalledWith("demo-app"), { timeout: POLL_MS * 3 });
   });

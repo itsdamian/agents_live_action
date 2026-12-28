@@ -40,7 +40,9 @@ export function ImportPanel() {
   const [typedId, setTypedId] = useState<string | null>(null);
   const [error, setError] = useState<{ field: Field | null; text: string } | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
+  const [focusId, setFocusId] = useState(false);
   const shown = useRef(false);
+  const submitRef = useRef<HTMLButtonElement>(null);
   const inputs = { path: useRef<HTMLInputElement>(null), url: useRef<HTMLInputElement>(null), id: useRef<HTMLInputElement>(null) };
   const replay = env.mode === "replay";
 
@@ -48,6 +50,13 @@ export function ImportPanel() {
     shown.current = true;
     return () => { shown.current = false; };
   }, []);
+
+  // After a taken id: once its field is unlocked again.
+  useEffect(() => {
+    if (!focusId || progress) return;
+    inputs.id.current?.focus();
+    setFocusId(false);
+  }, [focusId, progress]);
 
   useEffect(() => {
     if (replay) return;
@@ -107,9 +116,10 @@ export function ImportPanel() {
     }
     const badId = checkProjectId(id);
     if (badId) return refuse("id", badId);
-    setTypedId(id);
     setError(null);
     setProgress("送出中…");
+    // The other controls are locked now; focus on a locked one would fall out of the panel.
+    submitRef.current?.focus();
     try {
       const { import_id } = await env.api.startImport({ project_id: id, source });
       const res = await follow(import_id);
@@ -120,11 +130,13 @@ export function ImportPanel() {
         env.selectProject(id);
         panels.close();
       } else {
-        toasts.push({ kind: "success", text: doneText(id, res.stats), action: { label: "切換過去", onClick: () => env.selectProject(id) } });
+        toasts.push({ kind: "success", text: doneText(id, res.stats), action: { label: "切換過去", onClick: () => env.selectProject(id) }, ttlMs: 15_000 });
       }
     } catch (err) {
       const text = err instanceof ApiRequestError ? err.detail : "匯入失敗，請再試一次。";
-      setError({ field: null, text });
+      const taken = err instanceof ApiRequestError && err.status === 409;
+      setError({ field: taken ? "id" : null, text });
+      setFocusId(taken && document.activeElement === submitRef.current);
       if (!shown.current) toasts.push({ kind: "error", text: `專案「${id}」沒有匯入：${text}` });
     } finally {
       setProgress(null);
@@ -134,7 +146,7 @@ export function ImportPanel() {
   const invalid = (field: Field) => (error?.field === field ? true : undefined);
   const busy = progress !== null;
   return (
-    <form className={ui.form} onSubmit={submit} noValidate aria-label="匯入專案">
+    <form className={ui.form} onSubmit={submit} onChange={() => setError(null)} noValidate aria-label="匯入專案">
       <fieldset className={`${ui.fieldset} ${ui.wide}`} disabled={busy}>
         <legend className={ui.legend}>來源</legend>
         <div className={ui.radios}>
@@ -185,7 +197,7 @@ export function ImportPanel() {
         只複製一份，原本的檔案不會動。.env、.git、node_modules 等不會匯入；上限 50 MB、5000 個檔案，超過 2 MB 的單一檔案會略過。
       </p>
       <div className={`${ui.actions} ${ui.wide}`}>
-        <button type="submit" className={`${ui.btn} ${ui.primary}`} disabled={busy}>開始匯入</button>
+        <button ref={submitRef} type="submit" className={`${ui.btn} ${ui.primary}`} aria-disabled={busy || undefined}>開始匯入</button>
         <p className={ui.hint} role="status">{progress}</p>
         {error && <p className={ui.err} role="alert">{error.text}</p>}
       </div>
