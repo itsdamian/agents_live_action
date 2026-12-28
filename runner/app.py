@@ -22,6 +22,14 @@ log = logging.getLogger("runner")
 BUILTIN_IMAGES = [
     "golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
     "ala-sandbox-java:21-1",  # built locally by compose.runner.yml (runner/images/java)
+    # The same for the other languages (runner/images/<folder>, backend/core/execution/languages.py).
+    "ala-sandbox-python:3.13-1",
+    "ala-sandbox-node:24-1",
+    "ala-sandbox-rust:1.100-1",
+    "ala-sandbox-cpp:12-1",
+    "ala-sandbox-php:8.4-1",
+    "ala-sandbox-dotnet:10-1",
+    "ruby:3.4-slim-bookworm@sha256:1485de241ece6ca3bab3b2c89c5ada167037b49c2e0ffa69e444bd2edba9c97c",
 ]
 
 

@@ -100,7 +100,8 @@ def test_templates_endpoint(tmp_path):
     world = fake_world(tmp_path)
     with TestClient(world.app(tmp_path)) as client:
         body = client.get("/api/execution/templates").json()
-    assert [t["name"] for t in body["templates"]] == ["go", "java"]
+    assert [t["name"] for t in body["templates"]] == [
+        "go", "java", "python", "typescript", "node", "rust", "cpp", "php", "csharp", "ruby"]
     assert body["templates"][0]["image"] == templates.GO_IMAGE
 
 

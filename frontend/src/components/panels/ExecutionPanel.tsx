@@ -64,6 +64,17 @@ interface Row extends ExecutionCommandSetting {
 }
 const toRows = (cs: ExecutionCommandSetting[]): Row[] => cs.map((c) => ({ ...c, text: argvText(c.argv) }));
 
+const TEMPLATE_LABELS: Record<string, string> = {
+  go: "Go", java: "Java（Maven）", python: "Python", typescript: "TypeScript（Node）", node: "JavaScript（Node）",
+  rust: "Rust", cpp: "C++（CMake）", php: "PHP", csharp: "C#（.NET）", ruby: "Ruby",
+};
+
+/** The server's templates, plus the one in use when the server does not list it. */
+function templateNames(templates: ExecutionTemplate[], current: string | null): string[] {
+  const names = templates.map((t) => t.name);
+  return current && !names.includes(current) ? [current, ...names] : names;
+}
+
 /** The project default in the target menu. */
 const PROJECT = "";
 
@@ -300,8 +311,7 @@ export function ExecutionPanel() {
         <span>範本</span>
         <select className={ui.input} value={draft.template ?? ""} onChange={(e) => pickTemplate(e.target.value)}>
           <option value="">自訂</option>
-          <option value="go">Go</option>
-          <option value="java">Java（Maven）</option>
+          {templateNames(templates, draft.template).map((n) => <option key={n} value={n}>{TEMPLATE_LABELS[n] ?? n}</option>)}
         </select>
       </label>
       <label className={ui.field}>

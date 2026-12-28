@@ -160,20 +160,20 @@ python scripts/anthropic_smoke.py --model claude-haiku-5-5
 
 預設**關閉**，上面的 Quickstart 完全不受影響。打開後，編制裡可以多一個「執行」座位（不呼叫 LLM）：它把前面
 SWE 寫出的檔案放進**隔離的 Docker 沙盒**，真的跑建置與測試（Go：`gofmt`／`go build`／`go vet`／`go test`；
-Java：`mvn compile`／`mvn test`），把真實輸出交給 QA 判斷；沒通過就退回 SWE 重做（上限同 QA，3 次）。
+Java：`mvn compile`／`mvn test`；其他語言見下方表格），把真實輸出交給 QA 判斷；沒通過就退回 SWE 重做（上限同 QA，3 次）。
 設計文件：[`specs/execution-station/`](specs/execution-station/)。
 
 ### 啟用
 
 ```bash
-# 加上 compose.runner.yml：多一個 runner 服務，並建置 Java 沙盒映像檔 ala-sandbox-java:21-1（第一次要幾分鐘）
+# 加上 compose.runner.yml：多一個 runner 服務，並建置各語言的沙盒映像檔 ala-sandbox-*（第一次要幾分鐘，共約 5 GB）
 docker compose -f docker-compose.yml -f compose.runner.yml up --build
 # 或在 .env 設 COMPOSE_FILE=docker-compose.yml:compose.runner.yml
 ```
 
 然後在畫面上：
 
-1. 按「**執行環境**」→ 選範本（Go 或 Java）→ 打開「啟用執行站」→ 儲存。
+1. 按「**執行環境**」→ 選範本（語言）→ 打開「啟用執行站」→ 儲存。
 2. 按「**新增 agent**」→ 工作方式選「**執行**」→ 座位排在 SWE 後面（前面至少要有一位「做事」的同事）。
 3. 派任務。桌上會看到逐指令的進度；任務詳情的「執行報告」分頁列出每個指令的結果、耗時，並連到完整報告。
 
@@ -207,8 +207,23 @@ capabilities、`no-new-privileges`、記憶體 1 GB、程序數 256、工作區 
 - **Java**：只有 JDK 21、Maven 與預先放進映像檔的 `org.junit.jupiter:junit-jupiter:5.10.2`（test scope）；
   不要指定 plugin 版本，也不要加其他相依套件。要支援更多套件，在 `runner/images/java/warmup/pom.xml` 加進暖機清單、
   重建映像檔（改 tag）。
-- **其他語言／自備映像檔**：自己建好映像檔，把它加進 `RUNNER_IMAGE_ALLOWLIST`（逗號分隔），重啟 runner，
-  在「執行環境」選「自訂」並填指令。Go 與 Java 的映像檔已內建在允許清單。
+- **其他內建語言**：
+
+  | 範本 | 環境 | 執行的指令 | 可用的套件 |
+  | --- | --- | --- | --- |
+  | Python | 3.13 | 語法檢查、`pytest` | 標準函式庫、pytest |
+  | TypeScript | Node 24、TypeScript 7 | `tsc --noEmit`、`node --test` | Node 內建模組 |
+  | JavaScript | Node 24 | `node --test` | Node 內建模組 |
+  | Rust | 1.100 | `cargo fmt --check`（只提醒）、`cargo build`、`cargo test` | 標準函式庫 |
+  | C++ | g++ 12、CMake 3.25 | `cmake`、`ctest` | 標準函式庫、GoogleTest |
+  | PHP | 8.4 | 語法檢查、`phpunit` | PHPUnit 12（沒有 Composer） |
+  | C# | .NET 10 | `dotnet build`、`dotnet test` | xUnit 2.9.3 |
+  | Ruby | 3.4 | 執行 `test/` 的測試 | 標準函式庫、minitest |
+
+  沒有任何測試時不算通過（Go 與 Rust 例外：工具本身把 0 個測試當成功）。要加套件就改 `runner/images/<語言>/`、換 tag，
+  並同步 `backend/core/execution/languages.py`、`runner/app.py` 與 `compose.runner.yml`。
+- **沒有內建的語言／自備映像檔**：自己建好映像檔，把它加進 `RUNNER_IMAGE_ALLOWLIST`（逗號分隔），重啟 runner，
+  在「執行環境」選「自訂」並填指令。內建範本的映像檔已在允許清單。
 
 ### 假 runner 模式（不需要 Docker）
 

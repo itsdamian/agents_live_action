@@ -20,10 +20,59 @@ services:
     command: ["true"]
     restart: "no"
 
+  # The same for the other languages (Ruby uses the official image, pulled on first use).
+  sandbox-python:
+    build: ./runner/images/python
+    image: ala-sandbox-python:3.13-1
+    command: ["true"]
+    restart: "no"
+
+  sandbox-node:
+    build: ./runner/images/node
+    image: ala-sandbox-node:24-1
+    command: ["true"]
+    restart: "no"
+
+  sandbox-rust:
+    build: ./runner/images/rust
+    image: ala-sandbox-rust:1.100-1
+    command: ["true"]
+    restart: "no"
+
+  sandbox-cpp:
+    build: ./runner/images/cpp
+    image: ala-sandbox-cpp:12-1
+    command: ["true"]
+    restart: "no"
+
+  sandbox-php:
+    build: ./runner/images/php
+    image: ala-sandbox-php:8.4-1
+    command: ["true"]
+    restart: "no"
+
+  sandbox-dotnet:
+    build: ./runner/images/dotnet
+    image: ala-sandbox-dotnet:10-1
+    command: ["true"]
+    restart: "no"
+
   runner:
     build: ./runner
     depends_on:
       sandbox-java:
+        condition: service_completed_successfully
+      sandbox-python:
+        condition: service_completed_successfully
+      sandbox-node:
+        condition: service_completed_successfully
+      sandbox-rust:
+        condition: service_completed_successfully
+      sandbox-cpp:
+        condition: service_completed_successfully
+      sandbox-php:
+        condition: service_completed_successfully
+      sandbox-dotnet:
         condition: service_completed_successfully
     volumes:
       # The only place in this project that mounts the Docker socket.
