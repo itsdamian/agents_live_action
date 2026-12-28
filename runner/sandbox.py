@@ -12,6 +12,7 @@ import io
 import posixpath
 import re
 import tarfile
+import logging
 import threading
 import time
 import uuid
@@ -33,6 +34,8 @@ MAX_EXEC_TIMEOUT_S = 1200
 MAX_OUTPUT_BYTES = 1024 * 1024         # per command (plan E7)
 HEAD_BYTES = 64 * 1024                 # kept from the start of the output
 MIN_OUTPUT_BYTES = 1024
+logger = logging.getLogger(__name__)
+
 MAX_OWNER_CHARS = 300
 TTL_GRACE_S = 3                        # slot is freed this long after the container's own ttl
 
@@ -261,7 +264,10 @@ class SandboxManager:
             self._asking[owner] = mine
         try:
             if left_behind is not None:
-                self.delete(left_behind)
+                try:
+                    self.delete(left_behind)
+                except Exception:  # noqa: BLE001 - its place is free either way, and its TTL ends it
+                    logger.warning("Could not remove left-behind workspace %s", left_behind, exc_info=True)
             return self._create(image, env, ttl_s, archive, owner, mine)
         finally:
             with self._lock:

@@ -118,3 +118,17 @@ def test_an_earlier_request_that_was_starting_its_container_is_undone(docker_, m
         with pytest.raises(Busy):
             first.result(5)
     assert list(docker_.live) == [f"ala-ws-{new}"] and list(m._held) == [new] and m._owners == {"p/t/runner": new}
+
+
+def test_a_left_behind_workspace_that_can_not_be_removed_is_no_obstacle(docker_, monkeypatch):
+    import docker.errors as de
+
+    m = manager(docker_)
+    m.create("img", {}, 60, tar(), "p/t/runner")
+
+    def broken(container):
+        raise de.APIError("docker is busy")
+
+    monkeypatch.setattr(m, "_force_remove", broken)
+    new = m.create("img", {}, 60, tar(), "p/t/runner")
+    assert list(m._held) == [new] and m._owners == {"p/t/runner": new}
