@@ -39,6 +39,7 @@ from core.importer import (
 )
 from core.stores import ImportRecord, ImportRepository, ProjectRepository
 from core.task_watcher import IMPORTED_SOURCE_DIR, TASKS_FILENAME
+from models.staffing import storable
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +158,8 @@ class ImportService:
     async def start(self, body: object) -> str:
         """Check a request and queue it; returns the import id. Raises :class:`ImportRefused`."""
 
+        if not storable(body):
+            raise ImportRefused(422, "請求內容含有無法儲存的字元。")
         project_id, source, stored = await self._checked(body)
         await self._close_old_rows()
         if project_id in self._taken:
@@ -247,7 +250,10 @@ class ImportService:
         except Exception:
             logger.exception("Imported project %s does not start", project_id)
             raise ImportSourceError(f"檔案已經放進專案「{project_id}」，但專案啟動失敗，詳情請看後端日誌。") from None
-        await self._project_repo.set_source(project_id, {**stored, **({"sha": stats.sha} if stats.sha else {})})
+        try:
+            await self._project_repo.set_source(project_id, {**stored, **({"sha": stats.sha} if stats.sha else {})})
+        except Exception:  # the project is there and works; only the note where it came from is missing
+            logger.exception("Could not record the source of project %s", project_id)
         logger.info("Imported project %s: %d file(s), %d byte(s)", project_id, stats.files, stats.bytes)
         return stats.as_dict()
 

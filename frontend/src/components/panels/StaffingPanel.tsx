@@ -25,13 +25,14 @@ export const SEATS = { min: 2, max: 6 } as const;
 const BUILTIN = ["pm", "swe", "qa"] as const;
 const PHASES: Record<string, string> = { scan: "正在看專案裡有什麼…", summarize: "正在讀文件…", propose: "正在想編制…" };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const isBuiltin = (id: string) => (BUILTIN as readonly string[]).includes(id);
+const KIND_LABELS = { make: "做事", check: "把關", run: "執行" } as const;
 const textOf = (err: unknown) => (err instanceof ApiRequestError ? err.detail : "出了點問題，請再試一次。");
 
 /** A seat being edited; `key` stays the same while its id changes. */
 interface Draft {
   key: number;
-  builtin: boolean;
+  /** Built in or already in the project: seated by id, only the model can be chosen. */
+  known: boolean;
   seat: ProposedSeat;
 }
 type SeatErrors = Record<number, Record<string, string>>;
@@ -52,6 +53,9 @@ function ProjectStaffing({ project }: { project: string }) {
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [round, setRound] = useState(0);
+  /** The person pressed a button here, but the proposal had been decided elsewhere. */
+  const [late, setLate] = useState(false);
+  const lateRef = useRef<HTMLParagraphElement>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -89,9 +93,15 @@ function ProjectStaffing({ project }: { project: string }) {
     return () => { cancelled = true; };
   }, [api, project, proposalId, round]);
 
+  const gone = late && view !== null && view.status !== "awaiting_review";
+  useEffect(() => {
+    if (gone) lateRef.current?.focus(); // the button that had focus is no longer there
+  }, [gone]);
+
   async function start() {
     if (starting) return;
     setStarting(true);
+    setLate(false);
     setError(null);
     try {
       const { proposal_id } = await api.startStaffing(project);
@@ -113,21 +123,25 @@ function ProjectStaffing({ project }: { project: string }) {
 
   if (!loaded) return <p className={ui.hint}>載入中…</p>;
   if (view?.status === "awaiting_review" && view.proposal && proposalId) {
-    return <Review key={proposalId} project={project} proposalId={proposalId} view={view} onGone={() => setRound((n) => n + 1)} />;
+    return <Review key={proposalId} project={project} proposalId={proposalId} view={view} onGone={() => { setLate(true); setRound((n) => n + 1); }} />;
   }
   const running = proposalId !== null && (view === null || view.status === "running");
   const failed = view?.status === "failed" ? (view.errors[0]?.message ?? "評估失敗。") : null;
-  const decided = view?.status === "applied" ? "這份提案已經套用了。" : view?.status === "rejected" ? "這份提案已經退回了。" : null;
   const message = error ?? failed;
   return (
     <div className={styles.intro}>
       <p className={styles.lead}>看過專案的檔案和文件後，建議這條線需要哪些同事。你可以修改，按下接受之前什麼都不會變。</p>
+      {gone && (
+        <p ref={lateRef} role="alert" tabIndex={-1} className={styles.fallback}>
+          這份提案已經在別的地方{view.status === "applied" ? "被接受並套用" : view.status === "rejected" ? "被退回" : "結束"}了，你在這裡的修改沒有用上。
+        </p>
+      )}
       <div className={ui.actions}>
         <button type="button" className={`${ui.btn} ${ui.primary}`} aria-disabled={running || starting || undefined} onClick={() => { if (!running) void start(); }}>
           {view && !running ? "再評估一次" : "開始評估"}
         </button>
         <p className={ui.hint} role="status">
-          {running ? (offline ? "連不上伺服器，等它回來…" : (PHASES[view?.phase ?? "scan"] ?? "評估中…")) : decided}
+          {running ? (offline ? "連不上伺服器，等它回來…" : (PHASES[view?.phase ?? "scan"] ?? "評估中…")) : null}
         </p>
         {message && <p className={ui.err} role="alert">{message}</p>}
       </div>
@@ -151,7 +165,7 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
   const panels = usePanels();
   const uid = useId();
   const nextKey = useRef(view.proposal!.seats.length);
-  const [drafts, setDrafts] = useState<Draft[]>(() => view.proposal!.seats.map((seat, key) => ({ key, builtin: isBuiltin(seat.id), seat })));
+  const [drafts, setDrafts] = useState<Draft[]>(() => view.proposal!.seats.map((seat, key) => ({ key, known: seat.kind === undefined, seat })));
   const [open, setOpen] = useState<ReadonlySet<number>>(new Set());
   const [seatErrors, setSeatErrors] = useState<SeatErrors>({});
   const [errors, setErrors] = useState<string[]>([]);
@@ -172,9 +186,10 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
     setFocus(null);
   }, [focus]);
 
-  const nameOf = (d: Draft) => (d.builtin ? (state.agents[d.seat.id]?.display_name ?? d.seat.id.toUpperCase()) : d.seat.display_name?.trim() || "新同事");
+  const nameOf = (d: Draft) => (d.known ? (state.agents[d.seat.id]?.display_name ?? d.seat.id.toUpperCase()) : d.seat.display_name?.trim() || "新同事");
   const ids = drafts.map((d) => d.seat.id);
-  const missing = BUILTIN.filter((id) => !ids.includes(id));
+  const away = [...new Set([...BUILTIN, ...Object.keys(state.agents)])].filter((id) => !ids.includes(id));
+  const kindOf = (d: Draft) => (d.known ? (state.agents[d.seat.id]?.kind ?? (d.seat.id === "qa" ? "check" : "make")) : d.seat.kind) ?? "make";
   const leaving = lineup.seatsOf(lineup.defaultLine).filter((id) => !ids.includes(id));
   const full = drafts.length >= SEATS.max;
 
@@ -208,7 +223,7 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
     const seat: ProposedSeat = id
       ? { id, reason: "" }
       : { id: deriveAgentId("", [...ids, ...Object.keys(state.agents)]), reason: "", display_name: "", duty: "", kind: "make", look: "beret", prompt: "" };
-    setDrafts((list) => [...list, { key, builtin: id !== null, seat }]);
+    setDrafts((list) => [...list, { key, known: id !== null, seat }]);
     if (id) {
       setFocus(`up-${key}`);
     } else {
@@ -243,7 +258,9 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
       const proposal = { summary: view.proposal!.summary, seats: drafts.map((d) => d.seat) };
       const res = await api.decideStaffing(project, proposalId, action === "accept" ? { action, proposal } : { action });
       toasts.push(
-        action === "reject"
+        !res.decision_used
+          ? { kind: "warning", text: res.status === "applied" ? "先前的接受已經生效，編制已經換了，這次的決定沒有用上。" : "先前已經退回了，這次的決定沒有用上。" }
+          : action === "reject"
           ? { kind: "info", text: "提案已退回，編制沒有改變。" }
           : { kind: "success", text: res.effective === "next_task" ? "編制已接受，下一張任務開始時換上。" : "新編制已經上工。" },
       );
@@ -263,7 +280,7 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
   return (
     <div ref={root} className={styles.review}>
       <div>
-        <h3 className={styles.title} tabIndex={-1} data-focus="title">建議 {drafts.length} 個座位</h3>
+        <h3 className={styles.title} tabIndex={-1} data-focus="title">建議的編制（{drafts.length} 個座位）</h3>
         {view.proposal!.summary && <p className={styles.lead}>{view.proposal!.summary}</p>}
         {view.fallback && (
           <p className={styles.fallback}>模型沒有給出能用的提案，這是預設編制。你可以直接修改，或退回後再評估一次。</p>
@@ -278,19 +295,20 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
         {drafts.map((d, i) => {
           const name = nameOf(d);
           const wrong = seatErrors[d.key] ?? {};
-          const kind = d.builtin ? (state.agents[d.seat.id]?.kind ?? (d.seat.id === "qa" ? "check" : "make")) : d.seat.kind;
-          const look = (d.builtin ? state.agents[d.seat.id]?.look : d.seat.look) as Look | undefined;
+          const look = (d.known ? state.agents[d.seat.id]?.look : d.seat.look) as Look | undefined;
           const expanded = open.has(d.key);
           return (
-            <li key={d.key} className={styles.seat} data-new={!d.builtin || undefined} data-wrong={Object.keys(wrong).length > 0 || undefined}>
+            <li key={d.key} className={styles.seat} data-new={!d.known || undefined} data-wrong={Object.keys(wrong).length > 0 || undefined}>
               <div className={styles.desk}><Avatar look={look ?? "cap"} color={agentColor(d.seat.id)} state="still" /></div>
               <div className={styles.about}>
                 <p className={styles.name}>
                   <span>{i + 1}. {name}</span>
-                  <span className={styles.badge}>{kind === "check" ? "把關" : "做事"}</span>
-                  {!d.builtin && <span className={styles.badge} data-new>新同事</span>}
+                  <span className={styles.badge}>{KIND_LABELS[kindOf(d)]}</span>
+                  {!d.known && <span className={styles.badge} data-new>新同事</span>}
                 </p>
-                {!d.builtin && d.seat.duty && <p className={styles.duty}>{d.seat.duty}</p>}
+                {(d.known ? state.agents[d.seat.id]?.duty : d.seat.duty) && (
+                  <p className={styles.duty}>{d.known ? state.agents[d.seat.id]!.duty : d.seat.duty}</p>
+                )}
                 {d.seat.reason && <p className={styles.reason}>{d.seat.reason}</p>}
               </div>
               <div className={styles.buttons}>
@@ -299,22 +317,32 @@ function Review({ project, proposalId, view, onGone }: ReviewProps) {
                 <button type="button" className={`${ui.btn} ${ui.small}`} aria-expanded={expanded} aria-label={`修改 ${name}`} onClick={() => toggle(d.key)}>修改</button>
                 <button type="button" className={`${ui.btn} ${ui.small} ${ui.danger}`} aria-label={`移除 ${name}`} onClick={() => remove(d.key)}>移除</button>
               </div>
-              {expanded && <SeatFields uid={`${uid}-${d.key}`} draft={d} errors={wrong} models={state.llm?.models ?? []} onEdit={(change) => edit(d.key, change)} />}
+              {!d.known && !expanded && d.seat.prompt && (
+                // Always in sight: a model wrote it after reading the project's files.
+                <div className={styles.prompt} tabIndex={0} role="group" aria-label={`給 ${name} 的指示`}>
+                  <span>給他的指示</span>
+                  <p>{d.seat.prompt}</p>
+                </div>
+              )}
+              {expanded && <SeatFields uid={`${uid}-${d.key}`} draft={d} errors={wrong} run={kindOf(d) === "run"} models={state.llm?.models ?? []} onEdit={(change) => edit(d.key, change)} />}
             </li>
           );
         })}
       </ol>
       <div className={ui.actions}>
-        {missing.map((id) => (
+        {away.map((id) => (
           <button key={id} type="button" className={`${ui.btn} ${ui.small}`} aria-disabled={full || undefined} onClick={() => add(id)}>
-            加回 {state.agents[id]?.display_name ?? id.toUpperCase()}
+            加入 {state.agents[id]?.display_name ?? id.toUpperCase()}
           </button>
         ))}
         <button type="button" className={`${ui.btn} ${ui.small}`} aria-disabled={full || undefined} onClick={() => add(null)}>加一位新同事</button>
         <span className={ui.hint}>共 {SEATS.min}–{SEATS.max} 個座位</span>
       </div>
       {leaving.length > 0 && (
-        <p className={ui.hint}>接受後，{leaving.map((id) => state.agents[id]?.display_name ?? id).join("、")} 會離開這條線到休息區，不會被刪除。</p>
+        <p className={ui.hint}>接受後，{leaving.map((id) => state.agents[id]?.display_name ?? id).join("、")} 會離開這條線到板凳，不會被刪除。</p>
+      )}
+      {drafts.length > 0 && !drafts.some((d) => kindOf(d) === "check") && (
+        <p className={ui.hint}>這個編制沒有把關的同事，成品不會有人檢查。</p>
       )}
       <div className={ui.actions}>
         <button type="button" className={`${ui.btn} ${ui.primary}`} aria-disabled={busy || undefined} onClick={() => void decide("accept")}>接受這個編制</button>
@@ -329,32 +357,34 @@ interface SeatFieldsProps {
   uid: string;
   draft: Draft;
   errors: Record<string, string>;
+  /** An execution seat calls no model. */
+  run: boolean;
   models: Parameters<typeof llmOptions>[0];
   onEdit: (change: Partial<ProposedSeat>) => void;
 }
 
-function SeatFields({ uid, draft: { key, builtin, seat }, errors, models, onEdit }: SeatFieldsProps) {
+function SeatFields({ uid, draft: { key, known: existing, seat }, errors, run, models, onEdit }: SeatFieldsProps) {
   const bind = (field: string) => ({
     "aria-invalid": errors[field] ? (true as const) : undefined,
     "aria-describedby": errors[field] ? `${uid}-${field}` : undefined,
   });
   const problem = (field: string) => errors[field] && <p id={`${uid}-${field}`} className={ui.err}>{errors[field]}</p>;
   const known = ["display_name", "duty", "id", "kind", "look", "prompt", "llm"];
-  const model = (
+  const model = run ? <p className={ui.hint}>執行站不呼叫模型，指令在「執行環境」設定。</p> : (
     <label className={ui.field}>
       <span>模型</span>
       <select className={ui.input} value={toSelectValue(seat.llm ?? null)} onChange={(e) => onEdit({ llm: fromSelectValue(e.target.value) ?? undefined })} {...bind("llm")}>
         {llmOptions(models, { withDefault: true }).map((o) => (
-          <option key={o.value} value={o.value}>{builtin && o.value === DEFAULT_VALUE ? "維持現在的設定" : o.label}</option>
+          <option key={o.value} value={o.value}>{existing && o.value === DEFAULT_VALUE ? "維持現在的設定" : o.label}</option>
         ))}
       </select>
       {problem("llm")}
     </label>
   );
-  const others = Object.entries(errors).filter(([field]) => (builtin ? field !== "llm" : !known.includes(field)));
+  const others = Object.entries(errors).filter(([field]) => (existing ? field !== "llm" : !known.includes(field)));
   return (
     <div className={`${ui.form} ${styles.fields}`}>
-      {!builtin && (
+      {!existing && (
         <>
           <label className={ui.field}>
             <span>名字（最多 {LIMITS.displayName} 字）</span>
@@ -389,7 +419,7 @@ function SeatFields({ uid, draft: { key, builtin, seat }, errors, models, onEdit
         </>
       )}
       {model}
-      {!builtin && (
+      {!existing && (
         <label className={`${ui.field} ${ui.wide}`}>
           <span>給他的指示（prompt，最多 {LIMITS.prompt} 字）</span>
           <textarea className={ui.input} value={seat.prompt ?? ""} onChange={(e) => onEdit({ prompt: e.target.value })} {...bind("prompt")} />

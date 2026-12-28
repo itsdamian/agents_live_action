@@ -1721,14 +1721,39 @@ class FactoryRuntime:
     def is_budget_paused(self, project_id: str) -> bool:
         return self.orchestrators[project_id].is_budget_paused()
 
-    def custom_agent_ids(self, project_id: str) -> set[str]:
-        return {r.id for r in self._rosters.get(project_id, []) if not r.builtin}
+    def custom_agents(self, project_id: str) -> dict[str, dict]:
+        return {r.id: {"kind": r.kind, "display_name": r.display_name, "duty": r.duty}
+                for r in self._rosters.get(project_id, []) if not r.builtin}
+
+    def default_seats(self, project_id: str) -> list[str]:
+        return self._base_seats(self.orchestrators[project_id])
+
+    @staticmethod
+    def _staffing_records(seats: list[dict]) -> list[AgentRecord]:
+        """The new agents of a proposal; a seat with only an id is somebody who is already there."""
+
+        return [AgentRecord(s["id"], False, s["kind"], s["display_name"], s["duty"], s["look"], s["prompt"],
+                            llm=s.get("llm")) for s in seats if "kind" in s]
+
+    async def staffing_applied(self, project_id: str, seats: list[dict]) -> bool:
+        """Whether the default line and its agents are what ``seats`` asks for (now or with the next task)."""
+
+        orchestrator = await self._writable(project_id)
+        async with self._lock_for(project_id):
+            known = {r.id: r for r in self._rosters[project_id]}
+            if self._base_seats(orchestrator) != [s["id"] for s in seats] or any(s["id"] not in known for s in seats):
+                return False
+            wanted = [(s["id"], "llm", s["llm"]) for s in seats if "llm" in s]
+            wanted += [(s["id"], "system_prompt" if k == "prompt" else k, s[k]) for s in seats if "kind" in s
+                       for k in ("kind", "display_name", "duty", "look", "prompt")]
+            return all(getattr(known[i], name) == value for i, name, value in wanted)
 
     async def apply_staffing(self, project_id: str, seats: list[dict]) -> str:
-        """Add a proposal's new agents (one transaction) and seat its line on the default pipeline.
+        """Add a proposal's new agents and seat its line on the default pipeline.
 
-        ``seats`` passed ``models.staffing.validate_proposal``. Safe to repeat: when the agents and
-        the seats are already there, nothing changes. Agents that lose their seat stay on the bench.
+        ``seats`` passed ``models.staffing.validate_proposal``. The agents and the seats are written in
+        one transaction, the seats as pending ones: ``request_lineup`` then applies them, and after a
+        crash in between the next start does. Agents that lose their seat stay on the bench.
         """
 
         orchestrator = await self._writable(project_id)
@@ -1736,29 +1761,39 @@ class FactoryRuntime:
         seat_ids = [s["id"] for s in seats]
         async with self._lock_for(project_id):
             before = self._rosters[project_id]
-            known = {r.id: r for r in before}
-            new = [AgentRecord(s["id"], False, s["kind"], s["display_name"], s["duty"], s["look"], s["prompt"],
-                               llm=s.get("llm")) for s in seats if "kind" in s]
-            taken = [r.id for r in new if r.id in known]
-            if taken and len(taken) == len(new) and self._base_seats(orchestrator, line) == seat_ids:
-                return "now"
+            seats_before = self._base_seats(orchestrator, line)
+            new = self._staffing_records(seats)
+            taken = {r.id for r in new} & {r.id for r in before}
             if taken:
                 raise LineupRequestError(409, "有 agent 的 id 已經有人用了", [
                     {"field": f"seats[{seat_ids.index(i)}].id", "message": f"已經有「{i}」這個 agent 了，請換一個 id"}
-                    for i in taken])
+                    for i in sorted(taken)])
             llms = {s["id"]: s["llm"] for s in seats if "kind" not in s and "llm" in s}
             after = [replace(r, llm=llms.get(r.id, r.llm)) for r in before] + new
+            known = {r.id: r for r in after}
+            gone = [i for i in seat_ids if i not in known]  # deleted while the proposal waited
+            errors = [{"field": f"seats[{seat_ids.index(i)}].id", "message": f"已經沒有「{i}」這個 agent 了"}
+                      for i in gone] or self._leaving_errors(project_id, seat_ids) or lineup_errors(
+                          Lineup(line, tuple(self._seat_of(known[i]) for i in seat_ids)))
+            if errors:
+                raise LineupRequestError(422, "座位安排不合格", errors)
             pipelines = await self.lineup_repo.list_pipelines(project_id)
-            await self.lineup_repo.replace_all(project_id, after, pipelines)
+            await self.lineup_repo.replace_all(
+                project_id, after, [replace(p, pending_seats=tuple(seat_ids)) if p.id == line else p for p in pipelines])
             try:
                 await self._refresh_roster(project_id)
-                errors = self._seat_errors(project_id, seat_ids)
-                if errors:
-                    raise LineupRequestError(422, "座位安排不合格", errors)
-                return await self._request_lineup(project_id, orchestrator, seat_ids, line)
+                effective = await self._request_lineup(project_id, orchestrator, seat_ids, line)
+                for lineup in orchestrator.lines if llms else ():
+                    # The other lines run on their own copies of the agents, built with the old model.
+                    if (other := lineup.pipeline_id) != line and await self._request_lineup(
+                            project_id, orchestrator, self._base_seats(orchestrator, other), other) == "next_task":
+                        effective = "next_task"
+                return effective
             except BaseException:
                 await self.lineup_repo.replace_all(project_id, before, pipelines)
                 await self._refresh_roster(project_id)
+                if self._base_seats(orchestrator, line) != seats_before:  # the line in memory had moved on
+                    await self._request_lineup(project_id, orchestrator, seats_before, line)
                 raise
 
     # -- AgentView / PipelineView (plan §6.3, §7.1a) -------------------------------------------------

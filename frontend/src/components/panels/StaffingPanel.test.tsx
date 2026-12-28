@@ -22,7 +22,7 @@ function mount(over: Record<string, unknown> = {}, env = {}) {
     openStaffing: vi.fn().mockResolvedValue({ proposal_id: "s1" }),
     startStaffing: vi.fn().mockResolvedValue({ proposal_id: "s1" }),
     staffing: vi.fn().mockResolvedValue(view()),
-    decideStaffing: vi.fn().mockResolvedValue({ ...view({ status: "applied" }), effective: "now" }),
+    decideStaffing: vi.fn().mockResolvedValue({ ...view({ status: "applied" }), effective: "now", decision_used: true }),
     ...over,
   });
   renderWith(<PanelsProvider initial={{ kind: "staffing" }}><Host /></PanelsProvider>, ready(), { api, projectId: "demo", ...env });
@@ -45,7 +45,7 @@ describe("StaffingPanel (F15)", () => {
     expect(list[1]).toHaveTextContent("2. 設計師做事新同事定畫面有前端畫面。");
     expect(list[1]).toHaveAttribute("data-new");
     expect(list[0]).not.toHaveAttribute("data-new");
-    expect(screen.getByRole("heading", { name: "建議 4 個座位" })).toHaveFocus();
+    expect(screen.getByRole("heading", { name: "建議的編制（4 個座位）" })).toHaveFocus();
     expect(api.startStaffing).toHaveBeenCalledTimes(1);
   });
 
@@ -63,7 +63,7 @@ describe("StaffingPanel (F15)", () => {
     await click("加一位新同事");
     expect(screen.getByLabelText(/^名字/)).toHaveFocus();
     await userEvent.type(screen.getByLabelText(/^名字/), "審稿");
-    await click("加回 QA");
+    await click("加入 QA");
     await click("接受這個編制");
     expect(await screen.findByText("closed")).toBeInTheDocument();
     expect(screen.getByText("新編制已經上工。")).toBeInTheDocument();
@@ -100,6 +100,23 @@ describe("StaffingPanel (F15)", () => {
     expect(api.decideStaffing).toHaveBeenCalledWith("demo", "s1", { action: "reject" });
   });
 
+  it("says what really happened when an earlier accept had taken effect", async () => {
+    mount({ decideStaffing: vi.fn().mockResolvedValue({ ...view({ status: "applied" }), effective: "now", decision_used: false }) });
+    await cards();
+    await click("退回");
+    expect(await screen.findByText(/先前的接受已經生效/)).toBeInTheDocument();
+    expect(screen.queryByText(/編制沒有改變/)).not.toBeInTheDocument();
+  });
+
+  it("shows a new colleague's instructions without opening the form, and warns when nobody checks", async () => {
+    mount();
+    await cards();
+    expect(screen.getByRole("group", { name: "給 設計師 的指示" })).toHaveTextContent("你是設計師。");
+    expect(screen.queryByText(/沒有把關的同事/)).not.toBeInTheDocument();
+    await click("移除 QA");
+    expect(screen.getByText(/沒有把關的同事/)).toBeInTheDocument();
+  });
+
   it("marks a fallback and stops at six seats", async () => {
     mount({ staffing: vi.fn().mockResolvedValue(view({ fallback: true })) });
     await cards();
@@ -116,7 +133,9 @@ describe("StaffingPanel (F15)", () => {
     });
     await cards();
     await click("接受這個編制");
-    expect(await screen.findByText("這份提案已經套用了。")).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("這份提案已經在別的地方被接受並套用了，你在這裡的修改沒有用上。");
+    expect(alert).toHaveFocus();
     expect(screen.getByRole("button", { name: "再評估一次" })).toBeInTheDocument();
   });
 

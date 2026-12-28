@@ -26,16 +26,20 @@ def scan(**signals):
 
 
 def test_a_good_proposal_round_trips():
-    found, errors = validate_proposal(proposal(), {"other"})
+    found, errors = validate_proposal(proposal(), {"other": "make"})
     assert errors == [] and [a.id for a in found.new_agents()] == ["designer"]
-    assert validate_proposal(found.to_dict(), set())[0] == found
+    assert validate_proposal(found.to_dict(), {})[0] == found
 
 
 @pytest.mark.parametrize(("data", "field"), [
     ([], ""), ({}, "seats"), (proposal(extra=1), "extra"), (proposal(seats="pm"), "seats"),
     (proposal({"id": "swe"}), "seats"),
     (proposal(*[{"id": "swe"}] + [{**DESIGNER, "id": f"d{i}"} for i in range(6)]), "seats"),
-    (proposal({"id": "swe"}, {"id": "swe"}), "seats"),
+    (proposal({"id": "swe"}, {"id": "swe"}), "seats[1].id"),
+    (proposal({"id": "critic"}, {"id": "swe"}), "seats"),
+    (proposal({"id": "runner"}, {"id": "swe"}), "seats"),
+    (proposal({"id": "swe", "reason": "a\x00"}, DESIGNER), ""),
+    (proposal({"id": "swe"}, {**DESIGNER, "prompt": "\ud800"}), ""),
     (proposal({"id": "qa"}, {"id": "swe"}), "seats"),
     (proposal({"id": "swe"}, {"id": "ghost"}), "seats[1].display_name"),
     (proposal({"id": "swe"}, {**DESIGNER, "id": "taken"}), "seats[1].id"),
@@ -51,20 +55,20 @@ def test_a_good_proposal_round_trips():
     (proposal(summary="字" * 501), "summary"),
 ])
 def test_bad_proposals(data, field):
-    found, errors = validate_proposal(data, {"taken"})
+    found, errors = validate_proposal(data, {"taken": "make", "runner": "run", "critic": "check"})
     assert found is None and field in [e["field"] for e in errors]
     assert all(e["message"] for e in errors)
 
 
 def test_a_person_may_choose_a_model_from_the_list_only():
     ok = proposal({"id": "pm", "llm": "mock"}, {**DESIGNER, "llm": "mock"})
-    assert validate_proposal(ok, set(), allow_llm=True)[1] == []
+    assert validate_proposal(ok, {}, allow_llm=True)[1] == []
     for llm in ("gpt", {"provider": "anthropic", "model": "x"}, {"provider": "mock", "api_key_env": "K"}):
-        assert validate_proposal(proposal({"id": "swe", "llm": llm}, DESIGNER), set(), allow_llm=True)[0] is None
+        assert validate_proposal(proposal({"id": "swe", "llm": llm}, DESIGNER), {}, allow_llm=True)[0] is None
 
 
 def test_the_number_of_agents_in_a_project_is_limited():
-    assert validate_proposal(proposal(), {f"a{i}" for i in range(16)})[1][0]["field"] == "seats"
+    assert validate_proposal(proposal(), {f"a{i}": "make" for i in range(16)})[1][0]["field"] == "seats"
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -81,10 +85,10 @@ def test_finding_the_json(text, expected):
 
 def test_reading_an_answer():
     good = f"```json\n{json.dumps(proposal(), ensure_ascii=False)}\n```"
-    assert parse_answer(good, set())[1] == []
+    assert parse_answer(good, {})[1] == []
     for text, message in (("沒有", "找不到"), ("```json\n{,}\n```", "不是合格的 JSON"),
                           ("```json\n" + "[" * 100_000 + "\n```", "")):
-        found, errors = parse_answer(text, set())
+        found, errors = parse_answer(text, {})
         assert found is None and message in errors[0]["message"]
 
 
@@ -100,21 +104,36 @@ def ids(data):
     ({"frontend": True, "docs": True, "terraform": True, "auth": True}, ["pm", "designer", "swe", "writer", "security", "qa"]),
 ])
 def test_the_mock_follows_the_signals_and_its_own_rules(signals, expected):
-    data = mock_proposal(scan(**signals), set())
-    assert ids(data) == expected and validate_proposal(data, set())[1] == []
-    assert mock_proposal(scan(**signals), set()) == data
+    data = mock_proposal(scan(**signals), {})
+    assert ids(data) == expected and validate_proposal(data, {})[1] == []
+    assert mock_proposal(scan(**signals), {}) == data
 
 
 def test_the_mock_proposal_word_for_word():
-    data = mock_proposal(scan(auth=True, docker=True), {"security", "security-2"})
-    assert data["summary"] == "看到容器設定、登入驗證，建議 4 個座位。"
+    data = mock_proposal(scan(auth=True, docker=True), {"security": "make", "security-2": "make"})
+    assert data["summary"] == "看到容器設定、登入驗證，在預設編制之外安排了專門的同事。"
     assert data["seats"][0] == {"id": "pm", "reason": "把需求拆成規格"}
     assert data["seats"][2] == {
         "id": "security-3", "display_name": "資安", "duty": "檢查安全問題", "kind": "check", "look": "visor",
         "prompt": "你是資安審查員。檢查程式碼與設定：權限、輸入驗證、機密外洩、相依套件與容器設定。只有會造成實際風險的問題才判定不通過，並說明怎麼修。",
         "reason": "專案有容器設定、登入驗證，出貨前要檢查安全。"}
-    assert mock_proposal(scan(), set())["summary"] == "沒有特別的線索，建議沿用預設編制。"
+    assert mock_proposal(scan(), {})["summary"] == "沒有特別的線索，建議沿用預設編制。"
 
 
 def test_the_default_proposal_is_valid():
-    assert validate_proposal(default_proposal(), set())[1] == []
+    assert validate_proposal(default_proposal(), {})[1] == []
+
+
+def test_an_agent_the_project_has_is_seated_by_its_id():
+    existing = {"designer": "make", "runner": "run"}
+    found, errors = validate_proposal(proposal({"id": "designer", "reason": "r"}, {"id": "swe"}, {"id": "runner"}), existing)
+    assert errors == [] and found.new_agents() == []
+    data = mock_proposal(scan(frontend=True), existing)
+    assert data["seats"][1] == {"id": "designer", "reason": "專案有前端畫面，先定好版面和流程再寫程式。"}
+    assert validate_proposal(data, existing)[1] == []
+    with_llm = proposal({"id": "swe"}, {"id": "runner", "llm": "mock"})
+    assert validate_proposal(with_llm, existing, allow_llm=True)[1][0]["field"] == "seats[1].llm"
+
+
+def test_a_written_out_escape_is_only_text():
+    assert validate_proposal(proposal({"id": "swe", "reason": "\\u0000"}, DESIGNER), {})[1] == []

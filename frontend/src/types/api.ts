@@ -106,6 +106,8 @@ export interface StaffingView {
   errors: FieldError[];
   fallback: boolean;
 }
+/** `decision_used` is false when an earlier decision had already taken effect. */
+export type StaffingResult = StaffingView & { effective: Effective | null; decision_used: boolean };
 export type StaffingDecision = { action: "reject" } | { action: "accept"; proposal?: StaffingProposal };
 
 /** `GET /api/health`; `force_mock` is added by backend Task 3b. */

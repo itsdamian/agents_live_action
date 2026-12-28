@@ -9,7 +9,6 @@ import type {
   ApiErrorBody,
   ApproveResponse,
   DeleteAgentResponse,
-  Effective,
   AgentExecutionPutResponse,
   AgentExecutionSettings,
   AgentExecutionView,
@@ -40,6 +39,7 @@ import type {
   RejectResponse,
   RerunResponse,
   StaffingDecision,
+  StaffingResult,
   StaffingView,
   StartResponse,
   SettingsResponse,
@@ -153,7 +153,7 @@ export function createApi(fetchImpl?: ApiFetch) {
     startStaffing: (project: string) => send<{ proposal_id: string }>("POST", `${p(project)}/staffing`),
     staffing: (project: string, id: string) => get<StaffingView>(`${p(project)}/staffing/${enc(id)}`),
     decideStaffing: (project: string, id: string, decision: StaffingDecision) =>
-      send<StaffingView & { effective: Effective | null }>("POST", `${p(project)}/staffing/${enc(id)}/decision`, decision),
+      send<StaffingResult>("POST", `${p(project)}/staffing/${enc(id)}/decision`, decision),
 
     tasks: (project: string) => get<TasksResponse>(`${p(project)}/tasks`),
     createTask: (project: string, req: NewTaskRequest) => send<NewTaskResponse>("POST", `${p(project)}/tasks`, req),

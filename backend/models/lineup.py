@@ -175,6 +175,8 @@ def validate_agent_fields(
             errors.append(_error("prompt", "執行站（run）不呼叫 LLM，不需要 prompt"))
     else:
         errors += _text_errors("prompt", "prompt ", prompt, PROMPT_MAX)
+        if isinstance(prompt, str) and "\x00" in prompt:
+            errors.append(_error("prompt", "prompt 含有無法儲存的字元"))
     if kind not in KINDS:
         errors.append(_error("kind", KIND_HINT))
     if look not in LOOKS:

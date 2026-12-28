@@ -6,7 +6,8 @@
 * ``GET /api/projects/{p}/staffing/{id}`` -- ``{"proposal_id", "status", "phase", "proposal", "errors",
   "fallback"}``.
 * ``POST /api/projects/{p}/staffing/{id}/decision`` -- ``{"action": "accept" | "reject", "proposal"?}``:
-  200 with the new state and ``effective``; 422 with ``errors`` when the changed proposal is not
+  200 with the new state, ``effective`` and ``decision_used`` (false: an earlier decision had already
+  taken effect); 422 with ``errors`` when the changed proposal is not
   acceptable (it goes on waiting); 409 when it is not waiting or is being decided right now.
 
 Needs ``PIPELINE_ENGINE=langgraph`` and ``TASK_STORE=db`` (409 otherwise), like every roster change.
@@ -23,14 +24,14 @@ router = APIRouter(prefix="/api/projects/{project_id}/staffing", tags=["staffing
 
 
 async def _staffing(request: Request, project_id: str, call):
-    from core.staffing_service import StaffingRefused  # loads langgraph: only when it is really used
-
     runtime, missing = await _runtime_for(request, project_id)
     if missing is not None:
         return missing
     service, error = await _guarded(lambda: runtime.staffing_service(project_id))
     if error is not None:
         return error
+    from core.staffing_service import StaffingRefused  # loads langgraph; the legacy engine was refused above
+
     try:
         result, error = await _guarded(lambda: call(runtime, service))
     except StaffingRefused as exc:

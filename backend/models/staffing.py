@@ -1,7 +1,7 @@
 """The staffing proposal: which agents should work on a project, and why (plan section 8, D19; Task 38).
 
-One list of seats in working order. A built-in seat has only its id; a new agent brings its fields
-along. An LLM writes such a proposal as JSON and a person may edit it; both go through
+One list of seats in working order. A built-in seat, or an agent the project already has, is named by
+its id only; a new agent brings its fields along. An LLM writes such a proposal as JSON and a person may edit it; both go through
 :func:`validate_proposal`. The model can not choose a provider or a model: ``llm`` is accepted only
 from a person (``allow_llm``), and the usual whitelist applies.
 """
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection
+from collections.abc import Mapping
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -22,6 +22,7 @@ from models.lineup import (
     validate_agent_id,
     validate_lineup,
     validate_llm_choice,
+    validate_llm_for_kind,
 )
 
 MIN_SEATS = 2
@@ -38,7 +39,7 @@ class ProposedSeat(BaseModel):
 
     id: str
     reason: str = ""
-    # A new agent only; a built-in seat leaves them out.
+    # A new agent only; a built-in seat and an agent the project has leave them out.
     display_name: str | None = None
     duty: str | None = None
     kind: str | None = None
@@ -47,8 +48,8 @@ class ProposedSeat(BaseModel):
     llm: str | dict | None = None  # only from a person
 
     @property
-    def builtin(self) -> bool:
-        return self.id in _BUILTIN
+    def new(self) -> bool:
+        return self.id not in _BUILTIN and any(getattr(self, name) is not None for name in _AGENT_FIELDS)
 
 
 class StaffingProposal(BaseModel):
@@ -58,7 +59,7 @@ class StaffingProposal(BaseModel):
     seats: list[ProposedSeat]
 
     def new_agents(self) -> list[ProposedSeat]:
-        return [seat for seat in self.seats if not seat.builtin]
+        return [seat for seat in self.seats if seat.new]
 
     def to_dict(self) -> dict:
         return self.model_dump(exclude_none=True)
@@ -88,7 +89,7 @@ def _error(field: str, message: str) -> dict:
     return {"field": field, "message": message}
 
 
-def parse_answer(text: str, existing_ids: Collection[str]) -> tuple[StaffingProposal | None, list[dict]]:
+def parse_answer(text: str, existing: Mapping[str, str]) -> tuple[StaffingProposal | None, list[dict]]:
     """An LLM's answer as a proposal, or what is wrong with it (sent back to the LLM)."""
 
     block = extract_json_block(text)
@@ -98,17 +99,20 @@ def parse_answer(text: str, existing_ids: Collection[str]) -> tuple[StaffingProp
         data = json.loads(block)
     except (ValueError, RecursionError) as exc:
         return None, [_error("", f"不是合格的 JSON：{exc}")]
-    return validate_proposal(data, existing_ids)
+    return validate_proposal(data, existing)
 
 
 def validate_proposal(
-    data: object, existing_ids: Collection[str], *, allow_llm: bool = False
+    data: object, existing: Mapping[str, str], *, allow_llm: bool = False
 ) -> tuple[StaffingProposal | None, list[dict]]:
     """``(proposal, [])`` or ``(None, errors)``; errors look like ``{"field": "seats[1].duty", "message"}``.
 
-    ``existing_ids`` are the project's custom agents: a proposal only adds agents, it never changes one.
+    ``existing`` maps the project's custom agents to their kinds. A proposal may seat them (by id
+    alone) and add agents; it never changes what one is.
     """
 
+    if not storable(data):
+        return None, [_error("", "內容含有無法儲存的字元")]
     try:
         proposal = StaffingProposal.model_validate(data)
     except (ValidationError, RecursionError) as exc:
@@ -119,11 +123,13 @@ def validate_proposal(
     errors: list[dict] = []
     if len(proposal.summary) > SUMMARY_MAX:
         errors.append(_error("summary", f"摘要最多 {SUMMARY_MAX} 個字"))
-    if not MIN_SEATS <= len(proposal.seats) <= MAX_PROPOSED_SEATS:
+    right_size = MIN_SEATS <= len(proposal.seats) <= MAX_PROPOSED_SEATS
+    if not right_size:
         errors.append(_error("seats", f"提案要有 {MIN_SEATS}–{MAX_PROPOSED_SEATS} 個座位"))
-    if len(existing_ids) + len(proposal.new_agents()) > MAX_CUSTOM_AGENTS:
+    if len(existing) + len(proposal.new_agents()) > MAX_CUSTOM_AGENTS:
         errors.append(_error("seats", f"一個專案最多 {MAX_CUSTOM_AGENTS} 個自訂 agent"))
-    roster: dict[str, object] = dict(_BUILTIN)
+    roster: dict[str, object] = {**_BUILTIN, **existing}
+    seen: set[str] = set()
     for i, seat in enumerate(proposal.seats):
         at = f"seats[{i}]"
         if len(seat.reason) > REASON_MAX:
@@ -132,12 +138,19 @@ def validate_proposal(
             errors.append(_error(f"{at}.llm", "不能指定模型"))
         elif seat.llm is not None:
             errors += [_error(f"{at}.llm", e["message"]) for e in validate_llm_choice(seat.llm)]
-        if seat.builtin:
+        if seat.id in seen:
+            errors.append(_error(f"{at}.id", f"「{seat.id}」已經坐在前面了，同一個 id 不能用兩次"))
+            continue
+        seen.add(seat.id)
+        if seat.id in existing and not seat.new:
+            errors += [_error(f"{at}.llm", e["message"]) for e in validate_llm_for_kind(existing[seat.id], seat.llm)]
+            continue
+        if seat.id in _BUILTIN:
             errors += [_error(f"{at}.{name}", "內建座位的這個欄位不能改")
                        for name in _AGENT_FIELDS if getattr(seat, name) is not None]
             continue
         own = validate_agent_id(seat.id)
-        if seat.id in existing_ids:
+        if seat.id in existing:
             own.append(_error("id", f"已經有「{seat.id}」這個 agent 了，請換一個 id"))
         own += validate_agent_fields(display_name=seat.display_name, duty=seat.duty, prompt=seat.prompt,
                                      kind=seat.kind, look=seat.look)
@@ -145,8 +158,26 @@ def validate_proposal(
             own.append(_error("kind", "提案的 agent 只能是 make 或 check"))
         errors += [_error(f"{at}.{e['field']}", e["message"]) for e in own]
         roster[seat.id] = Seat(seat.id, seat.kind or "make", False, "", "", "")
-    errors += validate_lineup([seat.id for seat in proposal.seats], roster)
+    if right_size:  # its own limits would only confuse; a repeated id is reported at its seat
+        errors += validate_lineup(list(dict.fromkeys(seat.id for seat in proposal.seats)), roster)
     return (None, _unique(errors)) if errors else (proposal, [])
+
+
+def storable(data: object) -> bool:
+    """Whether every text in JSON data can be stored: PostgreSQL takes no NUL, UTF-8 no lone surrogate."""
+
+    try:
+        text = json.dumps(data, ensure_ascii=False)
+    except RecursionError:
+        return False
+    # json.dumps writes a NUL as an escape; an escaped backslash in front of it is just text.
+    if re.search(r"(?<!\\)(?:\\\\)*\\u0000", text):
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _where(loc: tuple) -> str:
@@ -187,7 +218,7 @@ _SECURITY = {
 }
 
 
-def mock_proposal(scan: dict, existing_ids: Collection[str]) -> dict:
+def mock_proposal(scan: dict, existing: Mapping[str, str]) -> dict:
     """The proposal of the Mock mode: fixed rules on what the scan found."""
 
     signals = scan["signals"]
@@ -205,11 +236,14 @@ def mock_proposal(scan: dict, existing_ids: Collection[str]) -> dict:
         found += risky
         seats.append({**_SECURITY, "reason": f"專案有{'、'.join(risky)}，出貨前要檢查安全。"})
     seats.append(base["qa"])
-    for seat in seats:
+    for i, seat in enumerate(seats):
         if seat["id"] in _BUILTIN:
             continue
+        if existing.get(seat["id"]) == seat["kind"]:  # hired before, perhaps changed by a person since
+            seats[i] = {"id": seat["id"], "reason": seat["reason"]}
+            continue
         name, n = seat["id"], 2
-        while seat["id"] in existing_ids:
+        while seat["id"] in existing:
             seat["id"], n = f"{name}-{n}", n + 1
-    summary = f"看到{'、'.join(found)}，建議 {len(seats)} 個座位。" if found else "沒有特別的線索，建議沿用預設編制。"
+    summary = f"看到{'、'.join(found)}，在預設編制之外安排了專門的同事。" if found else "沒有特別的線索，建議沿用預設編制。"
     return {"summary": summary, "seats": seats}

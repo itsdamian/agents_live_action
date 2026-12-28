@@ -17,6 +17,7 @@ from datetime import datetime
 
 from core.staffing_graph import StaffingGraph, StaffingOps
 from core.stores import ProposalRecord, ProposalRepository
+from models.staffing import storable
 
 logger = logging.getLogger(__name__)
 
@@ -95,33 +96,38 @@ class StaffingService:
         if (not isinstance(body, dict) or set(body) - {"action", "proposal"}
                 or body.get("action") not in ("accept", "reject")):
             raise StaffingRefused(422, "action 只能是 accept 或 reject。")
-        lock = self._locks.setdefault(proposal_id, asyncio.Lock())
+        if not storable(body):
+            raise StaffingRefused(422, "修改後的提案不合格。",
+                                  errors=[{"field": "", "message": "內容含有無法儲存的字元"}])
+        record = await self._find(project_id, proposal_id)
+        if record is None:
+            raise StaffingRefused(404, "找不到這份提案。")
+        lock = self._locks.setdefault(record.id, asyncio.Lock())  # the id as stored, however it was written
         if lock.locked():
             raise StaffingRefused(409, "這份提案正在處理中。")
+        decision = {"action": body["action"], "proposal": body.get("proposal")}
+        # Shielded, with the lock inside: a client that hangs up neither stops an accepted proposal
+        # half way nor lets a second decision in while the first one is at work.
+        return await asyncio.shield(asyncio.ensure_future(self._decide(project_id, record.id, decision, lock)))
+
+    async def _decide(self, project_id: str, proposal_id: str, decision: dict, lock: asyncio.Lock) -> dict:
         async with lock:
-            record = await self._current(await self._find(project_id, proposal_id))
-            if record is None:
-                raise StaffingRefused(404, "找不到這份提案。")
+            record = await self._current(await self._repo.get(proposal_id))
             if record.status != "awaiting_review":
                 raise StaffingRefused(409, "這份提案現在不能決定。")
-            decision = {"action": body["action"], "proposal": body.get("proposal")}
-            # Shielded: a client that hangs up must not stop an accepted proposal half way.
-            return await asyncio.shield(asyncio.ensure_future(self._decide(project_id, record, decision)))
-
-    async def _decide(self, project_id: str, record: ProposalRecord, decision: dict) -> dict:
-        outcome = await self._graph.decide(project_id, record.id, decision)
-        if outcome is None:  # e.g. the checkpointer was in memory and the process is a new one
-            await self._fail(project_id, record.id, "找不到這份提案的進度，請再評估一次。")
-            raise StaffingRefused(409, "找不到這份提案的進度，請再評估一次。")
-        if outcome["status"] == "awaiting_review":
-            # The row keeps the proposal as it was; what is wrong with the change goes back to the person.
-            raise StaffingRefused(422, "修改後的提案不合格。", errors=outcome["errors"])
-        await self._store(record.id, outcome, decided_at=self._clock())
-        if outcome["status"] == "applied":
-            await self._publish(project_id, EVENT_STAFFING_APPLIED, record.id, effective=outcome["effective"])
-        await self._forget(project_id, record.id)
-        after = await self._repo.get(record.id)
-        return {**self._view(after), "effective": outcome["effective"]}
+            outcome = await self._graph.decide(project_id, record.id, decision)
+            if outcome is None:  # e.g. the checkpointer was in memory and the process is a new one
+                await self._fail(project_id, record.id, "找不到這份提案的進度，請再評估一次。")
+                raise StaffingRefused(409, "找不到這份提案的進度，請再評估一次。")
+            if outcome["status"] == "awaiting_review":
+                # The row keeps the proposal as it was; what is wrong with the change goes back to the person.
+                raise StaffingRefused(422, "修改後的提案不合格。", errors=outcome["errors"])
+            await self._store(record.id, outcome, decided_at=self._clock())
+            if outcome["status"] == "applied":
+                await self._publish(project_id, EVENT_STAFFING_APPLIED, record.id, effective=outcome["effective"])
+            await self._forget(project_id, record.id)
+            after = await self._repo.get(record.id)
+            return {**self._view(after), "effective": outcome["effective"], "decision_used": outcome["decision_used"]}
 
     # -- the job --
 
@@ -167,6 +173,11 @@ class StaffingService:
         """The record, after closing one that an earlier process was still working on."""
 
         if record is None or record.status != "running" or record.id in self._phases:
+            return record
+        # The job may have finished since the row was read. It writes the row before it lets go of its
+        # phase, so a row that still says running now has nobody working on it.
+        record = await self._repo.get(record.id)
+        if record.status != "running":
             return record
         await self._fail(record.project_id, record.id, _INTERRUPTED)
         return await self._repo.get(record.id)

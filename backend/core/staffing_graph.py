@@ -16,9 +16,10 @@ through :class:`StaffingOps`. Text from the project is untrusted: it only ever r
 from __future__ import annotations
 
 import json
+import logging
 import operator
 import re
-from collections.abc import Collection
+from collections.abc import Mapping
 from typing import Annotated, Protocol, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -35,6 +36,8 @@ from models.staffing import (
     parse_answer,
     validate_proposal,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
 SUMMARY_CHARS = 1_500
@@ -59,10 +62,17 @@ class StaffingOps(Protocol):
     async def ask(self, project_id: str, proposal_id: str, system: str, prompt: str) -> str:
         """One call of the project's LLM, its usage recorded. Raises when there is no answer."""
 
-    def custom_agent_ids(self, project_id: str) -> Collection[str]: ...
+    def custom_agents(self, project_id: str) -> Mapping[str, dict]:
+        """``{id: {"kind", "display_name", "duty"}}`` of the agents the project already has."""
+
+    def seats(self, project_id: str) -> list[str]:
+        """The line a proposal replaces, as it is now."""
+
+    async def is_applied(self, project_id: str, proposal: dict) -> bool:
+        """Whether the project's line and agents are already the proposal's."""
 
     async def apply(self, project_id: str, proposal: dict) -> str:
-        """Add the agents and seat them; ``"now"`` or ``"next_task"``. Doing it twice is harmless."""
+        """Add the agents and seat them, all or nothing; ``"now"`` or ``"next_task"``."""
 
     async def progress(self, project_id: str, proposal_id: str, phase: str) -> None: ...
 
@@ -81,6 +91,7 @@ class StaffingState(TypedDict, total=False):
     proposal: dict
     fallback: bool
     decision: dict
+    candidate: dict  # the accepted proposal with the person's changes, until it is applied
     status: str  # set at the end: applied | rejected
     effective: str
 
@@ -110,10 +121,11 @@ _UNTRUSTED_NOTE = (
 SUMMARY_SYSTEM = f"你替一個軟體專案的文件做摘要，給規劃團隊編制的人看。{_UNTRUSTED_NOTE}"
 PROPOSE_SYSTEM = f"""你替一個軟體專案規劃 AI agent 的編制：一條生產線，任務依序經過每個座位。{_UNTRUSTED_NOTE}
 
-內建座位（只寫 id 和 reason，其他欄位不能改）：
+已經有的同事（只寫 id 和 reason，其他欄位不能改）：
 - pm：把需求拆成規格
 - swe：照規格寫程式
 - qa：測試並決定過不過
+- 使用者訊息裡列出的「專案已經有的 agent」。職責合適就沿用，不要另外新增一個做同樣事情的。
 
 規則：
 - 共 {MIN_SEATS}–{MAX_PROPOSED_SEATS} 個座位，順序就是工作順序；沒有明確好處就不要多加。
@@ -134,14 +146,17 @@ PROPOSE_SYSTEM = f"""你替一個軟體專案規劃 AI agent 的編制：一條�
 ```"""
 
 
-def propose_prompt(state: StaffingState, taken: Collection[str]) -> str:
+def propose_prompt(state: StaffingState, agents: Mapping[str, dict], seats: list[str]) -> str:
     scan = state["scan"]
     facts = {k: scan[k] for k in ("files", "languages", "signals", "doc_count", "tree", "manifests")}
     parts = ["專案掃描結果：", untrusted(json.dumps(facts, ensure_ascii=False, indent=1))]
     for item in sorted(state.get("summaries", []), key=lambda s: s["order"]):
         parts += ["文件摘要：", untrusted(f"{item['path']}\n{item['text']}")]
-    if taken:
-        parts.append(f"這些 id 已經有人用了，不能再用：{'、'.join(sorted(taken))}")
+    parts.append(f"目前的座位：{'、'.join(seats)}")
+    if agents:
+        # Their names and duties may come from an earlier proposal, so from the project's text.
+        parts += ["專案已經有的 agent（新增的 agent 不能用這些 id）：",
+                  untrusted(json.dumps([{"id": i, **a} for i, a in agents.items()], ensure_ascii=False))]
     if state.get("errors"):
         # Messages may quote what the model wrote, which may quote the project.
         problems = "\n".join(f"- {e['field'] or '整體'}：{e['message']}" for e in state["errors"])
@@ -191,22 +206,32 @@ class StaffingGraph:
         return await self._advance(project_id, proposal_id, {"project_id": project_id, "proposal_id": proposal_id})
 
     async def decide(self, project_id: str, proposal_id: str, decision: dict) -> dict | None:
-        """Answer the review; ``None`` when nothing waits there (no such checkpoint)."""
+        """Answer the review; ``None`` when there is no such checkpoint.
+
+        ``decision_used`` is false when an earlier decision had already taken effect and only its
+        recording was cut off: then that result comes back and this decision changes nothing.
+        """
 
         config = self._config(project_id, proposal_id)
         snapshot = await self._graph.aget_state(config)
-        if snapshot.next and snapshot.next != ("review",):
-            # The process ended between an accepted decision and the end of ``apply``: finish that
-            # first. LangGraph 學習: 輸入 None 表示「從 checkpoint 接著跑」，不是新的一輪。
-            outcome = await self._advance(project_id, proposal_id, None)
-            if outcome["status"] != "awaiting_review":
-                return outcome
-            snapshot = await self._graph.aget_state(config)
-        if snapshot.next != ("review",):
+        if not snapshot.values:
             return None
+        if not snapshot.next:  # finished, but the row was never written
+            return {**self._outcome(snapshot), "decision_used": False}
+        if snapshot.next != ("review",):
+            # An earlier decision was cut off on its way through ``apply``.
+            candidate = snapshot.values.get("candidate")
+            if candidate and await self._ops.is_applied(project_id, candidate):
+                await self._graph.aupdate_state(config, self._applied(candidate, "now"), as_node="apply")
+                return {**self._outcome(await self._graph.aget_state(config)), "decision_used": False}
+            # Nothing was written: only the newest decision counts. LangGraph 學習: aupdate_state(...,
+            # as_node="review") 寫一個新的 checkpoint，當作 review 剛剛回傳了這個決定，所以下一站是
+            # check_edit；沒做完的 apply 就此作廢，不會被重跑。之後輸入 None 是「從 checkpoint 接著跑」。
+            await self._graph.aupdate_state(config, {"decision": decision, "errors": []}, as_node="review")
+            return {**await self._advance(project_id, proposal_id, None), "decision_used": True}
         # LangGraph 學習: Command(resume=值) 讓停在 interrupt() 的 node 從頭重跑，這次 interrupt()
         # 直接回傳這個值。可以帶任何能序列化的資料，所以「改過的提案」就這樣送進 graph。
-        return await self._advance(project_id, proposal_id, Command(resume=decision))
+        return {**await self._advance(project_id, proposal_id, Command(resume=decision)), "decision_used": True}
 
     async def forget(self, project_id: str, proposal_id: str) -> None:
         """Drop the checkpoints of a finished proposal; its result is in the database row."""
@@ -216,7 +241,10 @@ class StaffingGraph:
     async def _advance(self, project_id: str, proposal_id: str, graph_input) -> dict:
         config = self._config(project_id, proposal_id)
         await self._graph.ainvoke(graph_input, config, durability="sync")
-        snapshot = await self._graph.aget_state(config)
+        return self._outcome(await self._graph.aget_state(config))
+
+    @staticmethod
+    def _outcome(snapshot) -> dict:
         values = snapshot.values
         waiting = snapshot.next == ("review",)
         return {
@@ -261,20 +289,24 @@ class StaffingGraph:
     async def _propose(self, state: StaffingState) -> dict:
         project_id = state["project_id"]
         await self._ops.progress(project_id, state["proposal_id"], "propose")
-        taken = self._ops.custom_agent_ids(project_id)
+        agents = self._ops.custom_agents(project_id)
         attempts = state["attempts"] + 1
         if self._ops.uses_mock(project_id):
             # Through the same reading and checking as a real answer.
-            data = json.dumps(mock_proposal(state["scan"], taken), ensure_ascii=False)
+            data = json.dumps(mock_proposal(state["scan"], self._kinds(project_id)), ensure_ascii=False)
             return {"attempts": attempts, "answer": f"```json\n{data}\n```"}
         try:
-            answer = await self._ops.ask(project_id, state["proposal_id"], PROPOSE_SYSTEM, propose_prompt(state, taken))
+            prompt = propose_prompt(state, agents, self._ops.seats(project_id))
+            answer = await self._ops.ask(project_id, state["proposal_id"], PROPOSE_SYSTEM, prompt)
         except Exception:  # noqa: BLE001 - counts as a try without an answer
             answer = ""
-        return {"attempts": attempts, "answer": answer}
+        return {"attempts": attempts, "answer": answer.replace("\x00", "")}
+
+    def _kinds(self, project_id: str) -> dict[str, str]:
+        return {agent_id: a["kind"] for agent_id, a in self._ops.custom_agents(project_id).items()}
 
     async def _validate(self, state: StaffingState) -> dict:
-        proposal, errors = parse_answer(state["answer"], self._ops.custom_agent_ids(state["project_id"]))
+        proposal, errors = parse_answer(state["answer"], self._kinds(state["project_id"]))
         return {"errors": errors} if proposal is None else {"errors": [], "proposal": proposal.to_dict(), "fallback": False}
 
     @staticmethod
@@ -301,10 +333,10 @@ class StaffingGraph:
         if data is None:
             data = state["proposal"]
         # Checked again even when nothing was edited: the roster may have changed while it waited.
-        proposal, errors = validate_proposal(data, self._ops.custom_agent_ids(state["project_id"]), allow_llm=True)
+        proposal, errors = validate_proposal(data, self._kinds(state["project_id"]), allow_llm=True)
         # LangGraph 學習: 不合格就帶著 errors 走回 review，那裡的 interrupt() 會再停一次。每次進入 node 都是
         # 新的 task，所以不會誤用上一次的 resume 值。提案保持原樣，錯的修改留在畫面上由使用者改。
-        return {"errors": errors} if proposal is None else {"errors": [], "proposal": proposal.to_dict()}
+        return {"errors": errors} if proposal is None else {"errors": [], "candidate": proposal.to_dict()}
 
     @staticmethod
     def _after_check(state: StaffingState) -> str:
@@ -313,11 +345,22 @@ class StaffingGraph:
         return END if state.get("status") == "rejected" else "apply"
 
     async def _apply(self, state: StaffingState) -> dict:
+        project_id, candidate = state["project_id"], state["candidate"]
         try:
-            effective = await self._ops.apply(state["project_id"], state["proposal"])
+            effective = await self._ops.apply(project_id, candidate)
         except ApplyRefused as exc:
             return {"errors": exc.errors}
-        return {"status": "applied", "effective": effective, "errors": []}
+        except Exception:
+            # Back to the review instead of failing the node, so the person can reject it or try again.
+            logger.exception("Applying staffing proposal %s of project %s failed", state["proposal_id"], project_id)
+            if not await self._ops.is_applied(project_id, candidate):
+                return {"errors": [{"field": "", "message": "套用失敗，詳情請看後端日誌。可以再試一次，或退回。"}]}
+            effective = "now"
+        return self._applied(candidate, effective)
+
+    @staticmethod
+    def _applied(candidate: dict, effective: str) -> dict:
+        return {"status": "applied", "effective": effective, "errors": [], "proposal": candidate}
 
     @staticmethod
     def _after_apply(state: StaffingState) -> str:

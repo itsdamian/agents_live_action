@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -158,12 +162,14 @@ def test_the_mock_proposes_waits_and_applies(world):
 
 
 @langgraph_only
-def test_a_second_proposal_takes_free_ids(world):
+def test_a_second_proposal_keeps_the_colleagues_it_has(world):
     with world.client() as client:
-        pid, _ = begin(client)
-        client.post(f"{URL}/{pid}/decision", json={"action": "accept"})
-        _, body = begin(client)
-        assert ids(body) == ["pm", "designer-2", "swe", "qa"]
+        for _ in range(2):
+            pid, body = begin(client)
+            assert ids(body) == ["pm", "designer", "swe", "qa"]
+            assert client.post(f"{URL}/{pid}/decision", json={"action": "accept"}).status_code == 200
+        assert body["proposal"]["seats"][1] == {"id": "designer", "reason": body["proposal"]["seats"][1]["reason"]}
+        assert roster(client) == ["pm", "swe", "qa", "designer"]
 
 
 @langgraph_only
@@ -183,7 +189,7 @@ def test_a_bad_edit_goes_on_waiting_and_a_good_one_is_applied(world):
         for _ in range(2):  # interrupted again each time
             bad = client.post(url, json={"action": "accept", "proposal": {"seats": [{"id": "qa"}, {"id": "swe", "llm": "gpt"}]}})
             assert bad.status_code == 422
-            assert {e["field"] for e in bad.json()["errors"]} == {"seats", "seats[1].llm"}
+            assert {"seats", "seats[1].llm"} <= {e["field"] for e in bad.json()["errors"]}
             assert client.get(f"{URL}/{pid}").json() == before
         edited = {"seats": [{"id": "swe", "llm": "mock"}, {**DESIGNER, "display_name": "美術", "llm": "mock"}]}
         assert client.post(url, json={"action": "accept", "proposal": edited}).status_code == 200
@@ -280,25 +286,168 @@ def test_a_waiting_proposal_survives_a_restart_a_running_one_does_not(world):
         assert body["status"] == "failed" and "重新啟動" in body["errors"][0]["message"]
 
 
+def cut_off(world, monkeypatch, client, proposal_id, *, wrote, body=None):
+    """The process ends inside ``apply``: before anything is written, or after it."""
+
+    original = FactoryRuntime.apply_staffing
+
+    async def apply(self, *args):
+        if wrote:
+            await original(self, *args)
+        raise RuntimeError("the process ends here")
+
+    async def unknown(self, *args):
+        raise RuntimeError("the process ends here")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FactoryRuntime, "apply_staffing", apply)
+        patch.setattr(FactoryRuntime, "staffing_applied", unknown)
+        with pytest.raises(RuntimeError):
+            client.post(f"{URL}/{proposal_id}/decision", json=body or {"action": "accept"})
+
+
 @langgraph_only
-def test_a_restart_between_applying_and_recording_it(world, monkeypatch):
-    """The agents are there, the row still says waiting: deciding again finishes it without a conflict."""
+@pytest.mark.parametrize("restart", [False, True])
+def test_after_a_cut_off_accept_the_newest_decision_counts(world, monkeypatch, restart):
+    def again(client, body, status, seated):
+        answer = client.post(f"{URL}/{pid}/decision", json=body).json()
+        assert (answer["status"], answer["decision_used"]) == (status, True)
+        assert seats(client) == seated and roster(client) == ["pm", "swe", "qa"]
+
+    for body, status, seated in (({"action": "reject"}, "rejected", ["pm", "swe", "qa"]),
+                                 ({"action": "accept", "proposal": {"seats": [{"id": "swe"}, {"id": "qa"}]}}, "applied", ["swe", "qa"])):
+        with world.client() as client:
+            pid, _ = begin(client)
+            cut_off(world, monkeypatch, client, pid, wrote=False)
+            if not restart:
+                again(client, body, status, seated)
+        if restart:
+            with world.client() as client:
+                again(client, body, status, seated)
+
+
+@langgraph_only
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_an_accept_that_took_effect_is_recorded_whatever_comes_next(world, monkeypatch, action):
+    with world.client() as client:
+        pid, _ = begin(client)
+        cut_off(world, monkeypatch, client, pid, wrote=True)
+    with world.client() as client:
+        answer = client.post(f"{URL}/{pid}/decision", json={"action": action}).json()
+        assert (answer["status"], answer["decision_used"]) == ("applied", False)
+        assert roster(client) == ["pm", "swe", "qa", "designer"] and seats(client) == ["pm", "designer", "swe", "qa"]
+
+
+@langgraph_only
+def test_the_process_ends_right_after_the_agents_were_written(world, monkeypatch):
+    """Agents and seats are one transaction, so the next start finishes the change."""
+
+    async def gone(*args, **kw):
+        raise RuntimeError("the process ends here")
 
     with world.client() as client:
         pid, _ = begin(client)
-        original = FactoryRuntime.apply_staffing
+        original = world.lineups.replace_all
 
-        async def cut_off(self, *args):
-            await original(self, *args)
-            raise RuntimeError("the process ends here")
+        async def write_once(*args, **kw):
+            await original(*args, **kw)
+            monkeypatch.setattr(world.lineups, "replace_all", gone)  # no rollback either
 
-        monkeypatch.setattr(FactoryRuntime, "apply_staffing", cut_off)
-        with pytest.raises(RuntimeError):
-            client.post(f"{URL}/{pid}/decision", json={"action": "accept"})
-        monkeypatch.setattr(FactoryRuntime, "apply_staffing", original)
+        with monkeypatch.context() as patch:
+            patch.setattr(world.lineups, "replace_all", write_once)
+            patch.setattr(FactoryRuntime, "_request_lineup", gone)
+            patch.setattr(FactoryRuntime, "staffing_applied", gone)
+            with pytest.raises(RuntimeError):
+                client.post(f"{URL}/{pid}/decision", json={"action": "accept"})
+    monkeypatch.undo()
     with world.client() as client:
+        assert seats(client) == ["pm", "designer", "swe", "qa"]
         assert client.post(f"{URL}/{pid}/decision", json={"action": "accept"}).json()["status"] == "applied"
-        assert roster(client) == ["pm", "swe", "qa", "designer"] and seats(client) == ["pm", "designer", "swe", "qa"]
+        assert roster(client) == ["pm", "swe", "qa", "designer"]
+
+
+@langgraph_only
+def test_a_result_that_could_not_be_recorded_is_recorded_next_time(world, monkeypatch):
+    async def broken(*args, **kw):
+        raise RuntimeError("database")
+
+    with world.client() as client:
+        pid, _ = begin(client)
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError):
+            patch.setattr(world.proposals, "update", broken)
+            client.post(f"{URL}/{pid}/decision", json={"action": "accept"})
+        answer = client.post(f"{URL}/{pid}/decision", json={"action": "reject"}).json()
+        assert (answer["status"], answer["decision_used"]) == ("applied", False)
+        assert client.get(f"{URL}/{pid}").json()["status"] == "applied"
+
+
+@langgraph_only
+def test_a_failed_apply_changes_nothing_and_can_be_rejected(world, monkeypatch):
+    async def broken(*args, **kw):
+        raise RuntimeError("database")
+
+    with world.client() as client:
+        pid, before = begin(client)
+        with monkeypatch.context() as patch:
+            patch.setattr(world.lineups, "save_pipeline", broken)  # after the agents were written
+            edited = {"summary": "mine", "seats": [{"id": "swe"}, DESIGNER]}
+            refused = client.post(f"{URL}/{pid}/decision", json={"action": "accept", "proposal": edited})
+            assert refused.status_code == 422 and "套用失敗" in refused.json()["errors"][0]["message"]
+        assert seats(client) == ["pm", "swe", "qa"] and roster(client) == ["pm", "swe", "qa"]
+        assert client.get(f"{URL}/{pid}").json() == before
+        # accepting without a change means the proposal as shown, not the refused edit
+        assert client.post(f"{URL}/{pid}/decision", json={"action": "accept"}).status_code == 200
+        assert seats(client) == ["pm", "designer", "swe", "qa"]
+
+
+@langgraph_only
+@pytest.mark.parametrize("where", ["prompt", "reason"])
+def test_text_the_database_can_not_store(world, where):
+    with world.client() as client:
+        pid, _ = begin(client)
+        for text in ("a\x00b", "\ud800"):
+            edited = json.dumps({"action": "accept", "proposal": {"seats": [{"id": "swe"}, {**DESIGNER, where: text}]}})
+            assert client.post(f"{URL}/{pid}/decision", content=edited).status_code == 422
+        assert client.post(f"{URL}/{pid}/decision", json={"action": "reject"}).status_code == 200
+
+
+@langgraph_only
+def test_looking_while_the_job_finishes_does_not_fail_it(world):
+    """The row is read as running, then the job writes its result and ends before the reader goes on."""
+
+    with world.client() as client:
+        pid, body = begin(client)
+        original, stale = world.proposals.get, [True]
+
+        async def get(proposal_id):
+            found = await original(proposal_id)
+            if stale:
+                stale.pop()
+                found.status = "running"
+            return found
+
+        world.proposals.get = get
+        assert client.get(f"{URL}/{pid}").json() == body
+
+
+@langgraph_only
+def test_a_new_model_reaches_the_other_lines(world):
+    with world.client() as client:
+        client.post("/api/projects/shop/pipelines", json={"id": "fast", "name": "快線", "seats": ["swe"]})
+        pid, _ = begin(client)
+        line = world.runtime.orchestrators["shop"]._orchs["fast"]
+        old = line._agents["swe"]
+        client.post(f"{URL}/{pid}/decision", json={"action": "accept", "proposal": {
+            "seats": [{"id": "swe", "llm": "mock"}, {"id": "qa"}]}})
+        assert line._agents["swe"] is not old
+        assert line._agents["swe"] is world.runtime._line_agents["shop"]["fast"]["swe"]
+
+
+@langgraph_only
+def test_the_same_proposal_under_another_spelling_of_its_id(world, monkeypatch):
+    with world.client() as client:
+        pid, _ = begin(client)
+        assert client.post(f"{URL}/{pid.upper()}/decision", json={"action": "reject"}).json()["proposal_id"] == pid
 
 
 @langgraph_only
@@ -354,3 +503,20 @@ def test_an_error_while_scanning_fails_the_proposal_only(world, monkeypatch):
 def test_the_legacy_engine_has_no_staffing(world):
     with world.client() as client:
         assert client.post(URL).status_code == 409
+
+
+@pytest.mark.skipif(config.get_pipeline_engine() != "legacy", reason="the legacy engine")
+def test_asking_the_legacy_engine_does_not_load_langgraph(tmp_path):
+    code = """
+import sys
+from fastapi.testclient import TestClient
+from main import create_app
+import pathlib
+pathlib.Path(sys.argv[1], "p").mkdir()
+with TestClient(create_app(projects_dir=sys.argv[1])) as client:
+    assert client.get("/api/projects/p/staffing").status_code == 409
+assert "langgraph" not in sys.modules
+"""
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
+                          env={**os.environ, "PIPELINE_ENGINE": "legacy", "TASK_STORE": "file"}, cwd=Path(__file__).parent.parent)
+    assert done.returncode == 0, done.stderr

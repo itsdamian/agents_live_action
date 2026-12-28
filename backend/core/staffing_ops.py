@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from core.staffing_graph import ApplyRefused
@@ -37,8 +36,14 @@ class RuntimeStaffingOps:
                     project_id, f"staffing-{proposal_id}", client.provider, client.model,
                     client.last_usage.input_tokens, client.last_usage.output_tokens)
 
-    def custom_agent_ids(self, project_id: str) -> Collection[str]:
-        return self._runtime.custom_agent_ids(project_id)
+    def custom_agents(self, project_id: str) -> dict[str, dict]:
+        return self._runtime.custom_agents(project_id)
+
+    def seats(self, project_id: str) -> list[str]:
+        return self._runtime.default_seats(project_id)
+
+    async def is_applied(self, project_id: str, proposal: dict) -> bool:
+        return await self._runtime.staffing_applied(project_id, proposal["seats"])
 
     async def apply(self, project_id: str, proposal: dict) -> str:
         from core.runtime import LineupRequestError
