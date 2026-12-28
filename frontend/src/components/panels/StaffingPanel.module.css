@@ -1,0 +1,30 @@
+.intro, .review { display: flex; flex-direction: column; gap: var(--sp-4); }
+.lead { margin: 0; line-height: 1.6; max-width: 60ch; }
+.title { font-family: var(--font-display); font-size: var(--fs-lg, 18px); margin: 0 0 4px; }
+.title:focus, .errors:focus { outline: none; }
+.title:focus-visible, .errors:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: var(--r-md); }
+.fallback { margin: var(--sp-2) 0 0; padding: var(--sp-2) var(--sp-3); border-left: 6px solid var(--wait); background: var(--surface-2); border-radius: var(--r-md); font-size: var(--fs-sm); }
+.errors { display: flex; flex-direction: column; gap: 4px; padding: var(--sp-2) var(--sp-3); border-left: 6px solid var(--bad); background: var(--bad-soft); border-radius: var(--r-md); }
+.seats { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.seat {
+  display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md);
+}
+.seat[data-new] { border-style: dashed; border-width: 2px; border-color: var(--line-strong); }
+.seat[data-wrong] { border-color: var(--bad); }
+.desk svg { display: block; width: 100%; height: auto; }
+/* A candidate: not at work yet. */
+.seat[data-new] .desk { opacity: .5; }
+.about { min-width: 0; }
+.about p { margin: 0; overflow-wrap: anywhere; }
+.name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-family: var(--font-display); font-weight: 700; font-size: var(--fs-md); }
+.badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--floor); color: var(--ink-soft); border: 1px solid var(--line); }
+.badge[data-new] { background: var(--accent-soft); color: var(--ink); }
+.duty { font-size: var(--fs-sm); }
+.reason { font-size: var(--fs-sm); color: var(--ink-soft); line-height: 1.5; }
+.buttons { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.fields { grid-column: 1 / -1; margin: 0; padding: var(--sp-3) 0 var(--sp-2); border-top: 1px solid var(--line); }
+@media (max-width: 720px) {
+  .seat { grid-template-columns: 60px minmax(0, 1fr); }
+  .buttons { grid-column: 1 / -1; }
+}

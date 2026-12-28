@@ -79,6 +79,35 @@ export interface ImportStatusResponse {
   error?: string;
 }
 
+/** A staffing proposal (plan §8). A built-in seat has only `id`, `reason` and maybe `llm`. */
+export interface ProposedSeat {
+  id: string;
+  reason: string;
+  display_name?: string;
+  duty?: string;
+  kind?: "make" | "check";
+  look?: Look;
+  prompt?: string;
+  llm?: LlmChoice;
+}
+export interface StaffingProposal {
+  summary: string;
+  seats: ProposedSeat[];
+}
+export interface FieldError {
+  field: string;
+  message: string;
+}
+export interface StaffingView {
+  proposal_id: string;
+  status: "running" | "awaiting_review" | "applied" | "rejected" | "failed";
+  phase: string | null;
+  proposal: StaffingProposal | null;
+  errors: FieldError[];
+  fallback: boolean;
+}
+export type StaffingDecision = { action: "reject" } | { action: "accept"; proposal?: StaffingProposal };
+
 /** `GET /api/health`; `force_mock` is added by backend Task 3b. */
 export interface HealthResponse {
   status: string;

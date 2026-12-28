@@ -126,7 +126,7 @@ export function ImportPanel() {
       if (res.status === "failed") throw new ApiRequestError(0, res.error ?? "匯入失敗。");
       await env.refreshProjects();
       if (shown.current) {
-        toasts.push({ kind: "success", text: doneText(id, res.stats) });
+        toasts.push({ kind: "success", text: doneText(id, res.stats), action: { label: "評估編制", onClick: () => panels.open({ kind: "staffing" }) }, ttlMs: 15_000 });
         env.selectProject(id);
         panels.close();
       } else {

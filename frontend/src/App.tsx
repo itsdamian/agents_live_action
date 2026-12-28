@@ -9,6 +9,7 @@ import { Header } from "./components/panels/Header";
 import { NoteWall } from "./components/panels/NoteWall";
 import { PanelsProvider, usePanels } from "./components/panels/PanelsContext";
 import { Sheet } from "./components/panels/Sheet";
+import { StaffingPanel } from "./components/panels/StaffingPanel";
 import { StatsBar } from "./components/panels/StatsBar";
 import { TaskDetail } from "./components/panels/TaskDetail";
 import { TaskForm } from "./components/panels/TaskForm";
@@ -79,6 +80,12 @@ function PanelHost() {
           <ImportPanel />
         </Sheet>
       );
+    case "staffing":
+      return (
+        <Sheet key={key} title="評估編制" onClose={close}>
+          <StaffingPanel />
+        </Sheet>
+      );
     default:
       return null;
   }
@@ -111,6 +118,9 @@ function AppBody() {
         </button>
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "import"} onClick={() => panels.toggle({ kind: "import" })}>
           匯入專案
+        </button>
+        <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "staffing"} onClick={() => panels.toggle({ kind: "staffing" })}>
+          評估編制
         </button>
         <DevOpsButton />
       </div>

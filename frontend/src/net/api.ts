@@ -9,6 +9,7 @@ import type {
   ApiErrorBody,
   ApproveResponse,
   DeleteAgentResponse,
+  Effective,
   AgentExecutionPutResponse,
   AgentExecutionSettings,
   AgentExecutionView,
@@ -38,6 +39,8 @@ import type {
   PutSettingsResponse,
   RejectResponse,
   RerunResponse,
+  StaffingDecision,
+  StaffingView,
   StartResponse,
   SettingsResponse,
   TaskDetailResponse,
@@ -144,6 +147,13 @@ export function createApi(fetchImpl?: ApiFetch) {
     localDirs: () => get<LocalDirsResponse>("/api/imports/local-dirs"),
     startImport: (req: { project_id: string; source: ImportSource }) => send<{ import_id: string }>("POST", "/api/imports", req),
     importStatus: (id: string) => get<ImportStatusResponse>(`/api/imports/${enc(id)}`),
+
+    /** The project's unfinished staffing proposal, if any. */
+    openStaffing: (project: string) => get<{ proposal_id: string | null }>(`${p(project)}/staffing`),
+    startStaffing: (project: string) => send<{ proposal_id: string }>("POST", `${p(project)}/staffing`),
+    staffing: (project: string, id: string) => get<StaffingView>(`${p(project)}/staffing/${enc(id)}`),
+    decideStaffing: (project: string, id: string, decision: StaffingDecision) =>
+      send<StaffingView & { effective: Effective | null }>("POST", `${p(project)}/staffing/${enc(id)}/decision`, decision),
 
     tasks: (project: string) => get<TasksResponse>(`${p(project)}/tasks`),
     createTask: (project: string, req: NewTaskRequest) => send<NewTaskResponse>("POST", `${p(project)}/tasks`, req),

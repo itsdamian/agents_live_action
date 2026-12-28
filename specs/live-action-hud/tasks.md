@@ -226,13 +226,18 @@ Status: CONFIRMED（2026-11-17 使用者確認；第 3 版，2026-11-17）
   結果（2026-12-28）：不用 `tarfile` 的解壓，逐檔讀寫；另加「解開後總量 500 MB」與單次讀取上限擋 gzip 炸彈；`trust_env=False`，不會帶出 `~/.netrc` 的帳密。32–35 共 155 測試（含既有 watcher）；另以真實的 octocat/Hello-World 手動跑過一次下載與解壓。單元 2174（langgraph）／1894（legacy）。
 - [x] 36. 〔BE〕匯入工作：`imports` 表 migration（0002）、`ImportRepository`、`ImportService`（Semaphore、`.import-<uuid>`、rename、`ensure_project`、`import:progress`）、`api/imports.py`。測試（InMemory＋整合）：成功、衝突 409、`IMPORT_ROOT` 未設 409、失敗無殘留、匯入的 repo 含 pending 任務時佇列為空。— done when: 通過。
   結果（2026-12-28）：遷移編號是 0004（0002、0003 已被執行站用掉）；`staffing_proposals` 因此會是 0005。`core/import_service.py`：資料先放 `.import-<uuid>/` 再一次 rename；重啟後舊的匯入標 failed、只清自己的暫存目錄；啟動時不碰資料庫（第一次用到匯入功能才收尾舊的列）。DB 裡有同名舊紀錄時也回 409。檔案模式回 409。`import:progress` 另帶 `project_id`、`error`。依 0002、0003 的前例更新 `test_db_models.py`、`test_migrations.py` 的表格清單與版本號。單元 2209（langgraph）／1929（legacy）、pg 150 全綠。
-- [ ] 37. 〔BE〕掃描：`core/staffing_scan.py`（純函式、總量上限）與三種假 repo 的測試。— done when: 通過。
-- [ ] 38. 〔BE〕提案 schema 與 Mock 規則：`models/staffing.py`（`extra="forbid"`）、`validate_proposal`、`extract_json_block`、`mock_proposal`；測試（Mock 結果逐字、≥10 種不合格、JSON 擷取邊界）。— done when: 通過。
-- [ ] 39. 〔BE〕編制規劃 graph（D19）：`staffing_proposals` 表（0003）、`ProposalRepository`、`core/staffing_graph.py`、`StaffingService`（Postgres checkpointer、thread_id；LLM 用 Task 25b 的 `project_llm_client()`）；學習註記（`Send`、map-reduce、重試迴圈、可編輯 interrupt、再次 interrupt）。測試：Mock 停在 review 且無寫入；scripted LLM 3 次壞 JSON → fallback；accept 寫入；不合格修改再停（§15 待驗證項）；reject；沒有文件跳過 summarize；injection 樣本不影響 provider；專案預設改為 Claude（假 SDK）時 propose 用該 model；整合測試：停在 review 時重建 service 仍可 accept。— done when: 通過；AC23 grep 加上 `staffing_graph.py`。
-- [ ] 40. 〔BE〕staffing API 與事件（plan §7.2）；測試（start → awaiting_review → accept → applied；重複 decision 409；預算暫停 409；同專案第二個 start 409）。— done when: 通過。
+- [x] 37. 〔BE〕掃描：`core/staffing_scan.py`（純函式、總量上限）與三種假 repo 的測試。— done when: 通過。
+  結果（2026-12-28）：`core/staffing_scan.py`；最多 6 份文件、合計 24,000 字。
+- [x] 38. 〔BE〕提案 schema 與 Mock 規則：`models/staffing.py`（`extra="forbid"`）、`validate_proposal`、`extract_json_block`、`mock_proposal`；測試（Mock 結果逐字、≥10 種不合格、JSON 擷取邊界）。— done when: 通過。
+  結果（2026-12-28）：`models/staffing.py`；提案 2–6 席；`llm` 只接受人填的，模型寫的會被擋下；提案不能帶執行站。
+- [x] 39. 〔BE〕編制規劃 graph（D19）：`staffing_proposals` 表（0003）、`ProposalRepository`、`core/staffing_graph.py`、`StaffingService`（Postgres checkpointer、thread_id；LLM 用 Task 25b 的 `project_llm_client()`）；學習註記（`Send`、map-reduce、重試迴圈、可編輯 interrupt、再次 interrupt）。測試：Mock 停在 review 且無寫入；scripted LLM 3 次壞 JSON → fallback；accept 寫入；不合格修改再停（§15 待驗證項）；reject；沒有文件跳過 summarize；injection 樣本不影響 provider；專案預設改為 Claude（假 SDK）時 propose 用該 model；整合測試：停在 review 時重建 service 仍可 accept。— done when: 通過；AC23 grep 加上 `staffing_graph.py`。
+  結果（2026-12-28）：遷移編號是 0005。另分出 `core/staffing_ops.py`（graph 對外的動作）。§15 的「再次 interrupt」驗證可行：不合格的修改走回 review 會再停一次。等待審核的提案重啟後可繼續決定；還在評估中的重啟後標 failed。套用到一半重啟時，再決定一次會接完，不會重複新增。依前例更新 `test_checkpointing.py`（AC23 名單，本任務要求）、`test_db_models.py`、`test_migrations.py`。
+- [x] 40. 〔BE〕staffing API 與事件（plan §7.2）；測試（start → awaiting_review → accept → applied；重複 decision 409；預算暫停 409；同專案第二個 start 409）。— done when: 通過。
+  結果（2026-12-28）：比 plan 多一個 `GET /staffing`（回還沒決定的提案 id），畫面重新整理後才接得回來。單元 2284（langgraph）／1985（legacy）、pg 157 全綠。
 - [x] F14. 〔FE〕匯入對話框（本機下拉＋子路徑、GitHub 網址＋分支、`lib/importRules.ts` 與後端同規則並測試、進度、完成後切換專案）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成一次本機匯入。
   結果（2026-12-28）：進度用輪詢 `GET /api/imports/{id}`（斷線、關掉面板都會等到結果；關掉後完成只跳通知，不強制切換專案）。實測時發現沒有任何專案的伺服器會永遠停在「連線中…」，改成「還沒有專案」加上怎麼做。獨立 Docker 環境（`FORCE_MOCK=true`）以瀏覽器完成本機匯入與 GitHub 匯入（octocat/Hello-World）。
-- [ ] F15. 〔FE〕提案審查（候選桌子半透明、理由與 fallback 標記、逐位編輯（含模型）、增刪、排序、422 錯誤留在畫面、接受後 `agent:joined`）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成「匯入 → 評估 → 修改 → 接受」。
+- [x] F15. 〔FE〕提案審查（候選桌子半透明、理由與 fallback 標記、逐位編輯（含模型）、增刪、排序、422 錯誤留在畫面、接受後 `agent:joined`）。— done when: 測試通過；`FORCE_MOCK=true` 的 Docker 下完成「匯入 → 評估 → 修改 → 接受」。
+  結果（2026-12-28）：`StaffingPanel.tsx`，進度用輪詢；重新整理、關掉面板後提案還在，未送出的修改不保留。Docker（`FORCE_MOCK=true`，獨立環境）以瀏覽器走完匯入 → 評估 → 422 → 修改 → 接受 → 新編制執行任務。同時修正匯入畫面獨立驗證的發現：手機轉向會清空面板、匯入中失去鍵盤焦點、失敗後專案 id 不再跟著來源。
 
 > **QA 關卡 F**。
 
