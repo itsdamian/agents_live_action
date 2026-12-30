@@ -1,0 +1,115 @@
+"""A session without Claude, Docker or a network (plan S13).
+
+It prints what the real CLI prints, so everything after it is the real code. The title of the task
+chooses what happens; every scenario costs pretend money.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+
+from core.session.space import Check, TurnEnd, TurnSpec
+from core.stores import SessionRecord
+from models.task import Task
+
+SCENARIOS = ("solo", "team", "fix", "cap", "error")
+_PARTS = (("後端", "src/api.py"), ("前端", "src/page.tsx"), ("測試", "tests/test_api.py"))
+
+
+def scenario_of(title: str) -> str:
+    return next((s for s in SCENARIOS if f"[{s}]" in title.lower()), "team")
+
+
+def _assistant(block: dict, agent: str | None = None) -> dict:
+    message = {"role": "assistant", "content": [block]}
+    return {"type": "assistant", "message": message, **({"agent_id": agent} if agent else {})}
+
+
+def _text(text: str, agent: str | None = None) -> dict:
+    return _assistant({"type": "text", "text": text}, agent)
+
+
+def _tool(name: str, agent: str | None = None, **given: str) -> dict:
+    return _assistant({"type": "tool_use", "name": name, "input": given}, agent)
+
+
+def _result(text: str, ok: bool = True) -> dict:
+    return {"type": "result", "subtype": "success" if ok else "error_during_execution", "is_error": not ok, "result": text}
+
+
+class FakeSession:
+    """``pace`` is the time between two events in seconds."""
+
+    def __init__(self, task: Task, record: SessionRecord, *, pace: float = 0.6) -> None:
+        self._scenario = scenario_of(task.title)
+        self._max_total = record.settings["max_total"]
+        self._budget = record.budget_usd
+        self._pace = pace
+        self._turns: dict[int, list[bytes]] = {}
+        self._costs: dict[int, float] = {}
+        self._stopped = asyncio.Event()
+
+    async def open(self) -> None:
+        pass
+
+    async def start(self, n: int, spec: TurnSpec) -> None:
+        self._turns[n] = [json.dumps(e, ensure_ascii=False).encode() + b"\n" for e in self._events(n)]
+        self._costs[n] = 0.0
+
+    def _events(self, n: int) -> list[dict]:
+        read = _tool("Read", file_path="/work/src/CLAUDE.md")
+        test = _tool("Bash", command="（示範）執行專案測試", description="執行測試")
+        if n > 1:
+            return [_text("先看哪裡不對，再修正。"), _tool("Edit", file_path="/work/src/src/api.py"), test, _result("已修正，測試通過。")]
+        if self._scenario == "cap":
+            return [read, _text("這張任務不小，我先自己做第一部分。"), _tool("Write", file_path="/work/src/src/api.py"),
+                    _result("API Error: 403 the budget of this task is used up", ok=False)]
+        if self._scenario == "error":
+            return [read, _tool("Bash", command="make build")]
+        parts = _PARTS[: self._max_total] if self._scenario == "team" else ()
+        if not parts:
+            return [read, _text("這張任務不大，我自己完成。"), _tool("Write", file_path="/work/src/src/api.py"), test,
+                    _result("完成。改了一個檔案，測試通過。")]
+        found = [read, _text(f"分成 {len(parts)} 部分，同時交給 {len(parts)} 位：{'、'.join(p for p, _ in parts)}。")]
+        for i, (part, _) in enumerate(parts, 1):
+            found.append({"type": "system", "subtype": "task_started", "task_id": f"fake-{i}", "task_type": "local_agent",
+                          "subagent_type": "general-purpose", "description": f"寫{part}"})
+        found += [_tool("Read", f"fake-{i}", file_path="/work/src/README.md") for i in range(1, len(parts) + 1)]
+        found += [_tool("Write", f"fake-{i}", file_path=f"/work/src/{path}") for i, (_, path) in enumerate(parts, 1)]
+        for i, (part, _) in enumerate(parts, 1):
+            found.append({"type": "system", "subtype": "task_notification", "task_id": f"fake-{i}", "status": "completed",
+                          "summary": f"{part}完成"})
+        return [*found, _text("檢查各部分的成果並合併。"), test, _result("完成。三個部分已合併，測試通過。")]
+
+    async def output(self, n: int, offset: int) -> AsyncIterator[bytes]:
+        lines, at = self._turns[n], 0
+        for i, line in enumerate(lines, 1):
+            if at >= offset:
+                try:
+                    await asyncio.wait_for(self._stopped.wait(), self._pace)
+                    return
+                except TimeoutError:
+                    pass
+                self._costs[n] = (self._budget if self._scenario == "cap" else 0.02 * len(lines)) * i / len(lines)
+                yield line
+            at += len(line)
+
+    async def end_of(self, n: int) -> TurnEnd:
+        if self._stopped.is_set():
+            return TurnEnd(143)
+        if self._scenario == "error":
+            return TurnEnd(1, stderr="（示範）Claude Code 意外結束")
+        return TurnEnd(1 if self._scenario == "cap" else 0)
+
+    async def spent(self) -> float:
+        return round(sum(self._costs.values()), 6)
+
+    async def check(self, n: int) -> Check:
+        if self._scenario == "fix" and n == 1:
+            return Check(False, "（示範）tests/test_api.py：預期 200，實際 500")
+        return Check(True, "（示範）全部通過")
+
+    async def close(self) -> None:
+        self._stopped.set()

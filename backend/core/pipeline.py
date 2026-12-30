@@ -1044,16 +1044,7 @@ class PipelineOrchestrator:
         self.in_flight_task_id = task.id
         self._running.add(task.id)
         try:
-            if self.engine == "langgraph":
-                # The default line runs on the runner's own lineup; another line on its own graph.
-                other = None if pid == self.default_pipeline_id else self._lines[pid]
-                # The prompt notes of this task's line (plan 10.2a E-a): an agent seated on two
-                # lines is told about the execution station only on the line that has one.
-                self._set_execution_modes(other or self._graph_runner.lineup)
-                result = await (self._graph_runner.run(task) if other is None
-                                else self._graph_runner.run(task, other))
-            else:
-                result = await self._process_task_legacy(task)
+            result = await self._run_engine(task, pid)
         finally:
             self._running.discard(task.id)
             self._resuming.discard(task.id)
@@ -1066,6 +1057,18 @@ class PipelineOrchestrator:
         # the task first and then calls _apply_pending_after_task itself.
         await self._apply_pending_after_task()
         return result
+
+    async def _run_engine(self, task: Task, pid: str) -> Task:
+        """The work itself, on line ``pid`` (a session line has its own, core/session)."""
+
+        if self.engine != "langgraph":
+            return await self._process_task_legacy(task)
+        # The default line runs on the runner's own lineup; another line on its own graph.
+        other = None if pid == self.default_pipeline_id else self._lines[pid]
+        # The prompt notes of this task's line (plan 10.2a E-a): an agent seated on two
+        # lines is told about the execution station only on the line that has one.
+        self._set_execution_modes(other or self._graph_runner.lineup)
+        return await (self._graph_runner.run(task) if other is None else self._graph_runner.run(task, other))
 
     async def _apply_pending_after_task(self) -> None:
         """Apply a deferred lineup change once the line is free (plan D17, 2026-11-24 ruling).
@@ -1431,7 +1434,7 @@ class PipelineOrchestrator:
                 {
                     "task": self._task_summary(task),
                     "station": station,
-                    "approval": task.approval.value,
+                    "approval": self._gate_approval(task),
                 },
             )
         except BaseException:
@@ -1458,9 +1461,14 @@ class PipelineOrchestrator:
         self._awaiting[task.id] = {
             "task": summary if summary is not None else self._task_summary(task),
             "station": station,
-            "approval": task.approval.value,
+            "approval": self._gate_approval(task),
         }
         self._set_station(station, "awaiting_approval", task)
+
+    def _gate_approval(self, task: Task) -> str:
+        """Which gate this is, as the events and the snapshot name it."""
+
+        return task.approval.value
 
     def _discard_gate(self, task_id: str) -> None:
         """Forget every trace of a task's gate (cancellation / failure cleanup)."""

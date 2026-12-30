@@ -6,7 +6,7 @@ Pure functions, errors as in :mod:`models.lineup`: ``{"field", "message"}``, the
 from __future__ import annotations
 
 from core.llm_client import ANTHROPIC_MODELS
-from models.lineup import DISPLAY_NAME_MAX
+from models.lineup import DISPLAY_NAME_MAX, Lineup, Seat
 
 MODES = ("seats", "session")
 LEAD_ID = "lead"
@@ -70,6 +70,12 @@ def validate_session(value, *, field: str = "session") -> list[dict]:
         if not fits:
             errors.append(_error(f"{field}.{name}", f"{label}必須是 {low}–{high} 的{'整數' if whole else '數字'}"))
     return errors
+
+
+def session_lineup(pipeline_id: str, settings: dict) -> Lineup:
+    """The one fixed seat of a session line; the subagents come and go on their own."""
+
+    return Lineup(pipeline_id, (Seat(LEAD_ID, "make", False, settings["lead_name"], "帶隊完成整張任務", "beret"),))
 
 
 def session_settings(value: dict | None) -> dict:
