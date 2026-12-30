@@ -1,0 +1,4 @@
+# gateway service (specs/claude-session-lines, plan S3): the versions the backend uses too.
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+httpx>=0.27.0

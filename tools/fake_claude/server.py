@@ -106,7 +106,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.log_path:
             entry = {"at": time.time(), "model": body.get("model"), "key": self.headers.get("x-api-key"),
                      "session": self.headers.get("x-claude-code-session-id"),
-                     "agent": self.headers.get("x-claude-code-agent-id"), "step": step}
+                     "agent": self.headers.get("x-claude-code-agent-id"), "step": step,
+                     # What the pinned CLI sends: the gateway only lets known fields through.
+                     "path": self.path, "fields": sorted(body), "max_tokens": body.get("max_tokens"),
+                     "tool_types": sorted({t.get("type", "") for t in body.get("tools") or []}),
+                     "betas": self.headers.get("anthropic-beta"), "headers": sorted(k.lower() for k in self.headers)}
             with self.lock, open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
         time.sleep(step.get("delay_s", 0))

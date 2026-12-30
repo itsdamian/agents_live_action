@@ -105,6 +105,37 @@ def estimate_cost(
     return round(cost, 6)
 
 
+# Prices that depend on the length of the prompt: above this many tokens, all rates are multiplied.
+LONG_PROMPT: dict[tuple[str, str], tuple[int, float]] = {
+    ("anthropic", "claude-haiku-5-5"): (100_000, 5.0),
+}
+
+# Cache reads as a share of the input price, where it is not the usual tenth.
+CACHE_READ_SHARE: dict[tuple[str, str], float] = {
+    ("anthropic", "claude-opus-5-6"): 0.05,
+    ("anthropic", "claude-sonnet-5-6"): 0.05,
+    ("anthropic", "claude-opus-5-5"): 0.05,
+    ("anthropic", "claude-sonnet-5-5"): 0.05,
+    ("anthropic", "claude-fable-5-2"): 0.025,
+}
+
+
+def session_rates(model: str) -> dict:
+    """All rates of a Claude model in dollars per million tokens, as the gateway of the session lines
+    expects them (caching included; :func:`estimate_cost` only knows input and output)."""
+
+    key = ("anthropic", model)
+    price_in, price_out = (p * 1000 for p in MODEL_PRICES[key])
+    rates = {
+        "input": price_in, "output": price_out, "cache_read": price_in * CACHE_READ_SHARE.get(key, 0.1),
+        "cache_write_5m": price_in * 1.25, "cache_write_1h": price_in * 2,
+    }
+    if key in LONG_PROMPT:
+        above, times = LONG_PROMPT[key]
+        rates["long"] = {"above": above, **{k: v * times for k, v in rates.items()}}
+    return rates
+
+
 # ---------------------------------------------------------------------------
 # Records & summaries
 # ---------------------------------------------------------------------------
