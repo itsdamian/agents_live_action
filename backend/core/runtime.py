@@ -641,6 +641,13 @@ class FactoryRuntime:
                 return None
             return [show(c, None if path else DIFF_LINES) for c in kept[0] if path in (None, c.path)]
 
+        def beside() -> list[str]:
+            try:
+                return self.sessions.changes.beside(project_id, record.id, self.project_path(project_id))
+            except OSError:
+                logger.exception("project %s: could not look for old files kept beside their place", project_id)
+                return []
+
         files = await asyncio.to_thread(read)
         if path is not None and not files:
             return None
@@ -649,6 +656,8 @@ class FactoryRuntime:
             "revision": summary.get("revision"),  # to send along with the approval
             "kept": files is not None,  # else only the list is left
             "files": files if files is not None else summary["files"], "skipped": summary["skipped"],
+            # Old files that could not go back to their place when a write was undone, also after a restart.
+            "beside": await asyncio.to_thread(beside),
             "tests_passed": record.tests_passed, "cost_usd": record.cost_usd, "budget_usd": record.budget_usd,
         }
 

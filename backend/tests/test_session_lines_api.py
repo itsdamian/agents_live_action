@@ -648,3 +648,18 @@ def test_an_approval_that_can_not_even_be_taken_back(world, tmp_path, monkeypatc
         assert _post(client, f"/tasks/{id}/changes/undo").status_code == 409 and demo.read_text() == "typed just now"
         demo.write_text("\n".join(x[1:] for x in _changes(client, id).json()["files"][0]["lines"][1:]) + "\n")
         assert _post(client, f"/tasks/{id}/changes/undo").status_code == 200 and not demo.exists()
+
+
+def test_old_files_kept_beside_their_place_are_shown_after_a_restart(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client)
+        seen = _changes(client, id).json()
+        assert seen["beside"] == []
+    folder = tmp_path.parent / f"{tmp_path.name}-sessions" / PROJECT / seen["session_id"]
+    (folder / "beside.json").write_text('["config.ala-old-1a2b3c", "gone.ala-old-1a2b3c"]')
+    kept = tmp_path / PROJECT / "config.ala-old-1a2b3c"
+    kept.write_text("old")
+    with TestClient(world.app(tmp_path)) as client:
+        assert _changes(client, id).json()["beside"] == [kept.name]
+        kept.unlink()
+        assert _changes(client, id).json()["beside"] == []

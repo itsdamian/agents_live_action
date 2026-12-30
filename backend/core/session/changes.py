@@ -5,6 +5,7 @@
     <root>/<project>/<session>/base.tar      the project as the session got it
                                proposal.tar  old/<path> and new/<path> of each changed file, skipped.json
                                state.json    proposed -> applied -> undone; ``doing`` while files are replaced
+                               beside.json   where old files are kept that could not go back to their place
 
 Before the first file is touched ``doing`` is on the disk, with the old contents beside it. So whatever
 happens, the project can be put back: at once after an error, by :meth:`ChangeStore.recover` after a crash.
@@ -26,7 +27,7 @@ import threading
 import time
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,8 +62,8 @@ class _Stuck(Exception):
 class Conflict(ChangesError):
     """The project is not any more as the session saw it. Nothing was written."""
 
-    def __init__(self, paths: list[str]) -> None:
-        super().__init__("這些檔案又被改過，沒有寫入任何內容：" + "、".join(paths[:5]) + ("…" if len(paths) > 5 else ""))
+    def __init__(self, paths: list[str], note: str = "") -> None:
+        super().__init__("這些檔案又被改過，沒有寫入任何內容：" + "、".join(paths[:5]) + ("…" if len(paths) > 5 else "") + note)
         self.paths = paths
 
 
@@ -401,10 +402,11 @@ class _Folder:
             except OSError:  # not there, or somebody put a file in it
                 pass
 
-    def put_back(self, changes: list[Change], owners: dict[str, list[int]], stage: str, made: list[str]) -> list[str]:
+    def put_back(self, changes: list[Change], owners: dict[str, list[int]], stage: str, made: list[str],
+                 beside: Callable[[str], None]) -> None:
         """Undo a :meth:`put` that got anywhere; cut off itself, it can be done again. What somebody else
-        changed since stays. Returns the names under which old files are kept that have lost their place. The
-        staging folder is left to the caller, to go once this is on record."""
+        changed since stays. ``beside`` is told the name under which an old file will be kept that has lost its
+        place. The staging folder is left to the caller, to go once this is on record."""
 
         def there() -> set[str]:
             try:
@@ -413,7 +415,7 @@ class _Folder:
             except FileNotFoundError:
                 return set()
 
-        kept, names = [], there()
+        names = there()
         if READY in names:
             for i, c in enumerate(changes):
                 ours = f"{stage}/new-{i}"
@@ -433,33 +435,42 @@ class _Folder:
             for i, c in enumerate(changes):
                 if f"old-{i}" not in names:
                     continue
+                old = f"{stage}/old-{i}"
+                try:
+                    if (found := self.look(c.path)) and stat.S_ISDIR(found.st_mode) and not any(self._under(c.path)):
+                        self._remove_folder(c.path)  # an empty folder is nobody's work
+                except NotADirectoryError:  # a file where one of its folders was
+                    pass
                 if self.holds(c.path, None):
-                    self._move(f"{stage}/old-{i}", c.path)  # as it is now: with an edit that was saved into it
-                elif taken := self._taken(c.path):  # else somebody saved a file of that name: theirs is the newer
-                    beside = f"{taken}.ala-old-{secrets.token_hex(3)}{c.path[len(taken):]}"
-                    self._move(f"{stage}/old-{i}", beside)
-                    kept.append(beside)
+                    self._move(old, c.path)  # as it is now: with an edit that was saved into it
+                elif taken := self._taken(c.path, old, c.old):
+                    # One name per write, so that a second try finds what the first one did.
+                    name = f"{taken}.ala-old-{stage[-6:]}{c.path[len(taken):]}"
+                    beside(name)
+                    if self.holds(name, None):
+                        self._move(old, name)
             names = there()  # and once more before the old files here go
             for i, c in enumerate(changes):
                 if f"old-{i}" in names and self.holds(c.path, None):
                     raise OSError(errno.EAGAIN, "not put back", c.path)
         elif any(name.startswith("old-") for name in names):
             raise OSError(errno.EAGAIN, "not all of the folder is seen", stage)
-        return kept
 
-    def _taken(self, path: str) -> str | None:
-        """What keeps a file from its place: a folder of its name, or a file where one of its folders was."""
+    def _taken(self, path: str, aside: str, old: bytes | None) -> str | None:
+        """What keeps the file ``aside`` from its place: a folder of its name, or a file where one of its folders
+        was. A file somebody saved under its name is the newer one, so that ``aside`` may go, unless it has an
+        edit of its own."""
 
         for parent in _parents(path):
             found = self.look(parent)
             if found is not None and not stat.S_ISDIR(found.st_mode):
                 return parent
         found = self.look(path)
-        if found is None or not stat.S_ISDIR(found.st_mode):
-            return None
-        if not any(self._under(path)):
-            raise OSError(errno.EAGAIN, "an empty folder is in the way", path)
-        return path
+        if found is None:
+            raise OSError(errno.EAGAIN, "neither there nor free", path)
+        if stat.S_ISDIR(found.st_mode) or not (self.holds(aside, old) or self.same_file(aside, path)):
+            return path
+        return None
 
 
 # -- what is kept ----------------------------------------------------------------------------------
@@ -534,6 +545,21 @@ class ChangeStore:
     def state(self, project_id: str, session_id: str) -> str | None:
         return self._read_state(project_id, session_id).get("state")
 
+    def beside(self, project_id: str, session_id: str, project: Path) -> list[str]:
+        """The old files of this session that lie next to their place, as long as the user has left them there."""
+
+        names = self._beside(project_id, session_id)
+        if not names:
+            return []
+        with _Folder(project) as folder:
+            return [name for name in names if not folder.holds(name, None)]
+
+    def _beside(self, project_id: str, session_id: str) -> list[str]:
+        try:
+            return json.loads((self._dir(project_id, session_id) / "beside.json").read_bytes())
+        except FileNotFoundError:
+            return []
+
     def _read_state(self, project_id: str, session_id: str) -> dict:
         try:
             return json.loads((self._dir(project_id, session_id) / "state.json").read_bytes())
@@ -589,9 +615,12 @@ class ChangeStore:
                                  "stage": doing["stage"], **more}
                         self._write_state(project_id, session_id, after)
                     except Exception as e:
-                        if beside := self._put_back(project_id, session_id, project).get("beside"):
-                            why = str(e) if isinstance(e, ChangesError) else "無法寫入專案，已還原"
-                            raise ChangesError(f"{why}。原位置被占用的舊檔案另存為：{'、'.join(beside)}") from e
+                        self._put_back(project_id, session_id, project)
+                        if beside := self.beside(project_id, session_id, project):
+                            note = f"。原位置被占用的舊檔案另存為：{'、'.join(beside)}"
+                            if isinstance(e, Conflict):
+                                raise Conflict(e.paths, note) from e
+                            raise ChangesError(f"無法寫入專案，已還原{note}") from e
                         raise
                     try:  # done; the rest is only tidying
                         folder.clear(doing["stage"])
@@ -614,17 +643,24 @@ class ChangeStore:
             changes = self.proposal(project_id, session_id)[0]
             if doing["to"] != "applied":
                 changes = [c.reversed() for c in changes]
+
+            def beside(name: str) -> None:  # on record before the file is there, so no crash can lose the name
+                logger.warning("session %s: an old file whose place is taken is kept as %s", session_id, name)
+                names = self._beside(project_id, session_id)
+                if name in names:
+                    return
+                names.append(name)
+                _save(self._dir(project_id, session_id) / "beside.json", json.dumps(names, ensure_ascii=False).encode())
+
             for left in reversed(range(PUT_BACK_TRIES)):
                 try:
                     with _Folder(project) as folder:
-                        beside = folder.put_back(changes, state["owners"], doing["stage"], doing["made"])
+                        folder.put_back(changes, state["owners"], doing["stage"], doing["made"], beside)
                     break
                 except OSError:
                     if not left:
                         raise
                     time.sleep(0.3)
-            if beside:
-                logger.warning("session %s: old files whose place is taken are kept as %s", session_id, beside)
             state["stage"] = doing["stage"]
             self._write_state(project_id, session_id, state)
             try:  # put back and on record: the rest is only tidying
@@ -632,7 +668,7 @@ class ChangeStore:
                     folder.clear(doing["stage"])
             except OSError:
                 logger.exception("session %s: %s could not be removed", session_id, doing["stage"])
-            return state | {"beside": beside}
+            return state
         except Exception as e:
             logger.exception("session %s: the write that was cut off could not be undone", session_id)
             raise _Stuck from e

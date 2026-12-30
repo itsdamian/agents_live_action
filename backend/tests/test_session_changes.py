@@ -552,12 +552,46 @@ def test_an_old_file_that_has_lost_its_place_is_kept_beside_it(tmp_path, monkeyp
             w.apply()
         ChangeStore(tmp_path / "data").recover("p", w.root)
     else:
-        with pytest.raises(ChangesError, match=r"另存為：\S+\.ala-old-"):
+        with pytest.raises(Conflict, match=r"另存為：\S+\.ala-old-"):
             w.apply()
     files = w.files()
     assert files.pop(theirs) == b"typed just now" and files.pop("z") == (b"1" if killed else b"typed just now")
     ((name, content),) = files.items()
     assert ".ala-old-" in name and content == b"old" and not list(w.root.glob(".ala-*"))
+    store = ChangeStore(tmp_path / "data")
+    assert store.beside("p", ID, w.root) == [name]
+    store.propose("p", ID, w.store.proposal("p", ID)[0], {})  # a further round does not forget it
+    assert store.beside("p", ID, w.root) == [name]
+    (w.root / name).unlink()
+    assert store.beside("p", ID, w.root) == []
+
+
+def test_the_name_of_a_kept_file_is_not_lost_in_a_second_crash(tmp_path, monkeypatch):
+    for second in range(1, 40):
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        w = World(tmp_path / str(second), {"config": b"old", "z": b"1"}, {"config/a": b"new", "z": b"2"})
+
+        def step(what):
+            if what.startswith("move z to"):
+                write_later(w, "config/cache.tmp")
+                raise Killed
+
+        monkeypatch.setattr(mod, "_step", step)
+        with pytest.raises(Killed):
+            w.apply()
+        seen = steps(monkeypatch, second, Killed())
+        try:
+            ChangeStore(tmp_path / str(second) / "data").recover("p", w.root)
+        except Killed:
+            pass
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        store = ChangeStore(tmp_path / str(second) / "data")
+        store.recover("p", w.root)
+        kept = [name for name in w.files() if ".ala-old-" in name]
+        assert len(kept) == 1 and store.beside("p", ID, w.root) == kept, second
+        if len(seen) < second:
+            break
+    assert second > 5
 
 
 def test_cut_off_twice(tmp_path, monkeypatch):
@@ -590,3 +624,35 @@ def test_cut_off_twice(tmp_path, monkeypatch):
             if len(seen) < second:
                 break
     assert runs > 60
+
+
+def test_an_empty_folder_is_not_in_the_way_of_putting_back(tmp_path, monkeypatch):
+    w = World(tmp_path, {"cfg": b"old", "z": b"1"}, {"z": b"2"})
+
+    def step(what):
+        if what.startswith("move z to") and not (w.root / "cfg").exists():
+            (w.root / "cfg").mkdir()
+            raise Killed
+
+    monkeypatch.setattr(mod, "_step", step)
+    with pytest.raises(Killed):
+        w.apply()
+    ChangeStore(tmp_path / "data").recover("p", w.root)
+    assert w.files() == {"cfg": b"old", "z": b"1"}
+
+
+def test_two_edits_of_one_file_are_both_kept(tmp_path, monkeypatch):
+    w = World(tmp_path, {"a": b"old", "z": b"1"}, {"a": b"new", "z": b"2"})
+
+    def step(what):
+        if what.startswith("move z to") and not done:
+            done.append(1)
+            next(w.root.glob(".ala-write-*/old-0")).write_bytes(b"through an open handle")
+            write_later(w, "a")
+
+    done = []
+    monkeypatch.setattr(mod, "_step", step)
+    with pytest.raises(Conflict):
+        w.apply()
+    (name,) = w.store.beside("p", ID, w.root)
+    assert w.files() == {"a": b"typed just now", "z": b"1", name: b"through an open handle"}
