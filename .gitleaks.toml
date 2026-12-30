@@ -24,10 +24,10 @@ paths = ['''^backend/tests/test_runtime_flags\.py$''']
 regexTarget = "line"
 regexes = ['''SECRET = "Top''']
 
-# test_session_events.py checks that a value like a key is hidden from the screens; this is the value
-# (in the history since f224bac).
+# test_session_events.py checks that a value like a key is hidden from the screens, test_session_lines_api.py
+# that a note with one is refused; this is the value (in the history since f224bac).
 [[allowlists]]
-description = "fake key in the session event tests"
+description = "fake key in the session tests"
 condition = "AND"
-paths = ['''^backend/tests/test_session_events\.py$''']
+paths = ['''^backend/tests/test_session_(events|lines_api)\.py$''']
 regexes = ['''abcdef123456''']
