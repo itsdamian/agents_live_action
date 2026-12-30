@@ -109,6 +109,10 @@ class Handler(BaseHTTPRequestHandler):
                      "agent": self.headers.get("x-claude-code-agent-id"), "step": step,
                      # What the pinned CLI sends: the gateway only lets known fields through.
                      "path": self.path, "fields": sorted(body), "max_tokens": body.get("max_tokens"),
+                     "message_keys": sorted({k for m in body.get("messages", []) for k in m}),
+                     "block_types": sorted({b.get("type", "?") for m in body.get("messages", []) if isinstance(m["content"], list)
+                                            for b in m["content"]}),
+                     "system_types": sorted({b.get("type", "?") for b in body.get("system", []) if isinstance(b, dict)}),
                      "tool_types": sorted({t.get("type", "") for t in body.get("tools") or []}),
                      "betas": self.headers.get("anthropic-beta"), "headers": sorted(k.lower() for k in self.headers)}
             with self.lock, open(self.log_path, "a", encoding="utf-8") as f:

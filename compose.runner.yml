@@ -81,6 +81,12 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # Every session talks to it: one that misbehaves must not take the machine along.
+    mem_limit: 1g
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
     # No "ports": reachable from the backend and from the sessions only.
     networks:
       - gateway-net
@@ -98,6 +104,7 @@ services:
 
   runner:
     build: ./runner
+    mem_limit: 1g
     depends_on:
       claude-cli:
         condition: service_completed_successfully

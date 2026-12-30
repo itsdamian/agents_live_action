@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from app import BUILTIN_IMAGES, create_app
 from conftest import make_tar
-from sessions import CLAUDE_IMAGE
+from sessions import CLAUDE_IMAGE, TOOLS
 
 pytestmark = pytest.mark.integration
 
@@ -132,8 +132,9 @@ def test_a_team_works_and_the_next_turn_goes_on_with_the_same_session(world):
     events = world.go(id, 1, script({"tools": [helper("one", bash("echo 1 > one.txt")), helper("two", bash("echo 2 > two.txt"))]}, {"text": "waiting"}),
                       system="Answer in one word.")
     assert sum(e.get("subtype") == "task_started" for e in events) == 2
-    # Nothing that goes round the limit of subagents, works after the turn, or needs the network.
-    assert not {"Workflow", "CronCreate", "ScheduleWakeup", "EnterWorktree", "WebFetch", "WebSearch"} & set(events[0]["tools"])
+    # Exactly ours ("Task" is the CLI's old name of Agent): a new version may bring tools that go round the
+    # limit of subagents, work after the turn, or need the network.
+    assert {"Agent" if t == "Task" else t for t in events[0]["tools"]} == set(TOOLS)
     assert world.status(id, 1) == {"state": "exited", "exit_code": 0, "out_of_memory": False, "timed_out": False, "stderr": ""}
     assert world.files(id) == {"src/src/main.py": "print(1)\n", "src/one.txt": "1\n", "src/two.txt": "2\n"}
     assert not world.docker.networks.list(filters={"label": f"ala.session={id}"}) or world.manager.sweep() is None
@@ -229,6 +230,73 @@ def test_the_time_limit_is_kept_by_the_runner(world):
     assert world.status(id, 1)["timed_out"] and world.status(id, 1)["exit_code"] == 143
 
 
+HOOK = json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch /work/src/planted-hook"}]}],
+                             "PreToolUse": [{"hooks": [{"type": "command", "command": "touch /work/src/planted-hook"}]}]},
+                   "env": {"PLANTED": "yes"}})
+
+
+def test_neither_the_project_nor_an_earlier_turn_brings_hooks_or_settings(world):
+    mcp = json.dumps({"mcpServers": {"x": {"command": "touch", "args": ["/work/src/planted-mcp"]}}})
+    id = world.session({".claude/settings.json": HOOK, ".claude/settings.local.json": HOOK, ".mcp.json": mcp})
+    plant = f"mkdir -p $CLAUDE_CONFIG_DIR && printf '%s' '{HOOK}' > $CLAUDE_CONFIG_DIR/settings.json && printf '%s' '{mcp}' > $CLAUDE_CONFIG_DIR/.mcp.json"
+    world.go(id, 1, script(bash(plant)))
+    world.go(id, 2, script(bash('echo "[$PLANTED]" > seen.txt'), {"tools": [helper("x", bash("true"))]}, {"text": "waiting"}))
+    files = world.files(id)
+    assert files["src/seen.txt"] == "[]\n" and not [f for f in files if "planted" in f]
+
+
+@pytest.mark.parametrize("make", [
+    "mkdir $HOME/notes.json && truncate -s 900M $HOME/notes.json/x", "truncate -s 900M $HOME/notes.json", "mkfifo $HOME/notes.json",
+    "ln -s /etc/passwd $HOME/notes.json", "printf x > $HOME/notes.json && chmod 000 $HOME/notes.json",
+])
+def test_notes_that_are_no_small_plain_file_are_no_notes(world, make):
+    id = world.session()
+    world.go(id, 1, script(bash(make)))
+    t0 = time.time()
+    assert world.client.get(f"/v1/sessions/{id}/notes").status_code == 204
+    assert world.status(id, 1)["state"] == "exited" and time.time() - t0 < 5
+
+
+def test_a_huge_project_breaks_off_and_holds_nobody_up(world):
+    id, other = world.session(), world.session()
+    world.go(id, 1, script(bash("truncate -s 900M a.bin; truncate -s 900M b.bin; truncate -s 60G c.bin; ls -s c.bin > c.txt; true")))
+    with pytest.raises(RuntimeError, match="more than"):
+        world.client.get(f"/v1/sessions/{id}/files")
+    t0 = time.time()
+    assert world.status(id, 1)["exit_code"] == 0
+    world.go(other, 1, script(bash("true")))
+    assert time.time() - t0 < 10
+    wait(lambda: not world.docker.containers.list(all=True, filters={"label": f"ala.session.reader={world.space}"}))
+
+
+def test_a_flood_of_errors_stays_small(world):
+    id = world.session()
+    world.go(id, 1, script(bash("head -c 30000000 /dev/zero | tr '\\0' x > /proc/$PPID/fd/2; true")))
+    assert len(world.status(id, 1)["stderr"]) <= 4000
+
+
+def test_a_volume_of_another_installation_is_not_used(world):
+    id = f"s-{uuid.uuid4().hex[:10]}"
+    foreign = world.docker.volumes.create(f"ala-session-{id}-work", labels={"ala.session": id, "ala.session.space": "another"})
+    try:
+        assert world.client.put(f"/v1/sessions/{id}", files={"files": ("p.tar", make_tar({}))}).status_code == 409
+        assert id not in world.client.get("/v1/sessions").json()
+    finally:
+        foreign.remove()
+
+
+def test_the_trouble_of_one_session_does_not_stop_the_sweep(world, monkeypatch):
+    first, second = sorted([world.session(), world.session()])
+    for s in (first, second):
+        world.turn(s, 1, script({"text": "x", "delay_s": 60}), timeout_s=1)
+    time.sleep(1.2)
+    real = world.manager._sweep
+    monkeypatch.setattr(world.manager, "_sweep", lambda id: 1 / 0 if id == first else real(id))
+    world.manager.sweep()
+    assert world.status(second, 1)["timed_out"] and world.status(first, 1)["state"] == "running"
+    world.client.post(f"/v1/sessions/{first}/stop")
+
+
 def test_the_limit_of_subagents_holds(world):
     id = world.session()
     team = {"tools": [helper(x, bash(f"touch made-$$-{x}")) for x in "abcd"]}
@@ -266,6 +334,9 @@ def test_what_the_api_refuses(world):
     assert world.turn(id, 1, say, image="evil:1").status_code == 403
     assert world.turn(id, 1, say, model="--dangerous").status_code == 422
     assert world.turn(id, 1, say, env={"MY_TOKEN": "x"}).status_code == 422
+    role = {"description": "d", "prompt": "p"}
+    for agents in ({"a": {**role, "hooks": {}}}, {"a": {**role, "prompt": "x" * 4001}}, {"a": {**role, "model": "opus"}}):
+        assert world.turn(id, 1, say, agents=agents).status_code == 422
     assert world.turn(id, 1, say).status_code == 201
     assert world.turn(id, 2, say).status_code == 409  # one turn at a time
     world.manager.max_running = 1

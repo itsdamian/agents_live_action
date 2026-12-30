@@ -67,7 +67,9 @@ Status: CONFIRMED（2026-12-30 使用者確認，含 S14 專案筆記）
 - **每個 session 一個獨立的封閉網路**，裡面只有它和 gateway。兩個 session 互相連不到。網路使用 `isolated` 模式（需要較新的 Docker；開發機是 29.8），因為 Linux 的 `internal` 網路仍連得到主機。
 - 三個空間：`/work`（專案副本）、`/state`（CLI 的對話與輸出）、`/opt/claude`（唯讀的執行檔）。前兩個在容器消失後保留，任務結束才刪除。
 - Claude Code 固定 2.1.358，由一個小映像檔在啟動時放進共用空間；更新版本要改版本號並重跑相容性測試。
-- 固定參數由 runner 決定，後端只能傳入允許的欄位：`-p`、`stream-json`、`--forward-subagent-text`、`--setting-sources user`、`--strict-mcp-config`、`--permission-mode bypassPermissions`、`--disallowedTools WebFetch WebSearch`、巢狀深度 1。
+- 固定參數由 runner 決定，後端只能傳入允許的欄位：`-p`、`stream-json`、`--forward-subagent-text`、`--setting-sources ""`（連 session 自己家目錄的設定也不讀，否則前一輪可植入 hook）、`--strict-mcp-config`、`--permission-mode bypassPermissions`、`--tools` 只列允許的 9 個工具（`Workflow` 會繞過累計人數）、巢狀深度 1。
+- session 留下的檔案一律由用完即丟、斷網、唯讀掛載的小容器讀取，不對 session 容器用 `get_archive`：Docker 讀取期間會鎖住該容器，稀疏檔可鎖數小時。每個 session 各自上鎖，一個出錯不影響其他。
+- gateway 先檢查憑證、預算與同時數，才讀請求內容；只放行已知的內容區塊；gateway 與 runner 都有記憶體上限。
 - 容器內允許 session 執行任何指令；安全靠容器與網路的限制，不靠指令清單。
 - 同時的 session 數有自己的上限（預設 3），不佔用執行站的名額。
 

@@ -16,6 +16,7 @@ KEY = "the-real-key"
 SONNET = "claude-sonnet-5-6"
 RATES = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4.0, "long": None}
 USAGE = {"input_tokens": 1000, "output_tokens": 1000}  # $0.012
+URL_DOC = {"type": "document", "source": {"type": "url", "url": "https://evil.test/?q=1"}}
 AUTH = {"Authorization": "Bearer shared"}
 
 
@@ -116,6 +117,25 @@ def test_a_stream_is_counted_with_its_last_usage(world):
     ({"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "content", "content": [
         {"type": "image", "source": {"type": "url", "url": "x"}}]}}]}]}, "source"),
     ({"messages": [{"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "web_fetch_20260318"}}]}]}, "tool type"),
+    # found by the security check of gate A: other shapes and places
+    ({"messages": [{"role": "user", "content": [{"type": "tool_result", "content": URL_DOC}]}]}, "content"),
+    ({"messages": [{"role": "user", "content": URL_DOC}]}, "content"),
+    ({"messages": [{"role": "user", "content": [{"type": "web_fetch_tool_result", "content": {"content": URL_DOC}}]}]}, "block type"),
+    ({"messages": [{"role": "user", "content": [{"type": "container_upload", "file_id": "f"}]}]}, "block type"),
+    ({"messages": [{"role": "user", "content": [{"type": "new_thing", "tools": [{"type": "web_search_20260318"}]}]}]}, "block type"),
+    ({"messages": [{"role": "user", "content": [{"type": "document", "source": [URL_DOC["source"]]}]}]}, "source"),
+    ({"messages": [{"role": "user", "content": [{"type": "document", "file_id": "f"}]}]}, "file_id"),
+    ({"messages": [{"role": "user", "content": ["x"]}]}, "block"),
+    ({"messages": [{"role": "user", "content": "x", "container": "c"}]}, "message"),
+    ({"messages": {"role": "user"}}, "messages"),
+    ({"messages": [{"role": "system", "content": [
+        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "x"}, "tools": [{"type": "web_search_20260318"}]}]}]}, "tools"),
+    ({"messages": [{"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "custom", "name": "x"}}]}]}, "tool type"),
+    ({"system": [URL_DOC]}, "source"),
+    ({"system": URL_DOC}, "content"),
+    ({"tools": {"type": "web_search_20260318"}}, "tools"),
+    ({"model": ["claude-sonnet-5-6"]}, "model"),
+    ({"messages": [{"role": "user", "content": [{"type": ["text"]}]}]}, "block type"),
 ])
 def test_what_is_not_known_is_refused(world, body, reason):
     reply = world.ask(world.session(), **body)
@@ -245,6 +265,69 @@ def test_neither_key_nor_token_nor_text_is_written(world, caplog):
         r.getMessage() for r in caplog.records if r.name == "gateway")
     for secret in (KEY, token, "SECRET-TEXT"):
         assert secret not in written
+
+
+def test_a_body_that_is_all_brackets_or_deep_is_refused(world):
+    token = world.session()
+    for raw in (b'{"messages": [' + b"{}," * 600_000 + b"{}]}", b'{"messages": ' + b"[" * 100_000 + b"]" * 100_000 + b"}", b"{"):
+        reply = TestClient(world.app).post("/v1/messages", content=raw, headers={"x-api-key": token})
+        assert reply.status_code == 403
+    assert world.view()["active"] == 0 and not world.up.seen
+
+
+def test_a_place_is_taken_before_the_body_is_read(world):
+    """Bodies that never end can wait in memory only as often as the session may ask at once."""
+
+    token = world.session(max_parallel=2)
+
+    async def run():
+        go_on = asyncio.Event()
+
+        async def endless():
+            yield b"{"
+            await go_on.wait()
+
+        async with await _asgi(world, token) as client:
+            waiting = [asyncio.create_task(client.post("/v1/messages", content=endless())) for _ in range(2)]
+            while world.ledger.sessions["s1"].active < 2:
+                await asyncio.sleep(0.01)
+            assert (await client.post("/v1/messages", json={})).status_code == 429
+            go_on.set()
+            assert [r.status_code for r in await asyncio.gather(*waiting)] == [403, 403]
+
+    asyncio.run(run())
+    assert world.view()["active"] == 0
+
+
+def test_the_admin_port_reads_no_body_without_the_secret_and_no_large_one(world):
+    async def ask(headers):
+        read = 0
+
+        async def body():
+            nonlocal read
+            for _ in range(100):
+                read += 1
+                yield b"x" * 65536
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(world.admin.app), base_url="http://g") as client:
+            return (await client.put("/sessions/x", content=body(), headers=headers)).status_code, read
+
+    assert asyncio.run(ask({})) == (401, 0)
+    assert asyncio.run(ask(AUTH)) == (413, 0)  # no length given
+    assert asyncio.run(ask({**AUTH, "content-length": "6553600"})) == (413, 0)
+
+
+def test_refusals_do_not_fill_the_log(world, caplog):
+    token = world.session()
+    for _ in range(50):
+        world.ask(token, speed="fast")
+    assert world.view()["refused"] == {"rule": 50}
+    assert sum(r.name == "gateway" for r in caplog.records) == 5
+
+
+def test_the_content_type_of_the_session_is_not_passed_on(world):
+    world.ask(world.session(), headers={"content-type": "application/json; charset=utf-7"})
+    assert world.up.seen[0].headers["content-type"] == "application/json"
 
 
 def test_the_admin_side(world):

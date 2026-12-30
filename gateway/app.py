@@ -17,17 +17,20 @@ from pathlib import Path
 
 import httpx
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ledger import SESSION_ID, Ledger, Session
-from rules import Refused, betas, check
+from rules import Refused, betas, check, parse
 
 log = logging.getLogger("gateway")
 
-MAX_BODY = 32 * 1024 * 1024
-PASS_UP = re.compile(r"accept|content-type|user-agent|anthropic-version|x-app|x-stainless-[a-z-]+")
+MAX_BODY = 16 * 1024 * 1024
+MAX_ADMIN_BODY = 64 * 1024
+BODY_TIMEOUT_S = 60
+LOGGED_REFUSALS = 5  # per session and reason: a session must not fill the disk with them
+PASS_UP = re.compile(r"accept|user-agent|anthropic-version|x-app|x-stainless-[a-z-]+")
 PASS_DOWN = re.compile(r"content-type|request-id|retry-after|x-should-retry|anthropic-ratelimit-[a-z-]+")
 AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
@@ -110,7 +113,8 @@ def create_session_app(ledger: Ledger, api_key: str, upstream: str, transport: h
 
     def refuse(session: Session, reason: str, status: int, kind: str, message: str, headers: dict | None = None) -> JSONResponse:
         session.refused[reason] = session.refused.get(reason, 0) + 1
-        log.warning("session %s refused: %r", session.id, message if reason == "rule" else reason)
+        if session.refused[reason] <= LOGGED_REFUSALS:
+            log.warning("session %s refused: %r", session.id, message if reason == "rule" else reason)
         return _error(status, kind, message, headers)
 
     @app.post("/v1/messages")
@@ -120,26 +124,48 @@ def create_session_app(ledger: Ledger, api_key: str, upstream: str, transport: h
         session = ledger.by_token(given)
         if session is None:
             return _error(401, "authentication_error", "unknown or revoked token")
-        raw = bytearray()
-        async for part in request.stream():
-            raw += part
-            if len(raw) > MAX_BODY:
-                return refuse(session, "size", 413, "request_too_large", "request too large")
-        try:
-            body = check(json.loads(raw), set(session.models))
-        except (Refused, ValueError, RecursionError) as e:
-            return refuse(session, "rule", 403, "permission_error", str(e) if isinstance(e, Refused) else "invalid JSON")
-        # From here to ``active += 1`` nothing waits, so no other request can come in between.
-        if ledger.by_token(given) is not session:
-            return _error(401, "authentication_error", "unknown or revoked token")
+        # The budget and the place are settled before anything is read: what waits in memory is limited too.
         if session.spent_usd >= session.budget_usd:
             return refuse(session, "budget", 403, "permission_error", "the budget of this task is used up")
         if session.active >= session.max_parallel:
             return refuse(session, "parallel", 429, "rate_limit_error", "too many requests at once", {"retry-after": "2"})
+        session.active += 1
+        handed_over = False
+        try:
+            raw = bytearray()
+            try:
+                async with asyncio.timeout(BODY_TIMEOUT_S):
+                    async for part in request.stream():
+                        raw += part
+                        if len(raw) > MAX_BODY:
+                            return refuse(session, "size", 413, "request_too_large", "request too large")
+            except TimeoutError:
+                return refuse(session, "slow", 408, "invalid_request_error", "the request took too long to arrive")
+            try:
+                body = check(parse(bytes(raw)), set(session.models))
+            except Refused as e:
+                return refuse(session, "rule", 403, "permission_error", str(e))
+            del raw
+            # While the body arrived, the token may have been revoked and other requests have cost money.
+            if ledger.by_token(given) is not session:
+                return _error(401, "authentication_error", "unknown or revoked token")
+            if session.spent_usd >= session.budget_usd:
+                return refuse(session, "budget", 403, "permission_error", "the budget of this task is used up")
+            reply = send(request, session, body)
+            del body
+            handed_over = True  # from here on ``forward`` gives the place back
+        finally:
+            if not handed_over:
+                session.active -= 1
+        return await reply
+
+    def send(request: Request, session: Session, body: dict):
+        """Starts the request to Claude at once; what is returned waits for the start of the answer."""
+
         if "max_tokens" in body:
             body["max_tokens"] = min(body["max_tokens"], session.max_output_tokens)
         headers = {k: v for k, v in request.headers.items() if PASS_UP.fullmatch(k)}
-        headers["x-api-key"] = api_key
+        headers |= {"x-api-key": api_key, "content-type": "application/json"}
         if known := betas(request.headers.get("anthropic-beta")):
             headers["anthropic-beta"] = known
         agent = request.headers.get("x-claude-code-agent-id")
@@ -148,6 +174,7 @@ def create_session_app(ledger: Ledger, api_key: str, upstream: str, transport: h
         # Written again from what was checked, never the raw bytes: with a doubled key, Claude's API could
         # read another value than the check did. ASCII escapes keep half an emoji sendable.
         content = json.dumps(body, separators=(",", ":")).encode()
+        model, streams = body["model"], bool(body.get("stream"))
 
         # The answer is read to its end by its own task: when the session is stopped, the request is
         # billed all the same, and its usage must still be counted.
@@ -155,7 +182,7 @@ def create_session_app(ledger: Ledger, api_key: str, upstream: str, transport: h
         chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
 
         async def forward() -> None:
-            usage = _Usage(bool(body.get("stream")))
+            usage = _Usage(streams)
             status, ended = 0, False
             try:
                 path = request.url.path + ("?beta=true" if request.query_params.get("beta") == "true" else "")
@@ -174,23 +201,26 @@ def create_session_app(ledger: Ledger, api_key: str, upstream: str, transport: h
                 session.active -= 1
                 if counted := usage.end():
                     if "input_tokens" in counted and not request.url.path.endswith("/count_tokens"):
-                        ledger.record(session, body["model"], agent, counted, status=status, **({} if ended else {"cut": True}))
+                        ledger.record(session, model, agent, counted, status=status, **({} if ended else {"cut": True}))
                 chunks.put_nowait(None)
 
-        session.active += 1
         task = asyncio.create_task(forward())
         running.add(task)
         task.add_done_callback(running.discard)
-        try:
-            reply = await asyncio.shield(started)
-        except Exception:  # noqa: BLE001
-            return _error(502, "api_error", "Claude's API could not be reached")
 
-        async def relay():
-            while (chunk := await chunks.get()) is not None:
-                yield chunk
+        async def answer() -> JSONResponse | StreamingResponse:
+            try:
+                reply = await asyncio.shield(started)
+            except Exception:  # noqa: BLE001
+                return _error(502, "api_error", "Claude's API could not be reached")
 
-        return StreamingResponse(relay(), reply.status_code, {k: v for k, v in reply.headers.items() if PASS_DOWN.fullmatch(k)})
+            async def relay():
+                while (chunk := await chunks.get()) is not None:
+                    yield chunk
+
+            return StreamingResponse(relay(), reply.status_code, {k: v for k, v in reply.headers.items() if PASS_DOWN.fullmatch(k)})
+
+        return answer()
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def anything_else(path: str):
@@ -199,12 +229,27 @@ def create_session_app(ledger: Ledger, api_key: str, upstream: str, transport: h
     return app
 
 
-def create_admin_app(ledger: Ledger, secret: str, has_key: bool) -> FastAPI:
-    def auth(authorization: str = Header(default="")) -> None:
-        if not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
-            raise HTTPException(401, "invalid or missing secret")
+class _AdminDoor:
+    """The secret and the size are checked before the body is read: sessions can reach this port too."""
 
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Depends(auth)])
+    def __init__(self, app, secret: str) -> None:
+        self.app, self.expected = app, f"Bearer {secret}".encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = dict(scope["headers"])
+        if not hmac.compare_digest(headers.get(b"authorization", b""), self.expected):
+            return await _error(401, "authentication_error", "invalid or missing secret")(scope, receive, send)
+        size = headers.get(b"content-length", b"0")
+        if b"transfer-encoding" in headers or not size.isdigit() or int(size) > MAX_ADMIN_BODY:
+            return await _error(413, "request_too_large", "request too large")(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+def create_admin_app(ledger: Ledger, secret: str, has_key: bool) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(_AdminDoor, secret=secret)
 
     def find(id: str) -> Session:
         if (session := ledger.sessions.get(id)) is None:
