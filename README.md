@@ -158,6 +158,41 @@ python scripts/anthropic_smoke.py --model claude-haiku-5-5
 
 會印出回覆的前 200 字、`stop_reason`、回應的模型、token 用量與估計花費；沒有金鑰時會說明如何設定並以狀態碼 2 結束。
 
+## Claude Code session 線
+
+一條生產線可以是一個 Claude Code session：團隊負責人（lead）看任務內容，自己決定要不要派 subagent、派幾位。
+做完後由系統跑專案的測試，你看過差異、按「可以」之後，才會寫進專案。固定座位的線照舊，兩種可以並存。
+設計文件：[`specs/claude-session-lines/`](specs/claude-session-lines/)。
+
+### 用法
+
+1. 「**生產線**」→「新增一條線」→ 做事方式選「Claude Code session」（能用時是預設；不能用時會寫原因）。
+   可以設定模型、分工方式、人數、費用上限、時間上限與額外指示。
+2. 派任務到這條線。每位 subagent 會有自己的桌子，做完就離開；上方是花費、上限與「中止」。
+3. 輪到你時按「**看差異**」：逐檔看修改、測試結果與花費，再選「可以，寫入專案」、「重做」（可附意見、提高費用上限）或「放棄」。
+   寫入後還能「復原」。檔案在這段時間被別人改過時，一個檔案都不會寫。
+4. 「**專案筆記**」是每個 session 開始時都會讀到的事。lead 只能提議，要你存入才算數；在桌上直接按「可以」時，提議會留著等你決定。
+
+任務詳情的「分工」分頁列出每個人的摘要與費用。
+
+### 需要什麼
+
+- `TASK_STORE=db`（Docker 預設）。
+- 真的模型：`.env` 裡的 `ANTHROPIC_API_KEY`，並加上 `compose.runner.yml` 啟動（多了 `gateway` 與 `runner`）。
+  金鑰只在 gateway；session 的容器拿到的是一次性通行碼，而且只連得到 gateway。
+- 沒有金鑰也能看流程：`FORCE_MOCK=true` 時 session 是假的，不花錢，只會提議新增一個 `mock-demo/<任務>.md`。
+  任務標題放 `[solo]`、`[team]`、`[fix]`、`[cap]`、`[error]` 可以指定情境，沒放時用 `[team]`。
+- 不需要後端也能看：`?replay=recorded-session`；重錄用 `python backend/scripts/record_session_replay.py --out frontend/public/replay/recorded-session.jsonl`。
+
+### 費用與限制
+
+- 每張任務預設最多 $2（可設 $0.1–$20），含重做；也受每日與專案預算限制。達到上限時已送出的請求會跑完，所以可能略為超出。
+- 同時最多 8 人、一張任務最多 30 人、最長 120 分鐘。預設是 4 人、10 人、30 分鐘。
+- `.env`、`.git/` 等受保護的檔案不會交給 session，也不會被寫回。session 連不到外部網路，不能安裝套件。
+- 只有最近 20 張已寫入、20 張未寫入的任務保留逐行差異，更早的只剩檔案清單。
+- 還原時若原位置被占用，舊檔會以 `.ala-old-…` 存在旁邊，「看差異」會列出檔名。
+- gateway 在請求途中被強制關閉時，那一次請求的費用不會被記到。
+
 ## 執行站（Execution station，選用）
 
 預設**關閉**，上面的 Quickstart 完全不受影響。打開後，編制裡可以多一個「執行」座位（不呼叫 LLM）：它把前面
@@ -237,7 +272,7 @@ FORCE_MOCK=true RUNNER_MODE=fake FAKE_RUNNER_FAIL_FIRST=1 MOCK_RUN_FAIL_FIRST=1 
 
 - `FAKE_RUNNER_FAIL_FIRST`：假 runner 讓每張任務的第一次執行失敗一次；`MOCK_RUN_FAIL_FIRST`：Mock SWE 的第一份檔案清單是壞的，兩者一起就會看到一次退件重做。
 - `MOCK_STEP_DELAY_MS` 對假 runner 是每個指令之間的等待（讓進度看得到）；對真 runner 沒有作用。
-- `cd frontend && npm run e2e:exec`：起一個記憶體版的後端（`backend/scripts/serve_fake_exec.py`）加 Vite，用瀏覽器走完整流程（需要 `EXEC_E2E_PYTHON` 指向裝好後端依賴的 Python）。
+- `cd frontend && npm run e2e:exec`：起記憶體版的後端（`backend/scripts/serve_fake_exec.py`，以及 session 線用的 `serve_fake_session.py`）加 Vite，用瀏覽器走完整流程（需要 `EXEC_E2E_PYTHON` 指向裝好後端依賴的 Python）。
 - replay：`?replay=recorded-exec`；重錄用 `python backend/scripts/record_exec_replay.py --out frontend/public/replay/recorded-exec.jsonl`。
 
 ### 環境變數
@@ -372,7 +407,7 @@ npm run e2e               # Playwright 煙霧測試（AC10 a–f），見下
 ```
 
 不需要後端也能看畫面：開 `http://localhost:5173/?replay=default-run`（另有 `custom-lineup`、`crowded`、
-`crowded-3x8`、`gate`、`recorded-mvp`（Task 26 從真後端錄的）；`&speed=4` 加速；`?project=<id>` 指定專案）。
+`crowded-3x8`、`gate`、`recorded-mvp`（Task 26 從真後端錄的）、`recorded-session`（Claude Code session 線）；`&speed=4` 加速；`?project=<id>` 指定專案）。
 
 `npm run e2e` 會先 build，再用 `vite preview` 播放 replay，不連後端、不連網（Google Fonts 也攔下）。
 不會自動下載瀏覽器：依序用 `PW_CHROMIUM_PATH`、`npx playwright install chromium` 裝的版本、Playwright

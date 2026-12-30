@@ -58,7 +58,7 @@ const overflow = (page: Page) => page.evaluate(() => document.documentElement.sc
 
 test.describe("AC10 a: no horizontal scrollbar", () => {
   for (const [label, viewport] of VIEWPORTS) {
-    for (const replay of ["default-run", "crowded", "crowded-3x8", "gate", "recorded-mvp", "recorded-parallel", "tokens"]) {
+    for (const replay of ["default-run", "crowded", "crowded-3x8", "gate", "recorded-mvp", "recorded-parallel", "recorded-session", "tokens"]) {
       test(`${replay} at ${label}`, async ({ page }) => {
         await page.setViewportSize(viewport);
         await open(page, replay);
@@ -539,6 +539,22 @@ test("recorded-exec (fake runner) plays to the end: sandbox badge, per-command p
   await expect(page.getByTestId("stat-reworks")).toHaveText("1", { timeout: 15_000 });
   await expect(page.getByTestId("stat-completed")).toHaveText("1", { timeout: 15_000 });
   await expect(page.locator('[data-desk][data-state="idle"]')).toHaveCount(4, { timeout: 5_000 });
+  expect(problems).toEqual([]);
+});
+
+test("recorded-session: the subagents come and go, the cost shows, the task ends, clean console", async ({ page }) => {
+  const problems: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error" || m.type() === "warning") problems.push(`${m.type()}: ${m.text()}`);
+  });
+  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+  await page.setViewportSize(DESKTOP);
+  await page.goto("/?replay=recorded-session&speed=2");
+  await expect(page.locator("[data-sub]")).toHaveCount(3);
+  await expect(page.locator("[data-session-meter]")).toContainText("上限 $2.00");
+  await expect(page.getByRole("button", { name: "中止" })).toHaveCount(0); // nothing to stop in a recording
+  await expect(page.getByTestId("stat-completed")).toHaveText("1", { timeout: 20_000 });
+  await expect(page.locator("[data-sub]")).toHaveCount(0);
   expect(problems).toEqual([]);
 });
 
