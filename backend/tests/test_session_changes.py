@@ -474,3 +474,59 @@ def test_changes_of_one_kind(tmp_path, before, after):
     assert w.files() == {"k": b"", **after}
     w.undo()
     assert tree(w.root) == old
+
+
+@pytest.mark.parametrize("does", ["apply", "undo"])
+def test_a_change_of_case_cut_off_at_any_step(tmp_path, monkeypatch, does):
+    """On a disk that ignores case both names are one file, and here even with the same content."""
+
+    for at in range(1, 60):
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        w = World(tmp_path / str(at), {"Read.md": b"1", "b": b"old"}, {"read.md": b"1", "b": b"new"})
+        if does == "undo":
+            w.apply()
+        old = os.listdir(w.root)
+        seen = steps(monkeypatch, at, Killed())
+        try:
+            getattr(w, does)()
+        except Killed:
+            pass
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        w.store = ChangeStore(tmp_path / str(at) / "data")
+        state = w.store.state("p", ID)
+        w.store.recover("p", w.root)
+        if state == ("proposed" if does == "apply" else "applied"):
+            assert sorted(os.listdir(w.root)) == sorted(old), at
+        getattr(w, does)()
+        assert sorted(os.listdir(w.root)) == (["b", "read.md"] if does == "apply" else ["Read.md", "b"]), at
+        if len(seen) < at:
+            break
+    assert at > 12
+
+
+@pytest.mark.parametrize("path, content", [("src/a.py", AFTER["src/a.py"]), ("src/deep/er/new.py", AFTER["src/deep/er/new.py"])])
+def test_somebody_makes_the_same_change_meanwhile(tmp_path, monkeypatch, path, content):
+    w = World(tmp_path)
+
+    def does():
+        (w.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (w.root / path).write_bytes(content)
+
+    does_at(monkeypatch, "stage new-4", does)
+    with pytest.raises(Conflict):
+        w.apply()
+    assert w.files() == BEFORE | {path: content} and not list(w.root.glob(".ala-*"))
+    assert "doing" not in w.store._read_state("p", ID)
+
+
+def test_only_our_own_staging_folders_are_removed(tmp_path):
+    w = World(tmp_path)
+    w.apply()
+    stage = w.store._read_state("p", ID)["stage"]
+    for name in (stage, ".ala-write-mine"):
+        (w.root / name).mkdir()
+        (w.root / name / "old-0").write_bytes(b"")
+    (w.root / ".ala-write-file").write_bytes(b"")
+    w.store.recover("p", w.root)
+    assert sorted(x.name for x in w.root.glob(".ala-*")) == [".ala-write-file", ".ala-write-mine"]
+    assert w.store.recover("p", tmp_path / "gone") == []

@@ -626,3 +626,25 @@ def test_only_the_changes_that_were_seen_are_approved(world, tmp_path):
         assert _post(client, f"/tasks/{id}/approve", {"revision": "older"}).status_code == 409
         assert client.get(_url(f"/tasks/{id}")).json()["task"]["status"] == "awaiting_approval"
         assert _post(client, f"/tasks/{id}/approve", {"revision": revision}).status_code == 200
+
+
+def test_an_approval_that_can_not_even_be_taken_back(world, tmp_path, monkeypatch):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client)
+        demo, real, once = tmp_path / PROJECT / f"mock-demo/{id}.md", world.sessions.update, [1]
+
+        async def fails(session, **changed):
+            if once and (changed.get("changes") or {}).get("state") == "applied":
+                once.clear()
+                demo.write_text("typed just now")
+                raise OSError("no database")
+            return await real(session, **changed)
+
+        monkeypatch.setattr(world.sessions, "update", fails)
+        r = _post(client, f"/tasks/{id}/approve")
+        assert r.status_code == 500 and "已經寫入" in r.json()["detail"] and _changes(client, id).json()["state"] == "applied"
+        _post(client, f"/tasks/{id}/abandon")
+        wait_status(client, id, "failed")
+        assert _post(client, f"/tasks/{id}/changes/undo").status_code == 409 and demo.read_text() == "typed just now"
+        demo.write_text("\n".join(x[1:] for x in _changes(client, id).json()["files"][0]["lines"][1:]) + "\n")
+        assert _post(client, f"/tasks/{id}/changes/undo").status_code == 200 and not demo.exists()

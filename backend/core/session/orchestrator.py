@@ -290,10 +290,13 @@ class SessionOrchestrator(PipelineOrchestrator):
                 logger.exception("session %s: the approval could not be stored", record.id)
                 await asyncio.to_thread(store.retract, *where)
                 raise ChangesError("核准沒有存成功，已還原寫入的檔案，請再試一次") from e
-        except ChangesError:
-            stored = await self._sessions.get(record.id)
+        except ChangesError as e:
+            stored, state = await self._sessions.get(record.id), await asyncio.to_thread(store.state, *where[:2])
             await self._sessions.update(
-                record.id, status="awaiting_approval", changes={**(stored.changes or {}), "state": "proposed"})
+                record.id, status="awaiting_approval", changes={**(stored.changes or {}), "state": state})
+            if state == "applied":  # changed again before it could be taken back
+                raise ChangesError(
+                    "修改已經寫入專案，但核准沒有存成功，而且檔案又被改過，無法自動還原。請再按一次核准；若要放棄，放棄後可以復原") from e
             raise
 
     async def deliver(self, task_id: str, picks: Sequence[Pick] = (), revision: str | None = None) -> bool:

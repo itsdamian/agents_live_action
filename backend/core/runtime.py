@@ -70,6 +70,7 @@ from core.project_scanner import (
 )
 from core.project_migration import migrate_project
 from core.stores import (
+    SESSION_OVER,
     AgentRecord,
     ImportRepository,
     LineupRepository,
@@ -655,7 +656,7 @@ class FactoryRuntime:
         """Returns the notes that came with this task: they stay. ``ValueError``: nothing of this task is in the project; :class:`ChangesError`: it stays as it is."""
 
         record = await self.sessions.repo.latest(project_id, task_id) if self.sessions is not None else None
-        if record is None or record.status != "done" or (record.changes or {}).get("state") != "applied":
+        if record is None or record.status not in SESSION_OVER or (record.changes or {}).get("state") != "applied":
             raise ValueError(f"Nothing to undo for task {task_id}")
         await asyncio.to_thread(self.sessions.changes.undo, project_id, record.id, self.project_path(project_id))
         await self.sessions.repo.update(record.id, changes={**record.changes, "state": "undone"})

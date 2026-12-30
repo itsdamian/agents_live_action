@@ -40,6 +40,7 @@ MAX_CHANGED = 200
 MAX_FILE = 512 * 1024
 MAX_TOTAL = 5 * 1024 * 1024
 PUT_BACK_TRIES = 3
+READY = "ready"
 KEEP = 20  # per project: sessions that were written back, and as many that were not
 DIFF_LINES = 1500  # per file, unless one file is asked for
 MAX_COMPARED = 1_000_000  # old lines x new lines; beyond it a file is shown as replaced
@@ -349,39 +350,48 @@ class _Folder:
             os.rmdir(name, dir_fd=fd)
 
     def clear(self, stage: str) -> None:
-        if self.look(stage) is None:
+        if stage not in os.listdir(self.fd):
             return
         for path in list(self._under(stage)):
             self._remove(path)
         self._remove_folder(stage)
 
     def put(self, changes: list[Change], owners: dict[str, list[int]], stage: str) -> None:
-        """Old files are moved aside and looked at there, so an edit made a moment ago is seen and never lost."""
+        """Old files are moved aside and looked at there, so an edit made a moment ago is seen and never lost.
+
+        The staging folder is the record of how far this got: before ``ready`` nothing is touched, ``old-i``
+        is there once a file was moved aside, ``new-i`` until the new one was placed."""
 
         for i, c in enumerate(changes):
             if c.new is not None:
                 self._stage(stage, f"new-{i}", c.new, owners.get(c.path))
         if conflicts := self.conflicts(changes):  # changed while the new files were prepared
             raise Conflict(conflicts)
-        aside = [(f"{stage}/old-{i}", c) for i, c in enumerate(changes) if c.old is not None]
-        for name, c in aside:
-            try:
-                self._move_aside(c.path, name)
-            except FileNotFoundError:
-                raise Conflict([c.path]) from None
-            if not self.holds(name, c.old):
-                raise Conflict([c.path])
-        for i, c in enumerate(changes):
-            if c.new is None:
-                continue
-            try:
-                if c.old is None and (found := self.look(c.path)) and stat.S_ISDIR(found.st_mode):
-                    self._remove_folder(c.path)
-                self._move(f"{stage}/new-{i}", c.path)
-            except (FileExistsError, NotADirectoryError):
-                raise Conflict([c.path]) from None
+        self._stage(stage, READY, b"", None)
+        # What goes makes room first; then file by file, so that none is away for longer than a moment.
+        for i, c in sorted(enumerate(changes), key=lambda x: x[1].new is not None):
+            if c.old is not None:
+                try:
+                    self._move_aside(c.path, f"{stage}/old-{i}")
+                except FileNotFoundError:
+                    raise Conflict([c.path]) from None
+                if not self.holds(f"{stage}/old-{i}", c.old):
+                    raise Conflict([c.path])
+            if c.new is not None:
+                try:
+                    if c.old is None and (found := self.look(c.path)) and stat.S_ISDIR(found.st_mode):
+                        self._remove_folder(c.path)
+                    self._move(f"{stage}/new-{i}", c.path)
+                except (FileExistsError, NotADirectoryError):
+                    raise Conflict([c.path]) from None
         # An editor that had the old file open may have saved into it since.
-        if late := [c.path for name, c in aside if not self.holds(name, c.old)]:
+        late = [c.path for i, c in enumerate(changes) if c.old is not None and not self.holds(f"{stage}/old-{i}", c.old)]
+        # Or somebody made a file again that has just gone.
+        files = {_key(c.path) for c in changes if c.new is not None}
+        folders = {_key(p) for c in changes if c.new is not None for p in _parents(c.path)}
+        late += [c.path for c in changes if c.new is None and not self.holds(c.path, None)
+                 and _key(c.path) not in folders and not files & {_key(p) for p in (c.path, *_parents(c.path))}]
+        if late:
             raise Conflict(late)
 
     def remove_empty(self, folders: Iterable[str]) -> None:
@@ -392,33 +402,44 @@ class _Folder:
                 pass
 
     def put_back(self, changes: list[Change], owners: dict[str, list[int]], stage: str, made: list[str]) -> list[str]:
-        """Undo a :meth:`put` that got anywhere. Returns what somebody else changed since: it stays."""
+        """Undo a :meth:`put` that got anywhere; cut off itself, it can be done again. Returns what somebody
+        else changed since: it stays."""
 
-        others = []
-        for i, c in enumerate(changes):
-            if c.new is not None and self.holds(c.path, c.new) and (
-                    c.old is None or self.look(f"{stage}/old-{i}") is not None):
-                self._remove(c.path)
-        self.remove_empty(made)
-        for i, c in enumerate(changes):
-            if c.old is None:
-                continue
-            aside = f"{stage}/old-{i}"
-            there = self.look(aside) is not None
-            if self.holds(c.path, None):
-                if there:
-                    self._move(aside, c.path)  # as it is now: with an edit that was saved into it
-                else:
-                    self._stage(stage, f"back-{i}", c.old, owners.get(c.path))
-                    self._move(f"{stage}/back-{i}", c.path)
-            elif not self.holds(c.path, c.old):
-                others.append(c.path)
-        # Looked at once more before the old files here go: a folder that Docker Desktop mounts says now and
-        # then that something is not there although it is.
-        if left := [c.path for c in changes if c.new is not None and self.holds(c.path, c.new)]:
-            raise OSError(errno.EAGAIN, "not put back", left[0])
-        if left := [c.path for c in changes if c.old is not None and self.holds(c.path, None)]:
-            raise OSError(errno.EAGAIN, "not put back", left[0])
+        def there() -> set[str]:
+            try:
+                with self.within(f"{stage}/x") as (fd, _):
+                    return set(os.listdir(fd))
+            except FileNotFoundError:
+                return set()
+
+        others, names = [], there()
+        if READY in names:
+            for i, c in enumerate(changes):
+                ours = f"{stage}/new-{i}"
+                if c.new is None or not self.holds(c.path, c.new):
+                    continue
+                if f"new-{i}" not in names:
+                    self._move_aside(c.path, ours)
+                elif self.same_file(ours, c.path):  # placed, but not yet gone from here
+                    self._remove(c.path)
+            self.remove_empty(made)
+            for i, c in enumerate(changes):
+                if c.old is None:
+                    continue
+                if not self.holds(c.path, None):
+                    if not self.holds(c.path, c.old):
+                        others.append(c.path)
+                elif f"old-{i}" in names:
+                    self._move(f"{stage}/old-{i}", c.path)  # as it is now: with an edit that was saved into it
+            # Looked at once more before the old files here go: a folder that Docker Desktop mounts says now
+            # and then that something is not there although it is.
+            names = there()
+            for i, c in enumerate(changes):
+                placed = c.new is not None and f"new-{i}" not in names and self.holds(c.path, c.new)
+                if placed or (f"old-{i}" in names and self.holds(c.path, None)):
+                    raise OSError(errno.EAGAIN, "not put back", c.path)
+        elif any(name.startswith("old-") for name in names):
+            raise OSError(errno.EAGAIN, "not all of the folder is seen", stage)
         self.clear(stage)
         return others
 
@@ -530,21 +551,23 @@ class ChangeStore:
             try:
                 if state.get("doing"):
                     state = self._put_back(project_id, session_id, project)
-                self._clear_stages(project_id, project)
                 if not changes:
                     self._write_state(project_id, session_id, {"state": to, **more})
                     return
                 with _Folder(project) as folder:
+                    self._clear_stages(project_id, folder)
                     if conflicts := folder.conflicts(changes):
                         raise Conflict(conflicts)
                     owners = state.get("owners", {}) | folder.owners(changes)
                     doing = {"to": to, "stage": STAGE + secrets.token_hex(8), "made": folder.missing_folders(changes)}
                     # Folders made for the changes go again with them.
                     before = {"state": since, "owners": owners, "made": state.get("made", [])}
+                    # ``stage`` is named again once all is written: from then on it is only rubbish.
                     self._write_state(project_id, session_id, {**before, "doing": doing})
                     try:
                         folder.put(changes, owners, doing["stage"])
-                        after = {"state": to, "owners": owners, "made": doing["made"] if to == "applied" else [], **more}
+                        after = {"state": to, "owners": owners, "made": doing["made"] if to == "applied" else [],
+                                 "stage": doing["stage"], **more}
                         self._write_state(project_id, session_id, after)
                     except Exception:
                         self._put_back(project_id, session_id, project)
@@ -581,6 +604,7 @@ class ChangeStore:
                     time.sleep(0.3)
             if others:
                 logger.warning("session %s: changed by others since, so left as they are: %s", session_id, others)
+            state["stage"] = doing["stage"]
             self._write_state(project_id, session_id, state)
             return state
         except Exception as e:
@@ -605,19 +629,21 @@ class ChangeStore:
                         found.append(id)
                 except (_Stuck, OSError, ValueError):  # one session's trouble must not keep the backend from starting
                     logger.error("session %s: its files are not looked after", id)
-            self._clear_stages(project_id, project)
+            try:
+                with _Folder(project) as folder:
+                    self._clear_stages(project_id, folder)
+            except (OSError, ValueError):
+                logger.exception("project %s: old staging folders are not removed", project_id)
         return found
 
-    def _clear_stages(self, project_id: str, project: Path) -> None:
+    def _clear_stages(self, project_id: str, folder: _Folder) -> None:
         """Folders of writes that were finished, when the backend ended before it had removed them."""
 
+        names = set(os.listdir(folder.fd))
         for path in (self._root / project_id).glob("*/state.json"):
-            if self._read_state(project_id, path.parent.name).get("doing"):
-                return
-        with _Folder(project) as folder:
-            for name in os.listdir(folder.fd):
-                if name.startswith(STAGE):
-                    folder.clear(name)
+            state = self._read_state(project_id, path.parent.name)
+            if not state.get("doing") and state.get("stage") in names:
+                folder.clear(state["stage"])
 
     # -- the end
     def tidy(self, project_id: str, open_sessions: Iterable[str]) -> None:
