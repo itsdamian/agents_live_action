@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -41,6 +42,7 @@ from core.deliverables import (
 )
 from core.runtime import ProjectInitFailedError
 from core.session.changes import ChangesError, Conflict
+from core.session.notes import NoteError, NoteGone, Pick
 from core.session.space import SpaceError
 from core.task_logs import list_task_logs, resolve_task_log
 from core.task_watcher import append_task
@@ -60,6 +62,17 @@ class NewTaskRequest(BaseModel):
     approval: Approval = Approval.NONE
     # The line the task runs on (live-action-hud plan 10.1); none = the lines' rules decide.
     pipeline: str | None = Field(default=None, min_length=1, max_length=24)
+
+
+class NotePick(BaseModel):
+    id: int
+    text: str | None = None  # the user's own wording
+
+
+class ApproveRequest(BaseModel):
+    """Session lines: which of the lead's proposals go into the project notes; the others keep waiting."""
+
+    notes: list[NotePick] = Field(default_factory=list, max_length=40)
 
 
 class RejectRequest(BaseModel):
@@ -260,7 +273,7 @@ async def stop_task(project_id: str, task_id: str, request: Request) -> dict:
 
 
 @router.post("/projects/{project_id}/tasks/{task_id}/approve")
-def approve_task(project_id: str, task_id: str, request: Request) -> dict:
+def approve_task(project_id: str, task_id: str, request: Request, payload: ApproveRequest | None = None) -> dict:
     """Approve a task paused at a human approval gate, resuming it (task 17).
 
     Returns ``409`` when the task is not currently awaiting approval, so a
@@ -272,8 +285,11 @@ def approve_task(project_id: str, task_id: str, request: Request) -> dict:
     if orchestrator is None:
         raise HTTPException(status_code=404, detail=f"Unknown project: {project_id}")
     if orchestrator.session_gate(task_id) is not None:
-        return _decide(runtime.approve_session(project_id, task_id), runtime, task_id) or {
-            "task_id": task_id, "decision": "approved"}
+        picks = [Pick(n.id, n.text) for n in payload.notes] if payload else []
+        _, refused = _decide(runtime.approve_session(project_id, task_id, picks), runtime)
+        return refused or {"task_id": task_id, "decision": "approved"}
+    if payload and payload.notes:
+        raise HTTPException(status_code=422, detail="只有 session 線的任務可以存入筆記")
     if not orchestrator.approve(task_id):
         raise HTTPException(
             status_code=409,
@@ -297,8 +313,9 @@ def reject_task(
     if orchestrator is None:
         raise HTTPException(status_code=404, detail=f"Unknown project: {project_id}")
     if orchestrator.session_gate(task_id) is not None:
-        return _decide(runtime.reject_session(project_id, task_id, payload.note, payload.budget_usd), runtime, task_id, 422) or {
-            "task_id": task_id, "decision": "rejected", "note": payload.note}
+        _, refused = _decide(
+            runtime.reject_session(project_id, task_id, payload.note, payload.budget_usd), runtime, 422)
+        return refused or {"task_id": task_id, "decision": "rejected", "note": payload.note}
     if payload.budget_usd is not None:
         raise HTTPException(status_code=422, detail="只有 session 線的任務可以調整費用上限")
     if not orchestrator.reject(task_id, payload.note):
@@ -309,18 +326,19 @@ def reject_task(
     return {"task_id": task_id, "decision": "rejected", "note": payload.note}
 
 
-def _decide(work, runtime, task_id: str, refused: int = 500) -> JSONResponse | None:
-    """Run a decision about a session on the runtime's loop; an answer only when it was not carried out."""
+def _decide(work, runtime, refused: int = 500) -> tuple[Any, JSONResponse | None]:
+    """Run a decision about a session on the runtime's loop: its result, and the answer when files are in the way."""
 
     try:
-        runtime.run_on_loop(work, timeout=120)
+        return runtime.run_on_loop(work, timeout=120), None
     except Conflict as exc:
-        return JSONResponse(status_code=409, content={"detail": str(exc), "conflicts": exc.paths})
+        return None, JSONResponse(status_code=409, content={"detail": str(exc), "conflicts": exc.paths})
     except ChangesError as exc:
         raise HTTPException(status_code=refused, detail=str(exc)) from exc
+    except NoteError as exc:
+        raise HTTPException(status_code=409 if isinstance(exc, NoteGone) else 422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return None
 
 
 @router.post("/projects/{project_id}/tasks/{task_id}/abandon")
@@ -353,12 +371,13 @@ def get_task_changes(project_id: str, task_id: str, request: Request, path: str 
 @router.post("/projects/{project_id}/tasks/{task_id}/changes/undo")
 def undo_task_changes(project_id: str, task_id: str, request: Request) -> dict:
     """Put the project back as it was before the task's changes were written. ``409`` when they are not in
-    the project, or when a file was changed again since."""
+    the project, or when a file was changed again since. ``notes``: what this task added to the notes stays."""
 
     runtime = get_runtime(request)
     if runtime.ensure_project(project_id) is None:
         raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
-    return _decide(runtime.undo_changes(project_id, task_id), runtime, task_id) or {"task_id": task_id, "state": "undone"}
+    notes, refused = _decide(runtime.undo_changes(project_id, task_id), runtime)
+    return refused or {"task_id": task_id, "state": "undone", "notes": notes}
 
 
 # The log-file agent names of the built-in stations (a custom agent's logs carry its id).

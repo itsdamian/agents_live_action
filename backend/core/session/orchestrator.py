@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +20,7 @@ from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, EVENT_STATION_U
 from core.session import prompts
 from core.session.changes import ChangesError, ChangeStore, compare
 from core.session.events import OutputReader, SessionEvent
+from core.session.notes import NoteBook, Pick, read_proposals
 from core.session.secrets import hide
 from core.session.space import Account, Check, SessionSpace, SpaceError, SpaceFactory, TurnSpec, Use
 from core.stores import SESSION_OVER, SessionAgentRecord, SessionRecord, SessionRepository
@@ -55,6 +56,7 @@ class SessionOrchestrator(PipelineOrchestrator):
     default_model: the model of a line that names none, asked when a task starts.
     roles: the project's own agents, for ``--agents``.
     run_id: the id of the task's open run in the history.
+    notes: the project notes a session starts with, and where its proposals go.
     """
 
     def __init__(
@@ -70,6 +72,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         default_model: Callable[[], str],
         roles: Callable[[], Awaitable[dict[str, dict]]] | None = None,
         run_id: Callable[[str], Awaitable[int | None]] | None = None,
+        notes: NoteBook | None = None,
         **kwargs,
     ) -> None:
         self.settings = session_settings(settings)
@@ -81,6 +84,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         self._default_model = default_model
         self._roles = roles
         self._run_id = run_id
+        self._notes = notes
         self._restored: dict[str, SessionRecord] = {}  # by task: sessions from before the restart
         self._spaces: dict[str, SessionSpace] = {}
         self._stopped: set[str] = set()
@@ -141,6 +145,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             record = SessionRecord(
                 id=uuid.uuid4().hex, project_id=self.project_id, task_id=task.id, pipeline_id=pid, status="working",
                 budget_usd=settings["budget_usd"], settings=settings, prompt=prompts.task_prompt(task),
+                notes=await self._notes.for_session(self.project_id) if self._notes else [],
                 run_id=await self._run_id(task.id) if self._run_id else None, created_at=datetime.now())
             await self._sessions.create(record)
         try:
@@ -203,6 +208,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         if before is not None and before.status == "working":  # cut off: what is done so far, to look at
             try:
                 async with asyncio.timeout(KEEP_S):
+                    await self._note_proposals(record, space)
                     await self._propose(record, space)
             except Exception as e:  # noqa: BLE001 - the task has failed all the same
                 logger.warning("session %s: its unfinished changes are not kept: %s", record.id, e)
@@ -253,6 +259,17 @@ class SessionOrchestrator(PipelineOrchestrator):
             raise SpaceError(str(e)) from e
         return left.files
 
+    async def _note_proposals(self, record: SessionRecord, space: SessionSpace) -> None:
+        """What the lead would note down. It never decides how the task ends."""
+
+        if self._notes is None:
+            return
+        try:
+            proposals = read_proposals(await space.notes(), record.notes)
+            await self._notes.propose(self.project_id, record.task_id, proposals)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("session %s: its proposals for the notes are not kept: %s", record.id, e)
+
     async def _write(self, record: SessionRecord) -> None:
         """The changes into the project. Raises :class:`ChangesError` when nothing was written; then it is the
         user's turn again. The approval is kept first, so a restart goes on from here."""
@@ -266,15 +283,23 @@ class SessionOrchestrator(PipelineOrchestrator):
         stored = await self._sessions.get(record.id)
         await self._sessions.update(record.id, changes={**(stored.changes or {}), "state": "applied"})
 
-    async def deliver(self, task_id: str) -> bool:
-        """Approve: write the changes, then let the task go on. ``False``: it does not wait for the user.
-        After a :class:`ChangesError` it still waits."""
+    async def deliver(self, task_id: str, picks: Sequence[Pick] = ()) -> bool:
+        """Approve: write the changes, take over the picked proposals for the notes, then let the task go on.
+        ``False``: it does not wait for the user. After a :class:`ChangesError` or :class:`NoteError` nothing of
+        both is done and it still waits."""
 
         if task_id in self._deciding or not self.is_awaiting_approval(task_id):
             return False
         self._deciding.add(task_id)
         try:
-            await self._write(await self._sessions.latest(self.project_id, task_id))
+            record = await self._sessions.latest(self.project_id, task_id)
+            if not picks:
+                await self._write(record)
+            else:
+                async with self._notes.locks[self.project_id]:
+                    picked = await self._notes.check(self.project_id, picks)
+                    await self._write(record)
+                    await self._notes.store(self.project_id, picked)
             return self.approve(task_id)
         finally:
             self._deciding.discard(task_id)
@@ -346,6 +371,7 @@ class SessionOrchestrator(PipelineOrchestrator):
                 await self._sessions.update(record.id, status="testing")
                 step = "testing"
             elif step == "testing":
+                await self._note_proposals(record, space)
                 check = await space.check(n, await self._propose(record, space))
                 await self._report(task, check, n - asked)
                 await self._sessions.update(record.id, tests_passed=check.passed)

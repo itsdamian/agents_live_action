@@ -50,7 +50,7 @@ class Conflict(ChangesError):
     """The project is not any more as the session saw it. Nothing was written."""
 
     def __init__(self, paths: list[str]) -> None:
-        super().__init__("這些檔案在任務進行期間被改過，沒有寫入任何內容：" + "、".join(paths[:5]) + ("…" if len(paths) > 5 else ""))
+        super().__init__("這些檔案又被改過，沒有寫入任何內容：" + "、".join(paths[:5]) + ("…" if len(paths) > 5 else ""))
         self.paths = paths
 
 

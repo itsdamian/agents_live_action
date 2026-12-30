@@ -22,7 +22,7 @@ from core.session.orchestrator import count
 from core.session.space import Account, Use
 from core.session.service import NOT_TAKEN_UP, SessionService
 from core.stores import AgentRecord, SessionAgentRecord, SessionRecord
-from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
+from core.stores.memory import InMemoryNoteRepository, InMemoryRunRepository, InMemorySessionRepository
 from core.usage_tracker import UsageTracker
 from main import create_app
 from models.session_line import DEFAULTS
@@ -47,14 +47,14 @@ DESIGNER = {"id": "designer", "display_name": "設計師", "duty": "畫介面", 
 class SessionWorld(World):
     def __init__(self):
         super().__init__(FakeRunner(step_delay_ms=0))
-        self.sessions = InMemorySessionRepository()
+        self.sessions, self.notes = InMemorySessionRepository(), InMemoryNoteRepository()
 
     def app(self, root):
         app = create_app(projects_dir=str(root))
         app.state.runtime = FactoryRuntime(
             projects_dir=root, task_store="db", task_repo=self.tasks, run_repo=self.runs, project_repo=self.projects,
             lineup_repo=self.lineups, checkpointer=self.saver, runner=self.runner, session_repo=self.sessions,
-            session_data=root.parent / f"{root.name}-sessions")
+            note_repo=self.notes, session_data=root.parent / f"{root.name}-sessions")
         return app
 
 
@@ -484,7 +484,7 @@ def test_changes_are_shown_written_and_undone(world, tmp_path):
         demo.write_text("later work")
         assert _post(client, f"/tasks/{id}/changes/undo").json()["conflicts"] == [file["path"]]
         demo.write_text("\n".join(x[1:] for x in file["lines"][1:]) + "\n")
-        assert _post(client, f"/tasks/{id}/changes/undo").json() == {"task_id": id, "state": "undone"}
+        assert _post(client, f"/tasks/{id}/changes/undo").json() == {"task_id": id, "state": "undone", "notes": []}
         assert not demo.exists() and _changes(client, id).json()["state"] == "undone"
         assert _post(client, f"/tasks/{id}/changes/undo").status_code == 409
 
@@ -530,3 +530,66 @@ def test_a_write_cut_off_by_the_end_of_the_backend(world, tmp_path, monkeypatch)
         assert not list((tmp_path / PROJECT).glob(".ala-write-*")) and not (tmp_path / PROJECT / "mock-demo").exists()
         assert _post(client, f"/tasks/{id}/approve").status_code == 200
         wait_status(client, id, "done")
+
+
+# -- the project notes (plan S14, AC14) ------------------------------------------------------------
+def _notes(client):
+    return client.get(_url("/notes")).json()
+
+
+def _session(client, world, id):
+    return client.app.state.runtime.run_on_loop(world.sessions.latest(PROJECT, id))
+
+
+def test_a_proposal_counts_only_once_the_user_takes_it(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        first = _at_gate(client, "[team] a")
+        (p,) = _notes(client)["proposals"]
+        assert (p["action"], p["task_id"], p["stale"]) == ("add", first, False) and _notes(client)["notes"] == []
+        _post(client, f"/tasks/{first}/approve")  # without a look at the proposals
+        wait_status(client, first, "done")
+        assert _notes(client)["notes"] == [] and [x["id"] for x in _notes(client)["proposals"]] == [p["id"]]
+        second = _at_gate(client, "[solo] b")
+        assert _session(client, world, second).notes == []
+        assert client.put(_url(f"/notes/{p['id']}"), json={"accept": True, "text": "用 4 個空格縮排"}).status_code == 200
+        assert _session(client, world, second).notes == []  # a task that has begun keeps its notes
+        _post(client, "/pipelines", {**AI, "id": "ai2", "name": "AI 線二"})
+        third = _task(client, "[solo] c", "ai2")  # another line reads the same ones
+        wait_status(client, third, "awaiting_approval")
+        assert _session(client, world, third).notes == [{"id": p["id"], "text": "用 4 個空格縮排"}]
+    with TestClient(world.app(tmp_path)) as client:
+        (note,) = _notes(client)["notes"]
+        assert (note["text"], note["task_id"]) == ("用 4 個空格縮排", first) and _notes(client)["proposals"] == []
+        assert client.delete(_url(f"/notes/{p['id']}")).json()["notes"] == []
+        assert client.delete(_url(f"/notes/{p['id']}")).status_code == 409
+        assert client.app.state.runtime.run_on_loop(client.app.state.runtime.notes.for_session("other")) == []
+
+
+def test_approving_takes_the_changes_and_the_picked_notes_or_neither(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client, "[team] a")
+        (p,) = _notes(client)["proposals"]
+        demo = tmp_path / PROJECT / f"mock-demo/{id}.md"
+        for picks, status in (([{"id": 999}], 409), ([{"id": p["id"], "text": "password: hunter2222"}], 422), ([{"id": p["id"], "text": "x" * 301}], 422)):
+            assert _post(client, f"/tasks/{id}/approve", {"notes": picks}).status_code == status and not demo.exists()
+        demo.parent.mkdir()
+        demo.write_text("mine")
+        assert _post(client, f"/tasks/{id}/approve", {"notes": [{"id": p["id"]}]}).json()["conflicts"]
+        assert _notes(client)["notes"] == [] and len(_notes(client)["proposals"]) == 1
+        demo.unlink()
+        assert _post(client, f"/tasks/{id}/approve", {"notes": [{"id": p["id"], "text": "改過的文字"}]}).status_code == 200
+        wait_status(client, id, "done")
+        assert demo.exists() and [n["text"] for n in _notes(client)["notes"]] == ["改過的文字"] and _notes(client)["proposals"] == []
+        undone = _post(client, f"/tasks/{id}/changes/undo").json()
+        assert [n["text"] for n in undone["notes"]] == ["改過的文字"] == [n["text"] for n in _notes(client)["notes"]]
+
+
+def test_notes_by_hand(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _post(client, "/notes", {"text": "  一行\n兩行 "}).json()["id"]
+        assert _notes(client)["notes"][0]["text"] == "一行 兩行"
+        assert client.put(_url(f"/notes/{id}"), json={"text": "新的"}).json()["notes"][0]["text"] == "新的"
+        assert client.put(_url(f"/notes/{id}"), json={"accept": True}).status_code == 409
+        assert client.put(_url("/notes/99"), json={"text": "x"}).status_code == 409
+        for bad in ("", " \u202e ", "x" * 301, "token=abcdef123456", "\x00"):
+            assert _post(client, "/notes", {"text": bad}).status_code == 422, bad

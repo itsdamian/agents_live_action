@@ -6,6 +6,7 @@ The wording on delegation decides whether subagents are used at all, and with th
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 
 from core.stores import AgentRecord
@@ -48,7 +49,9 @@ most 5 to {NOTES_FILE} before you finish, each text at most 300 characters and n
 
 
 def _block(title: str, intro: str, body: str) -> str:
-    return f"## {title}\n{intro}\n\n<{title.lower().replace(' ', '-')}>\n{body}\n</{title.lower().replace(' ', '-')}>"
+    tag = title.lower().replace(" ", "-")
+    body = re.sub(rf"(?i)<(?=\s*/?\s*{tag})", "(", body)  # the text can not end its own block
+    return f"## {title}\n{intro}\n\n<{tag}>\n{body}\n</{tag}>"
 
 
 def _cut(text: str, limit: int) -> str:

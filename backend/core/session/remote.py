@@ -241,6 +241,10 @@ class RemoteSession:
         meta = await self._patiently(lambda: self._test(files))
         return Check(meta["passed"], meta["feedback"], report=meta["report_full"], commands=meta["commands"], files=meta["files"])
 
+    async def notes(self) -> bytes | None:
+        reply = await self._runner.ask("GET", f"{self._path}/notes", ok=(404,), patience=10)
+        return reply.content if reply.status_code == 200 else None
+
     async def close(self) -> None:
         """The token first: from then on nothing can cost money, whatever fails afterwards."""
 

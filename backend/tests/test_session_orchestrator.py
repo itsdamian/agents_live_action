@@ -11,17 +11,18 @@ from tests.pipeline_harness import make_project, make_task
 
 from core.session.changes import ChangeStore, Conflict
 from core.session.fake import FakeSession
+from core.session.notes import NoteBook
 from core.session.orchestrator import SessionOrchestrator, _Watch
 from core.session.space import Account, Check, SpaceError, TurnEnd, Use
 from core.stores import SessionRecord
-from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
+from core.stores.memory import InMemoryNoteRepository, InMemoryRunRepository, InMemorySessionRepository
 from core.task_history import HistoryRecorder, TrackerUsage
 from core.usage_tracker import UsageTracker
 from models.task import Status
 
 
 class Line:
-    def __init__(self, tmp_path, title, *, settings=None, pace=0.0, tracker=None, **task):
+    def __init__(self, tmp_path, title, *, settings=None, pace=0.0, tracker=None, notes=None, **task):
         self.task = make_task(title=title, **task)
         self.project = make_project(tmp_path, [self.task])
         self.events, self.live, self.spaces, self.specs = [], [], [], []
@@ -52,7 +53,7 @@ class Line:
             return run and run.id
 
         self.orch = SessionOrchestrator(
-            "demo", self.project, pipeline_id="main", settings=settings, sessions=self.sessions, space=space, changes=self.changes,
+            "demo", self.project, pipeline_id="main", settings=settings, sessions=self.sessions, space=space, changes=self.changes, notes=notes,
             default_model=lambda: "claude-sonnet-5-6", run_id=run_id, usage_tracker=self.tracker, on_event=on_event,
             on_live_event=lambda e, d: self.live.append((e, d)))
 
@@ -851,3 +852,40 @@ def test_a_second_try_to_open_hands_over_the_same_copy(tmp_path):
 
     asyncio.run(go())
     assert given[0] == given[1] and given[0]["a.txt"] == b"first"
+
+
+def test_a_failed_or_abandoned_task_leaves_its_proposals(tmp_path):
+    for title, decisions in (("[team]", [("abandon",)]), ("[team]", [("reject", "再改"), ("abandon",)])):
+        repo = InMemoryNoteRepository()
+        folder = tmp_path / str(len(decisions))
+        folder.mkdir()
+        Line(folder, title, notes=NoteBook(repo)).run(*decisions)
+        (note,) = repo._notes.values()  # the last turn's in place of the first one's
+        assert note.status == "proposed" and note.task_id == "task-001"
+
+
+def test_proposals_that_can_not_be_read_do_not_fail_the_task(tmp_path):
+    line = Line(tmp_path, "[team]", notes=NoteBook(InMemoryNoteRepository()))
+    make = line.orch._space
+
+    def space(task, record):
+        made = make(task, record)
+
+        async def notes():
+            raise SpaceError("gone")
+
+        made.notes = notes
+        return made
+
+    line.orch._space = space
+    assert line.run(("approve",)).session.status == "done"
+
+
+def test_the_session_is_told_the_notes_of_its_start(tmp_path):
+    repo = InMemoryNoteRepository()
+    book = NoteBook(repo)
+    asyncio.run(book.add("demo", "API 一律回傳 JSON"))
+    asyncio.run(book.add("other", "別的專案"))
+    line = Line(tmp_path, "[solo]", notes=book)
+    line.run(("reject", "再改"), ("approve",))
+    assert all("[1] API 一律回傳 JSON" in s.system and "別的專案" not in s.system for s in line.specs) and len(line.specs) == 2

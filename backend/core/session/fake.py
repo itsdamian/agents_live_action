@@ -131,5 +131,9 @@ class FakeSession:
             return Check(False, "（示範）tests/test_api.py：預期 200，實際 500", "（示範）1 個測試失敗")
         return Check(True, report="（示範）全部通過")
 
+    async def notes(self) -> bytes | None:
+        note = {"action": "add", "text": "（示範）這條筆記由 Mock session 提出，核准後之後的任務都會讀到"}
+        return json.dumps([note]).encode() if self._scenario == "team" else None
+
     async def close(self) -> None:
         self._stopped.set()

@@ -103,6 +103,9 @@ class SessionSpace(Protocol):
     async def check(self, n: int, files: dict[str, bytes]) -> Check:
         """The system's own test of these files."""
 
+    async def notes(self) -> bytes | None:
+        """``notes.json`` as the session wrote it: its proposals for the project notes."""
+
     async def close(self) -> None:
         """Stop what runs and remove everything. More than once is fine."""
 

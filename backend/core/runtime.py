@@ -24,6 +24,7 @@ import contextlib
 import logging
 import os
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -58,6 +59,7 @@ from core.pipeline import (
 )
 from core.project_pipelines import ProjectPipelines
 from core.session.changes import DIFF_LINES, ChangesError, show
+from core.session.notes import NoteBook, Pick
 from core.session.orchestrator import SessionOrchestrator
 from core.session.prompts import roles
 from core.session.service import MOCK_MODEL, SessionService
@@ -75,6 +77,7 @@ from core.stores import (
     ProjectRepository,
     ProposalRepository,
     RunRepository,
+    NoteRepository,
     SessionRepository,
     TaskRepository,
     UsageRepository,
@@ -267,6 +270,7 @@ class FactoryRuntime:
         proposal_repo: ProposalRepository | None = None,
         session_repo: SessionRepository | None = None,
         session_data: str | Path | None = None,
+        note_repo: NoteRepository | None = None,
     ) -> None:
         """Args beyond ``projects_dir`` are for DB mode (``TASK_STORE=db``).
 
@@ -309,6 +313,7 @@ class FactoryRuntime:
         self.proposal_repo = proposal_repo
         self._staffing = None
         # Session lines (specs/claude-session-lines); None in file mode.
+        self.notes = None if note_repo is None else NoteBook(note_repo)
         # Beside the projects, not in them: what sessions started from and changed.
         self._session_data = Path(session_data) if session_data is not None else self.projects_dir.parent / "session-data"
         self.sessions = None if session_repo is None else SessionService(session_repo, self._session_data)
@@ -582,7 +587,7 @@ class FactoryRuntime:
         return SessionOrchestrator(
             project_id, path, pipeline_id=pipeline_id, settings=settings, sessions=service.repo,
             space=lambda task, record: service.space(task, record, path, self.execution_settings(project_id), self.runner),
-            changes=service.changes, default_model=model, roles=own_agents, run_id=run_id, usage_tracker=self.usage_tracker,
+            changes=service.changes, notes=self.notes, default_model=model, roles=own_agents, run_id=run_id, usage_tracker=self.usage_tracker,
             on_event=self._make_event_forwarder(project_id, pipeline_id), task_repo=self.task_repo,
             on_live_event=self._make_live_forwarder(project_id, pipeline_id))
 
@@ -601,12 +606,12 @@ class FactoryRuntime:
         if not await self.orchestrators[project_id].stop_task(task_id):
             raise ValueError(f"No session is working on task {task_id}")
 
-    async def approve_session(self, project_id: str, task_id: str) -> None:
+    async def approve_session(self, project_id: str, task_id: str, picks: Sequence[Pick] = ()) -> None:
         """Write the changes of a session line's task and let it go on: ``ValueError`` when it does not wait
         for the user, :class:`ChangesError` when nothing was written and it still waits."""
 
         line = self.orchestrators[project_id].session_gate(task_id)
-        if line is None or not await line.deliver(task_id):
+        if line is None or not await line.deliver(task_id, picks):
             raise ValueError(f"Task {task_id} is not awaiting approval")
 
     async def reject_session(self, project_id: str, task_id: str, note: str, budget_usd: float | None) -> None:
@@ -644,14 +649,15 @@ class FactoryRuntime:
             "tests_passed": record.tests_passed, "cost_usd": record.cost_usd, "budget_usd": record.budget_usd,
         }
 
-    async def undo_changes(self, project_id: str, task_id: str) -> None:
-        """``ValueError``: nothing of this task is in the project; :class:`ChangesError`: it stays as it is."""
+    async def undo_changes(self, project_id: str, task_id: str) -> list[dict]:
+        """Returns the notes that came with this task: they stay. ``ValueError``: nothing of this task is in the project; :class:`ChangesError`: it stays as it is."""
 
         record = await self.sessions.repo.latest(project_id, task_id) if self.sessions is not None else None
         if record is None or record.status != "done" or (record.changes or {}).get("state") != "applied":
             raise ValueError(f"Nothing to undo for task {task_id}")
         await asyncio.to_thread(self.sessions.changes.undo, project_id, record.id, self.project_path(project_id))
         await self.sessions.repo.update(record.id, changes={**record.changes, "state": "undone"})
+        return await self.notes.of_task(project_id, task_id) if self.notes is not None else []
 
     def execution_settings(self, project_id: str) -> ExecutionSettings:
         """The project's execution settings (disabled defaults when it has none)."""
@@ -890,6 +896,7 @@ class FactoryRuntime:
         from core.stores.pg import (
             PgImportRepository,
             PgLineupRepository,
+            PgNoteRepository,
             PgProjectRepository,
             PgProposalRepository,
             PgRunRepository,
@@ -915,6 +922,8 @@ class FactoryRuntime:
             self.import_repo = PgImportRepository(sessions)
         if self.proposal_repo is None:
             self.proposal_repo = PgProposalRepository(sessions)
+        if self.notes is None:
+            self.notes = NoteBook(PgNoteRepository(sessions))
         if self.sessions is None:
             self.sessions = SessionService(PgSessionRepository(sessions), self._session_data)
         if self._usage_store is None:
