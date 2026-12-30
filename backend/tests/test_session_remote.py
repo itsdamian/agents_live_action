@@ -13,7 +13,7 @@ from tests.pipeline_harness import make_project, make_task
 
 from core.execution.runner_client import ExecResult, FakeRunner, RunnerUnavailable
 from core.execution.settings import ExecutionSettings
-from core.execution.workspace import WorkspaceError
+from core.execution.workspace import WorkspaceError, collect_project_files
 from core.session import export, remote
 from core.session.export import read_export
 from core.session.space import SpaceError, TurnSpec, Use
@@ -128,10 +128,14 @@ class World:
         return json.loads(next(r for k, r in self.seen if k == key).content)
 
 
+async def checked(w):
+    return await w.space.check(1, (await w.space.result({})).files)
+
+
 def test_opening_hands_over_the_project_and_the_limits(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch)
     (w.project / ".env").write_text("SECRET=1")
-    asyncio.run(w.space.open())
+    asyncio.run(w.space.open(collect_project_files(w.project)))
     limits = w.body("PUT gateway")
     assert (limits["budget_usd"], limits["max_parallel"]) == (2.0, 5) and "claude-haiku-5-5" in limits["models"]
     assert b"SECRET=1" not in next(r for k, r in w.seen if k == "PUT runner").content
@@ -191,7 +195,7 @@ def test_the_system_tests_what_the_session_left_with_its_own_rules(tmp_path, mon
     left = tar({"src/new.py": b"new", "src/tasks.yaml": b"mine", "src/target/x": b"x"})
     fails = FakeRunner(step_delay_ms=0, script=lambda argv: ExecResult(1, "boom at line 3"))
     w = World(tmp_path, monkeypatch, sandbox=fails, **{"GET runner/files": httpx.Response(200, content=left)})
-    check = asyncio.run(w.space.check(1))
+    check = asyncio.run(checked(w))
     assert check.passed is False and "boom at line 3" in check.feedback and check.commands[0]["exit_code"] == 1
     with tarfile.open(fileobj=io.BytesIO(fails.created[0]["tar"])) as t:
         files = {m.name: t.extractfile(m).read() for m in t if m.isfile()}
@@ -201,14 +205,14 @@ def test_the_system_tests_what_the_session_left_with_its_own_rules(tmp_path, mon
 
 def test_a_project_without_commands_is_not_tested(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, execution=ExecutionSettings())
-    assert asyncio.run(w.space.check(1)).passed is None and w.seen == [] and w.space.commands == []
+    assert asyncio.run(w.space.check(1, {})).passed is None and w.seen == [] and w.space.commands == []
 
 
 def test_a_sandbox_that_can_not_run_is_our_error(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, **{"GET runner/files": httpx.Response(200, content=tar({"src/a": b"a"}))})
     w.space._sandbox = None
     with pytest.raises(SpaceError, match="系統測試無法執行"):
-        asyncio.run(w.space.check(1))
+        asyncio.run(checked(w))
 
 
 def test_a_runner_that_goes_away_during_the_test_is_asked_again(tmp_path, monkeypatch):
@@ -227,12 +231,18 @@ def test_a_runner_that_goes_away_during_the_test_is_asked_again(tmp_path, monkey
             "GET runner/files": httpx.Response(200, content=tar({"src/a": b"a"})), "GET runner/health": {"docker": True}})
 
     w = world("once")
-    assert asyncio.run(w.space.check(1)).passed is True and w.keys.count("GET runner/files") == 2
+    assert asyncio.run(checked(w)).passed is True and w.keys.count("GET runner/health") == 1
     w = world("always")
     w.sandbox.times = 99
     with pytest.raises(SpaceError, match="gone"):
-        asyncio.run(w.space.check(1))
-    assert w.keys.count("GET runner/files") == remote.TEST_TRIES
+        asyncio.run(checked(w))
+    assert w.keys.count("GET runner/health") == remote.TRIES - 1
+
+
+def test_files_that_break_off_are_read_again(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, **{
+        "GET runner/files": [httpx.ReadError("gone"), httpx.Response(200, content=tar({"src/a": b"a"}))], "GET runner/health": {}})
+    assert asyncio.run(w.space.result({})).files == {"a": b"a"} and w.keys.count("GET runner/files") == 2
 
 
 def test_a_stop_does_not_wait_for_a_gateway_that_is_away(tmp_path, monkeypatch):

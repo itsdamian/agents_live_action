@@ -60,6 +60,8 @@ services:
     volumes:
       # Two-way sync: projects placed on the host appear inside the container
       - ./projects:/app/projects
+      # What the session lines started from and changed, for the diffs and to undo them.
+      - session-data:/app/session-data
       # Local code to import: put a folder here, or point IMPORT_ROOT at one on the host. Read-only.
       - ${IMPORT_ROOT:-./imports}:/app/import-src:ro
     env_file:
@@ -86,3 +88,4 @@ services:
 
 volumes:
   pgdata:
+  session-data:

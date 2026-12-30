@@ -27,7 +27,7 @@ from pathlib import Path
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from fastapi.responses import PlainTextResponse
@@ -40,6 +40,7 @@ from core.deliverables import (
     resolve_deliverable,
 )
 from core.runtime import ProjectInitFailedError
+from core.session.changes import ChangesError, Conflict
 from core.session.space import SpaceError
 from core.task_logs import list_task_logs, resolve_task_log
 from core.task_watcher import append_task
@@ -65,6 +66,8 @@ class RejectRequest(BaseModel):
     """Payload for rejecting a task paused at an approval gate (task 17)."""
 
     note: str = ""
+    # Session lines: what the task may cost from now on, in all.
+    budget_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 @router.get("/projects/{project_id}/tasks")
@@ -268,6 +271,9 @@ def approve_task(project_id: str, task_id: str, request: Request) -> dict:
     orchestrator = runtime.ensure_project(project_id)
     if orchestrator is None:
         raise HTTPException(status_code=404, detail=f"Unknown project: {project_id}")
+    if orchestrator.session_gate(task_id) is not None:
+        return _decide(runtime.approve_session(project_id, task_id), runtime, task_id) or {
+            "task_id": task_id, "decision": "approved"}
     if not orchestrator.approve(task_id):
         raise HTTPException(
             status_code=409,
@@ -290,12 +296,69 @@ def reject_task(
     orchestrator = runtime.ensure_project(project_id)
     if orchestrator is None:
         raise HTTPException(status_code=404, detail=f"Unknown project: {project_id}")
+    if orchestrator.session_gate(task_id) is not None:
+        return _decide(runtime.reject_session(project_id, task_id, payload.note, payload.budget_usd), runtime, task_id, 422) or {
+            "task_id": task_id, "decision": "rejected", "note": payload.note}
+    if payload.budget_usd is not None:
+        raise HTTPException(status_code=422, detail="只有 session 線的任務可以調整費用上限")
     if not orchestrator.reject(task_id, payload.note):
         raise HTTPException(
             status_code=409,
             detail=f"Task {task_id} is not awaiting approval",
         )
     return {"task_id": task_id, "decision": "rejected", "note": payload.note}
+
+
+def _decide(work, runtime, task_id: str, refused: int = 500) -> JSONResponse | None:
+    """Run a decision about a session on the runtime's loop; an answer only when it was not carried out."""
+
+    try:
+        runtime.run_on_loop(work, timeout=120)
+    except Conflict as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "conflicts": exc.paths})
+    except ChangesError as exc:
+        raise HTTPException(status_code=refused, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return None
+
+
+@router.post("/projects/{project_id}/tasks/{task_id}/abandon")
+def abandon_task(project_id: str, task_id: str, request: Request) -> dict:
+    """Give up what a session did: nothing is written and the task fails. ``409`` when it does not wait."""
+
+    orchestrator = get_runtime(request).ensure_project(project_id)
+    if orchestrator is None:
+        raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
+    line = orchestrator.session_gate(task_id)
+    if line is None or not line.abandon(task_id):
+        raise HTTPException(status_code=409, detail="這張任務不是等待核准的 session 任務，不能放棄")
+    return {"task_id": task_id, "decision": "abandoned"}
+
+
+@router.get("/projects/{project_id}/tasks/{task_id}/changes")
+def get_task_changes(project_id: str, task_id: str, request: Request, path: str | None = None) -> dict:
+    """What the task's newest session changed: files with their diffs, what was left out, the test and the
+    cost. Long diffs are cut; ``?path=`` gives one file in full."""
+
+    runtime = get_runtime(request)
+    if runtime.ensure_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
+    found = runtime.run_on_loop(runtime.session_changes(project_id, task_id, path))
+    if found is None:
+        raise HTTPException(status_code=404, detail="這張任務沒有 session 的修改" if path is None else f"沒有這個檔案的修改：{path}")
+    return found
+
+
+@router.post("/projects/{project_id}/tasks/{task_id}/changes/undo")
+def undo_task_changes(project_id: str, task_id: str, request: Request) -> dict:
+    """Put the project back as it was before the task's changes were written. ``409`` when they are not in
+    the project, or when a file was changed again since."""
+
+    runtime = get_runtime(request)
+    if runtime.ensure_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
+    return _decide(runtime.undo_changes(project_id, task_id), runtime, task_id) or {"task_id": task_id, "state": "undone"}
 
 
 # The log-file agent names of the built-in stations (a custom agent's logs carry its id).

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tarfile
 from dataclasses import dataclass, field
 from typing import BinaryIO
@@ -18,7 +19,8 @@ MAX_PATH = 400
 @dataclass
 class Export:
     files: dict[str, bytes] = field(default_factory=dict)
-    skipped: dict[str, str] = field(default_factory=dict)  # path (a folder once) -> why
+    skipped: dict[str, str] = field(default_factory=dict)  # path (a folder once) -> why; for the user, cut
+    links: set[str] = field(default_factory=set)  # what is there but no plain file
 
     def skip(self, path: str, why: str) -> None:
         if len(self.skipped) < MAX_SKIPPED:
@@ -34,6 +36,12 @@ def _refused(path: str, exclude: list[str]) -> tuple[str, str] | None:
         return path, "檔名不合法"
     if path.casefold() in SYSTEM_FILES:
         return path, "系統自己的檔案"
+    # ``.git`` may also be a file that names a repository elsewhere; Windows ignores a dot or space at the end.
+    for i, part in enumerate(parts, 1):
+        if part[-1] in ". ":
+            return path, "檔名不合法"
+        if re.fullmatch(r"(?i)\.git|git~\d", part):
+            return "/".join(parts[:i]), "不帶回的項目"
     for i in range(1, len(parts) + 1):
         prefix, is_dir = "/".join(parts[:i]), i < len(parts)
         if _excluded(prefix, is_dir, exclude) or _excluded(prefix.casefold(), is_dir, []):
@@ -62,6 +70,9 @@ def read_export(tar: BinaryIO, exclude: list[str] | None = None) -> Export:
                     continue
                 if not entry.isreg():
                     found.skip(path, "連結或特殊檔案")
+                    found.links.add(path)
+                    if len(found.links) > MAX_FILES:
+                        raise WorkspaceError(f"session 完成後的專案有超過 {MAX_FILES} 個連結")
                     continue
                 total += entry.size
                 if total > MAX_PROJECT_BYTES or len(found.files) >= MAX_FILES:

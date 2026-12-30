@@ -1,0 +1,293 @@
+"""What a session changed and writing it back: all of it or nothing, and never outside the project (AC8)."""
+
+from __future__ import annotations
+
+import io
+import os
+import stat
+import tarfile
+
+import pytest
+
+from core.execution.workspace import WorkspaceError, collect_project_files
+from core.session import changes as mod
+from core.session.changes import Change, ChangesError, ChangeStore, Conflict, compare, show
+from core.session.export import Export, read_export
+
+ID = "ab" * 16
+BEFORE = {"keep.txt": b"keep", "src/a.py": b"old a\n", "src/gone.py": b"gone", "dir/x": b"x", "dir/y": b"y", "file": b"f", "run.sh": b"#!old"}
+AFTER = {"keep.txt": b"keep", "src/a.py": b"new a\n", "src/deep/er/new.py": b"new", "dir": b"now a file", "file/in": b"now a folder",
+         "run.sh": b"#!new"}
+
+
+def tree(root):
+    found = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        found[name] = "link" if path.is_symlink() else None if path.is_dir() else (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+    return found
+
+
+class World:
+    def __init__(self, tmp_path, before=BEFORE, after=AFTER):
+        self.root, self.store = tmp_path / "projects" / "p", ChangeStore(tmp_path / "data")
+        for name, data in before.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        if "run.sh" in before:
+            (self.root / "run.sh").chmod(0o755)
+        self.changes, skipped = compare(collect_project_files(self.root), Export(files=dict(after)))
+        self.summary = self.store.propose("p", ID, self.changes, skipped)
+
+    def apply(self):
+        self.store.apply("p", ID, self.root)
+
+    def undo(self):
+        self.store.undo("p", ID, self.root)
+
+    def files(self):
+        return {k: v[0] for k, v in tree(self.root).items() if v}
+
+
+# -- the comparison
+def tar(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for name, data in entries:
+            info = tarfile.TarInfo(name)
+            if isinstance(data, bytes):
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+            else:
+                info.type, info.linkname = data
+                t.addfile(info)
+    buf.seek(0)
+    return buf
+
+
+def test_protected_files_are_never_among_the_changes():
+    names = ["tasks.yaml", "TASKS.yaml", "TODO.md", "execution.yaml", "agents/pm.md", "Agents/pm.md", "deliverables/x", "logs/x",
+             ".env", ".env.local", "sub/.ENV", ".git/config", "sub/.git/hooks/pre-commit", ".GIT/config", ".git", "sub/.git",
+             "node_modules/x/index.js", "a/__pycache__/x.pyc", ".git./config", "git~1/config", "trail /x", "a\u202eb", "a\\b"]
+    base = {n: b"mine" for n in ("tasks.yaml", ".env", "agents/pm.md")} | {"ok.py": b"1"}
+    left = read_export(tar([(f"src/{n}", b"evil") for n in names] + [("src/ok.py", b"2")]))
+    changes, skipped = compare(base, left)
+    assert changes == [Change("ok.py", b"1", b"2")]
+    assert {"tasks.yaml", ".env", "agents", ".git", "sub/.git"} <= set(skipped)
+    # What was protected and is missing is not a deletion either.
+    assert compare(base, Export(files={"ok.py": b"1"})) == ([], {})
+
+
+def test_a_link_in_place_of_a_file_or_a_folder_changes_nothing():
+    base = {"a": b"1", "dir/b": b"2", "dir/c/d": b"3"}
+    left = read_export(tar([("src/a", (tarfile.SYMTYPE, "/etc/passwd")), ("src/dir", (tarfile.SYMTYPE, "/etc")), ("src/h", (tarfile.LNKTYPE, "src/a"))]))
+    changes, skipped = compare(base, left)
+    assert changes == [] and set(skipped) == {"a", "dir", "h"}
+
+
+def test_what_is_excluded_on_the_way_out_is_not_deleted():
+    assert compare({"big.bin": b"x", "a": b"1"}, Export(files={"a": b"1"}), ["*.bin"]) == ([], {})
+
+
+def test_two_names_that_differ_only_in_case():
+    changes, skipped = compare({"Read.md": b"1"}, Export(files={"Read.md": b"1", "READ.md": b"2", "new": b"3", "NEW": b"4", "caf\u00e9": b"5", "cafe\u0301": b"6"}))
+    assert len(changes) == 2 and len(skipped) == 3 and "READ.md" in skipped
+
+
+@pytest.mark.parametrize("files", [
+    {f"f{i}": b"" for i in range(mod.MAX_CHANGED + 1)}, {"big": b"x" * (mod.MAX_FILE + 1)},
+    {f"f{i}": b"x" * mod.MAX_FILE for i in range(11)}])
+def test_too_much_is_refused(files):
+    with pytest.raises(ChangesError, match="上限"):
+        compare({}, Export(files=files))
+
+
+def test_too_many_links_are_refused(monkeypatch):
+    monkeypatch.setattr("core.session.export.MAX_FILES", 3)
+    with pytest.raises(WorkspaceError):
+        read_export(tar([(f"src/l{i}", (tarfile.SYMTYPE, "x")) for i in range(4)]))
+
+
+def test_what_the_user_sees():
+    seen = show(Change("a.py", b"one\ntwo\nthree\n", b"one\n2\nthree\nfour"))
+    assert (seen["kind"], seen["added"], seen["removed"], seen["cut"]) == ("modified", 2, 1, False)
+    assert seen["lines"] == ["@@ -1,3 +1,4 @@", " one", "-two", "+2", " three", "+four", "\\ 檔案結尾沒有換行"]
+    assert show(Change("b", None, b"\x89PNG\0"))["lines"] is None and show(Change("b", b"\xff", None))["lines"] is None
+    assert show(Change("c", None, "ok \u202e evil\r\x1b[2J\n".encode()))["lines"][1:] == ["+ok <U+202E> evil<U+000D><U+001B>[2J"]
+    big = Change("d", b"".join(b"%d\n" % i for i in range(3000)), b"".join(b"%d\n" % -i for i in range(3000)))
+    assert len(show(big)["lines"]) == mod.DIFF_LINES and show(big)["cut"] and len(show(big, None)["lines"]) == 6001
+    assert show(Change("e", None, b""))["lines"] == []
+
+
+# -- into the project and back
+def test_written_as_shown_and_undone_again(tmp_path):
+    w = World(tmp_path)
+    before = tree(w.root)
+    assert [(f["path"], f["kind"]) for f in w.summary["files"]] == [
+        ("dir", "added"), ("dir/x", "deleted"), ("dir/y", "deleted"), ("file", "deleted"), ("file/in", "added"), ("run.sh", "modified"),
+        ("src/a.py", "modified"), ("src/deep/er/new.py", "added"), ("src/gone.py", "deleted")]
+    w.apply()
+    w.apply()  # twice is fine
+    assert w.files() == AFTER and w.store.state("p", ID) == "applied"
+    assert stat.S_IMODE((w.root / "run.sh").stat().st_mode) == 0o755
+    w.undo()
+    after = tree(w.root)
+    # A folder that was made stays only if something is in it; the files are as before, with their modes.
+    assert {k: v for k, v in after.items() if v} == {k: v for k, v in before.items() if v}
+    with pytest.raises(ChangesError):
+        w.apply()
+
+
+def test_a_name_that_only_changes_its_case(tmp_path):
+    w = World(tmp_path, {"Readme.md": b"1", "x": b"x"}, {"README.md": b"1", "x": b"x"})
+    w.apply()
+    assert os.listdir(w.root) in (["README.md", "x"], ["x", "README.md"])
+    w.undo()
+    assert "Readme.md" in os.listdir(w.root)
+
+
+def change(w, path, data=b"theirs"):
+    target = w.root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+
+
+CONFLICTS = {
+    "edited": (lambda w: change(w, "src/a.py"), "src/a.py"),
+    "same size": (lambda w: change(w, "src/a.py", b"OLD a\n"), "src/a.py"),
+    "deleted": (lambda w: (w.root / "src/a.py").unlink(), "src/a.py"),
+    "edited what goes": (lambda w: change(w, "src/gone.py"), "src/gone.py"),
+    "new one is there": (lambda w: change(w, "src/deep/er/new.py"), "src/deep/er/new.py"),
+    "a file more in a folder that goes": (lambda w: change(w, "dir/z"), "dir"),
+    "a link instead of the file": (lambda w: ((w.root / "src/a.py").rename(w.root / "real"), (w.root / "src/a.py").symlink_to("../real")), "src/a.py"),
+    "a link instead of a folder": (lambda w: ((w.root / "src").rename(w.root.parent / "out"), (w.root / "src").symlink_to("../out")), "src/a.py"),
+    "a link on the way to a new file": (lambda w: ((w.root.parent / "o").mkdir(), (w.root / "src/deep").symlink_to("../../o")), "src/deep/er/new.py"),
+}
+
+
+@pytest.mark.parametrize("name", CONFLICTS)
+def test_a_conflict_writes_nothing(tmp_path, name):
+    w = World(tmp_path)
+    does, path = CONFLICTS[name]
+    does(w)
+    before = tree(w.root.parent)
+    with pytest.raises(Conflict) as e:
+        w.apply()
+    assert path in e.value.paths and tree(w.root.parent) == before and w.store.state("p", ID) == "proposed"
+
+
+def test_no_undo_over_later_work(tmp_path):
+    w = World(tmp_path)
+    w.apply()
+    change(w, "src/a.py")
+    before = tree(w.root)
+    with pytest.raises(Conflict):
+        w.undo()
+    assert tree(w.root) == before and w.store.state("p", ID) == "applied"
+
+
+class Killed(BaseException):
+    """Nothing gets to clean up, as when the process dies."""
+
+
+def steps(monkeypatch, at, error):
+    seen = []
+
+    def step(what):
+        seen.append(what)
+        if len(seen) == at:
+            raise error
+
+    monkeypatch.setattr(mod, "_step", step)
+    return seen
+
+
+def count_steps(tmp_path, monkeypatch, does):
+    w = World(tmp_path / "count")
+    if does == "undo":
+        w.apply()
+    seen = steps(monkeypatch, 0, None)
+    getattr(w, does)()
+    return len(seen)
+
+
+@pytest.mark.parametrize("does", ["apply", "undo"])
+@pytest.mark.parametrize("error", [Killed(), OSError(28, "disk full")], ids=["killed", "disk full"])
+def test_cut_off_at_any_step_it_is_all_or_nothing(tmp_path, monkeypatch, does, error):
+    total = count_steps(tmp_path, monkeypatch, does)
+    assert total > 20
+    outcomes = set()
+    for at in range(1, total + 1):
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        w = World(tmp_path / str(at))
+        if does == "undo":
+            w.apply()
+        old, state = tree(w.root), w.store.state("p", ID)
+        steps(monkeypatch, at, error)
+        with pytest.raises(Killed if isinstance(error, Killed) else (ChangesError, OSError)):
+            getattr(w, does)()
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        if isinstance(error, Killed):
+            again = ChangeStore(tmp_path / str(at) / "data")
+            again.recover("p", w.root)
+            assert again.recover("p", w.root) == []
+            w.store = again
+        assert {k: v for k, v in tree(w.root).items() if v} == {k: v for k, v in old.items() if v}, at
+        assert not list(w.root.glob(".ala-*")) and w.store.state("p", ID) == state
+        getattr(w, does)()  # and it can still be done
+        outcomes.add(w.store.state("p", ID))
+    assert outcomes == {"applied" if does == "apply" else "undone"}
+
+
+def test_cut_off_again_while_it_is_put_back(tmp_path, monkeypatch):
+    for at in range(1, 200):
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        w = World(tmp_path / str(at))
+        old = w.files()
+        steps(monkeypatch, 18, Killed())
+        with pytest.raises(Killed):
+            w.apply()
+        steps(monkeypatch, at, Killed())
+        try:
+            w.store.locks.clear()
+            w.store.recover("p", w.root)
+        except Killed:
+            monkeypatch.setattr(mod, "_step", lambda what: None)
+            w.store.locks.clear()
+            w.store.recover("p", w.root)
+        else:
+            assert at > 5
+            break
+        assert w.files() == old, at
+    assert w.files() == old
+
+
+def test_what_others_changed_after_the_crash_stays(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    seen = steps(monkeypatch, 0, None)
+    monkeypatch.setattr(mod, "_step", lambda what: seen.append(what) or (_ for _ in ()).throw(Killed()) if what == "place src/deep/er/new.py" else None)
+    with pytest.raises(Killed):
+        w.apply()
+    monkeypatch.setattr(mod, "_step", lambda what: None)
+    change(w, "src/a.py", b"typed after the crash")
+    ChangeStore(tmp_path / "data").recover("p", w.root)
+    assert w.files() == BEFORE | {"src/a.py": b"typed after the crash"}
+
+
+def test_only_the_last_ones_are_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "KEEP", 2)
+    store, root = ChangeStore(tmp_path / "data"), tmp_path / "p"
+    root.mkdir()
+    for i in range(5):
+        id = f"{i}" * 32
+        store.save_base("p", id, {"a": b""})
+        store.propose("p", id, [Change(f"f{i}", None, b"x")], {})
+        if i % 2 == 0:
+            store.apply("p", id, root)
+        os.utime(tmp_path / "data" / "p" / id, (i, i))
+    store.tidy("p", ["0" * 32])
+    assert [bool(store.proposal("p", f"{i}" * 32)) for i in range(5)] == [True] * 5
+    assert store.base("p", "0" * 32) and not store.base("p", "1" * 32)
+    store.tidy("p", [])
+    assert [bool(store.proposal("p", f"{i}" * 32)) for i in range(5)] == [False, True, True, True, True]

@@ -362,6 +362,11 @@ class ProjectPipelines:
     def is_awaiting_approval(self, task_id: str) -> bool:
         return self._holder(task_id) is not None
 
+    def session_gate(self, task_id: str) -> SessionOrchestrator | None:
+        """The session line that holds the task at its gate."""
+
+        return next((line for line in self._session_lines if line.is_awaiting_approval(task_id)), None)
+
     def approve(self, task_id: str) -> bool:
         orch = self._holder(task_id)
         return orch.approve(task_id) if orch is not None else False

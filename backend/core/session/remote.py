@@ -13,6 +13,7 @@ import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
+from typing import TypeVar
 
 import httpx
 
@@ -22,18 +23,19 @@ from core.execution.runner_client import Runner
 from core.execution.settings import ExecutionSettings
 from core.execution.workspace import WorkspaceError, build_tar, collect_project_files
 from core.llm_client import ANTHROPIC_MODELS
-from core.session.export import SYSTEM_FILES, read_export
+from core.session.export import SYSTEM_FILES, Export, read_export
 from core.session.space import Account, Check, SpaceError, TurnEnd, TurnSpec, Use
 from core.stores import SessionRecord
 from core.usage_tracker import session_rates
 from models.task import Task
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 PATIENCE_S = 120  # how long a service may be away
 QUEUE_S = 900  # how long a turn waits for a free place, like the execution station
 RETRY_S = 2.0
-TEST_TRIES = 3  # when the runner goes away during the system's test
+TRIES = 3  # when the runner goes away while files are read or tested
 STOP_PATIENCE_S = 5
 CLI_SHARE = 0.9  # the CLI is told less than the gateway allows, so the lead can still end properly
 
@@ -105,17 +107,17 @@ class RemoteSession:
     def commands(self) -> list[list[str]]:
         return [c.argv for c in self._execution.commands] if self._execution.enabled else []
 
+    @property
+    def exclude(self) -> list[str]:
+        return self._execution.exclude
+
     async def limit(self, budget_usd: float) -> None:
         self._budget = budget_usd
         await self._gateway.ask("PUT", self._account, json={
             "models": {m: session_rates(m) for m in ANTHROPIC_MODELS}, "budget_usd": budget_usd,
             "max_parallel": self._record.settings["max_concurrent"] + 1})
 
-    async def open(self) -> None:
-        try:
-            files = await asyncio.to_thread(collect_project_files, self._project, self._execution.exclude)
-        except WorkspaceError as e:
-            raise SpaceError(str(e)) from e
+    async def open(self, files: dict[str, bytes]) -> None:
         await self.limit(self._record.budget_usd)
         # 409: an earlier try got through and only its answer was lost.
         await self._runner.ask("PUT", self._path, files={"files": ("project.tar", build_tar(files), "application/x-tar")},
@@ -186,9 +188,24 @@ class RemoteSession:
         # Once stopped, a gateway that is away does not keep the line: the sweep counts the cost later.
         return read_account((await self._gateway.ask("GET", self._account, unless=lambda: self._halted)).json())
 
-    async def _files(self) -> dict[str, bytes]:
-        """The project as the session left it, with the platform's own files as they were."""
+    async def result(self, base: dict[str, bytes]) -> Export:
+        return await self._patiently(self._files)
 
+    async def _patiently(self, work: Callable[[], Awaitable[T]]) -> T:
+        """Again when the runner went away meanwhile, after waiting until it is back."""
+
+        for left in reversed(range(TRIES)):
+            try:
+                return await work()
+            except _Away:
+                if not left or self._halted:
+                    raise
+                await self._runner.ask("GET", "/health", unless=lambda: self._halted)
+                if self._halted:
+                    raise
+        raise AssertionError
+
+    async def _files(self) -> Export:
         with tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024) as kept:
             try:
                 async with self._runner.client.stream("GET", f"{self._runner.url}{self._path}/files",
@@ -201,32 +218,27 @@ class RemoteSession:
                 raise _Away("讀取 session 的檔案時中斷；檔案可能太大") from e
             kept.seek(0)
             try:
-                export = await asyncio.to_thread(read_export, kept, self._execution.exclude)
-                before = await asyncio.to_thread(collect_project_files, self._project, self._execution.exclude)
+                return await asyncio.to_thread(read_export, kept, self._execution.exclude)
             except WorkspaceError as e:
                 raise SpaceError(str(e)) from e
-        return export.files | {p: data for p, data in before.items() if p.casefold() in SYSTEM_FILES}
 
-    async def _test(self) -> dict:
+    async def _test(self, files: dict[str, bytes]) -> dict:
         agent = RunAgent("session_tests", self._execution, self._sandbox)
-        result = await asyncio.to_thread(agent.run, self._task, {"files": await self._files()}, self._project)
+        result = await asyncio.to_thread(agent.run, self._task, {"files": files}, self._project)
         if not result.success:
             raise (_Away if result.meta.get("runner_away") else SpaceError)(f"系統測試無法執行：{result.error}")
         return result.meta
 
-    async def check(self, n: int) -> Check:
+    async def check(self, n: int, files: dict[str, bytes]) -> Check:
         if not self.commands:
             return Check(None)
-        for left in reversed(range(TEST_TRIES)):
-            try:
-                meta = await self._test()
-                break
-            except _Away:
-                if not left or self._halted:
-                    raise
-                await self._runner.ask("GET", "/health", unless=lambda: self._halted)  # waits until it is back
-                if self._halted:
-                    raise
+        try:
+            before = await asyncio.to_thread(collect_project_files, self._project, self.exclude)
+        except WorkspaceError as e:
+            raise SpaceError(str(e)) from e
+        # The platform's own files as they are, not as the session would like them.
+        files = files | {p: data for p, data in before.items() if p.casefold() in SYSTEM_FILES}
+        meta = await self._patiently(lambda: self._test(files))
         return Check(meta["passed"], meta["feedback"], report=meta["report_full"], commands=meta["commands"], files=meta["files"])
 
     async def close(self) -> None:

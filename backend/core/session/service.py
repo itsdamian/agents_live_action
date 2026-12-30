@@ -3,16 +3,19 @@ them is left behind (plan S1, S11)."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 
 import config
 from core.execution.runner_client import Runner
 from core.execution.settings import ExecutionSettings
+from core.session.changes import ChangeStore
 from core.session.fake import FakeSession
 from core.session.orchestrator import count, save_costs
 from core.session.remote import RemoteSession, Service, read_account
@@ -28,8 +31,9 @@ NOT_TAKEN_UP = "後端重新啟動後沒有接續"
 
 
 class SessionService:
-    def __init__(self, repo: SessionRepository, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(self, repo: SessionRepository, data: Path, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.repo = repo
+        self.changes = ChangeStore(data)
         self._client = httpx.AsyncClient(timeout=30, transport=transport)
         self._runner = Service("runner", config.get_runner_url(), config.get_runner_token_file(), self._client)
         self._gateway = Service("gateway", config.get_gateway_url(), config.get_gateway_secret_file(), self._client)
@@ -68,6 +72,14 @@ class SessionService:
         return RemoteSession(task, record, project, runner=self._runner, gateway=self._gateway, sandbox=sandbox,
                              execution=execution)
 
+    async def recover(self, project_id: str, project: Path) -> None:
+        """After a restart, before any task goes on: a write that was cut off is undone and asked for again."""
+
+        for id in await asyncio.to_thread(self.changes.recover, project_id, project):
+            record = await self.repo.get(id)
+            if record is not None and record.status == "writing":
+                await self.repo.update(id, status="awaiting_approval")
+
     async def close_lost(self, project_id: str, taken_up: set[str]) -> None:
         """After a restart: the sessions of this project that no line goes on with are over. What they cost is
         counted by :meth:`sweep`."""
@@ -78,8 +90,10 @@ class SessionService:
             for row in await self.repo.list_agents(record.id):
                 if row.status == "working":
                     await self.repo.save_agent(replace(row, status="stopped", ended_at=datetime.now()))
-            # Approved, and the task was done: only this last note was missing.
-            over = {"status": "done"} if record.status == "writing" else {"status": "failed", "error": NOT_TAKEN_UP}
+            # Written, and the task was done: only this last note was missing.
+            written = record.status == "writing" and await asyncio.to_thread(
+                self.changes.state, project_id, record.id) == "applied"
+            over = {"status": "done"} if written else {"status": "failed", "error": NOT_TAKEN_UP}
             await self.repo.update(record.id, **over)
 
     async def sweep(self, in_use: Callable[[], Awaitable[set[str]]], tracker: UsageTracker,

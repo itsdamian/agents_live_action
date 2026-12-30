@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from tests.pipeline_harness import make_project, make_task
 
+from core.session.changes import ChangeStore, Conflict
 from core.session.fake import FakeSession
 from core.session.orchestrator import SessionOrchestrator, _Watch
 from core.session.space import Account, Check, SpaceError, TurnEnd, Use
@@ -25,6 +27,7 @@ class Line:
         self.events, self.live, self.spaces, self.specs = [], [], [], []
         self.tracker = tracker or UsageTracker()
         self.sessions, self.runs = InMemorySessionRepository(), InMemoryRunRepository()
+        self.changes = ChangeStore(tmp_path / "session-data")
         history = HistoryRecorder(self.runs, usage=TrackerUsage(self.tracker), line_seats=lambda p, line: [
             s.snapshot() for s in self.orch.line(line).seats])
 
@@ -49,7 +52,7 @@ class Line:
             return run and run.id
 
         self.orch = SessionOrchestrator(
-            "demo", self.project, pipeline_id="main", settings=settings, sessions=self.sessions, space=space,
+            "demo", self.project, pipeline_id="main", settings=settings, sessions=self.sessions, space=space, changes=self.changes,
             default_model=lambda: "claude-sonnet-5-6", run_id=run_id, usage_tracker=self.tracker, on_event=on_event,
             on_live_event=lambda e, d: self.live.append((e, d)))
 
@@ -148,7 +151,7 @@ def space_with(line, **changed):
 
 
 def test_a_project_without_tests_reaches_the_gate_marked_as_untested(tmp_path):
-    async def check(n):
+    async def check(n, files):
         return Check(None)
 
     line = Line(tmp_path, "[solo]")
@@ -158,7 +161,7 @@ def test_a_project_without_tests_reaches_the_gate_marked_as_untested(tmp_path):
 
 
 def test_a_test_that_can_not_run_fails_the_task_and_is_not_the_sessions_fault(tmp_path):
-    async def check(n):
+    async def check(n, files):
         raise SpaceError("系統測試無法執行：連不上 runner")
 
     line = Line(tmp_path, "[solo]")
@@ -387,6 +390,7 @@ def reborn(tmp_path, old, *, space=None):
     (tmp_path / "again").mkdir()
     new = Line(tmp_path / "again", old.task.title, pace=0.01, tracker=old.tracker)
     new.sessions, new.runs, new.orch._sessions = old.sessions, old.runs, old.sessions
+    new.changes = new.orch._changes = old.changes
     new.task.status, new.task.rework_count = old.task.status, old.task.rework_count
     if space is not None:
         new.orch._space = lambda task, record: space
@@ -489,6 +493,7 @@ def test_a_turn_that_never_began_starts_with_what_it_was_told(tmp_path):
     async def go():
         await line.sessions.create(SessionRecord("s", "demo", "task-001", "main", "working", 2.0, turn=2, prompt="按鈕要綠色",
                                                  settings={**line.orch.settings, "model": "claude-sonnet-5-6"}, created_at=datetime.now()))
+        line.changes.save_base("demo", "s", {})
         await line.orch.restore_interrupted(line.task)
         return await finished(line)
 
@@ -713,3 +718,136 @@ def test_a_task_that_waits_for_the_user_is_not_stopped_this_way(tmp_path):
 
     asyncio.run(go())
     assert line.names[-1] == "task:completed"
+
+
+# -- the changes (plan S9, S10) --------------------------------------------------------------------
+DEMO = "mock-demo/task-001.md"
+
+
+def test_nothing_is_in_the_project_before_the_approval(tmp_path):
+    line = Line(tmp_path, "[solo]")
+
+    async def go():
+        work = asyncio.create_task(line.orch.process_task(line.task))
+        await line.gate()
+        there, record = (Path(line.project) / DEMO).exists(), await line.record()
+        assert await line.orch.deliver("task-001")
+        written = (Path(line.project) / DEMO).read_text()
+        assert not await line.orch.deliver("task-001")
+        await work
+        return there, record, written, await line.record()
+
+    there, record, written, after = asyncio.run(go())
+    assert not there and "示範" in written
+    assert record.changes["files"] == [{"path": DEMO, "kind": "added", "added": 3, "removed": 0, "binary": False}]
+    assert (after.status, after.changes["state"]) == ("done", "applied") and line.names[-3:] == APPROVED
+
+
+@pytest.mark.parametrize("how", ["deliver", "approve"])
+def test_a_conflict_leaves_the_task_at_its_gate(tmp_path, how):
+    line = Line(tmp_path, "[solo]")
+    mine = Path(line.project) / DEMO
+
+    async def go():
+        work = asyncio.create_task(line.orch.process_task(line.task))
+        await line.gate()
+        mine.parent.mkdir()
+        mine.write_text("mine")
+        if how == "deliver":
+            with pytest.raises(Conflict):
+                await line.orch.deliver("task-001")
+        else:
+            line.orch.approve("task-001")
+            await until(lambda: line.names.count("task:awaiting_approval") == 2)
+        await line.gate()
+        assert (await line.record()).status == "awaiting_approval" and mine.read_text() == "mine"
+        mine.unlink()
+        assert await line.orch.deliver("task-001")
+        await work
+
+    asyncio.run(go())
+    assert mine.exists() and line.names[-1] == "task:completed"
+
+
+def test_abandoned_nothing_is_written_and_it_can_still_be_looked_at(tmp_path):
+    line = Line(tmp_path, "[solo]").run(("abandon",))
+    assert (line.session.status, line.session.error, line.names[-1]) == ("failed", "使用者放棄", "task:failed")
+    assert not (Path(line.project) / DEMO).exists() and "task:approved" not in line.names
+    assert line.changes.proposal("demo", line.session.id)[0][0].path == DEMO
+
+
+def test_a_wish_may_bring_more_money(tmp_path):
+    line = Line(tmp_path, "[solo]").run(("reject", "再改", 5.0), ("approve",))
+    assert line.session.budget_usd == 5.0 and line.spaces[0]._budget == 5.0 and line.session.turn == 2
+
+
+def test_no_other_decision_while_the_changes_are_written(tmp_path):
+    line = Line(tmp_path, "[solo]")
+
+    async def go():
+        work = asyncio.create_task(line.orch.process_task(line.task))
+        await line.gate()
+        line.orch._deciding.add("task-001")
+        assert not line.orch.reject("task-001", "no", 9.0) and not line.orch.abandon("task-001")
+        assert not await line.orch.deliver("task-001") and not line.orch._raised
+        line.orch._deciding.clear()
+        await line.orch.deliver("task-001")
+        await work
+
+    asyncio.run(go())
+    assert line.names[-1] == "task:completed"
+
+
+def test_what_a_stopped_task_has_done_is_kept_to_look_at(tmp_path):
+    line = Line(tmp_path, "[team]", pace=0.05)
+
+    async def go():
+        work = asyncio.create_task(line.orch.process_task(line.task))
+        await until(lambda: line.live)
+        assert await line.orch.stop_task("task-001")
+        await work
+        return await line.record()
+
+    record = asyncio.run(go())
+    assert record.status == "stopped" and record.changes["files"][0]["path"] == DEMO
+    assert not (Path(line.project) / DEMO).exists()
+
+
+def test_when_the_test_can_not_run_the_changes_are_kept(tmp_path):
+    line = Line(tmp_path, "[solo]")
+    make = line.orch._space
+
+    def space(task, record):
+        made = make(task, record)
+
+        async def check(n, files):
+            raise SpaceError("runner 無法使用")
+
+        made.check = check
+        return made
+
+    line.orch._space = space
+    line.run()
+    assert (line.session.status, line.session.error) == ("failed", "runner 無法使用")
+    assert line.session.changes["files"][0]["path"] == DEMO
+
+
+def test_a_second_try_to_open_hands_over_the_same_copy(tmp_path):
+    line = Line(tmp_path, "[solo]")
+    (Path(line.project) / "a.txt").write_text("first")
+    given = []
+
+    class Space:
+        exclude = []
+
+        async def open(self, files):
+            given.append(files)
+
+    async def go():
+        record = SessionRecord("ab" * 16, "demo", "task-001", "main", "working", 2.0)
+        await line.orch._open(record, Space())
+        (Path(line.project) / "a.txt").write_text("second")
+        await line.orch._open(record, Space())
+
+    asyncio.run(go())
+    assert given[0] == given[1] and given[0]["a.txt"] == b"first"

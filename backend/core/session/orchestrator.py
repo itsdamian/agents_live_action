@@ -15,8 +15,10 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+from core.execution.workspace import WorkspaceError, collect_project_files
 from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, EVENT_STATION_UPDATE, PipelineOrchestrator
 from core.session import prompts
+from core.session.changes import ChangesError, ChangeStore, compare
 from core.session.events import OutputReader, SessionEvent
 from core.session.secrets import hide
 from core.session.space import Account, Check, SessionSpace, SpaceError, SpaceFactory, TurnSpec, Use
@@ -38,6 +40,8 @@ MAX_RESUMES = 3
 # How a container ends when it is killed from outside: SIGKILL, SIGTERM, or unknown to Docker.
 CUT_OFF = (137, 143, 255)
 REASON_STOPPED = "使用者中止"
+REASON_ABANDONED = "使用者放棄"
+KEEP_S = 15  # how long a failed task waits for its unfinished changes
 REASON_TESTS = "系統測試沒有通過，已達修正次數上限"
 
 
@@ -47,6 +51,7 @@ class SessionOrchestrator(PipelineOrchestrator):
     settings: the line's session settings as stored (``None``: all defaults).
     sessions: where the sessions are kept.
     space: makes the place a session runs in.
+    changes: keeps what a session changed and writes it into the project.
     default_model: the model of a line that names none, asked when a task starts.
     roles: the project's own agents, for ``--agents``.
     run_id: the id of the task's open run in the history.
@@ -61,6 +66,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         settings: dict | None,
         sessions: SessionRepository,
         space: SpaceFactory,
+        changes: ChangeStore,
         default_model: Callable[[], str],
         roles: Callable[[], Awaitable[dict[str, dict]]] | None = None,
         run_id: Callable[[str], Awaitable[int | None]] | None = None,
@@ -69,6 +75,9 @@ class SessionOrchestrator(PipelineOrchestrator):
         self.settings = session_settings(settings)
         self._sessions = sessions
         self._space = space
+        self._changes = changes
+        self._deciding: set[str] = set()  # tasks whose changes are being written right now
+        self._raised: dict[str, float] = {}  # by task: the new budget that came with the user's wish
         self._default_model = default_model
         self._roles = roles
         self._run_id = run_id
@@ -147,7 +156,7 @@ class SessionOrchestrator(PipelineOrchestrator):
                        for a in await self._sessions.list_agents(record.id) if a.status == "working" and a.id != LEAD_ID}}
         try:
             if record.turn == 0:
-                await space.open()
+                await self._open(record, space)
             failed = await self._work(task, record, space)
             self._spaces.pop(task.id, None)
             if failed is None:
@@ -170,6 +179,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             self.running = None
             done = await self._complete_task(task, [])
             await self._sessions.update(record.id, status="done")  # last: until then a restart goes on from here
+            await self._tidy()
             return done
         failed = REASON_STOPPED if stopped else failed
         await self._fail(task, record, space, "stopped" if stopped else "failed", failed, settled)
@@ -179,6 +189,7 @@ class SessionOrchestrator(PipelineOrchestrator):
                     settled: bool) -> None:
         """The row first: once the space is being removed, no restart may go on with the session."""
 
+        before = await self._sessions.get(record.id)
         await self._sessions.update(record.id, status=status, error=error)
         try:
             if not settled:
@@ -188,9 +199,103 @@ class SessionOrchestrator(PipelineOrchestrator):
                 await watch.finish(False)
         except Exception as e:  # noqa: BLE001 - what it cost is not known, so the account must stay
             logger.warning("session %s: left for the next sweep, its cost can not be read: %s", record.id, e)
-        else:
+            settled = None
+        if before is not None and before.status == "working":  # cut off: what is done so far, to look at
+            try:
+                async with asyncio.timeout(KEEP_S):
+                    await self._propose(record, space)
+            except Exception as e:  # noqa: BLE001 - the task has failed all the same
+                logger.warning("session %s: its unfinished changes are not kept: %s", record.id, e)
+        if settled is not None:
             await self._close(record, space)
+        await self._tidy()
         self.running = None
+
+    async def _tidy(self) -> None:
+        try:
+            still = [r.id for r in await self._sessions.list_open(self.project_id)]
+            await asyncio.to_thread(self._changes.tidy, self.project_id, still)
+        except Exception:  # noqa: BLE001 - only room on the disk
+            logger.exception("Could not tidy the changes of project %s", self.project_id)
+
+    # -- what the session changes -------------------------------------------------------------------
+    async def _open(self, record: SessionRecord, space: SessionSpace) -> None:
+        """The copy it starts from is kept first: a second try after a restart hands over the same one."""
+
+        def copy() -> dict[str, bytes]:
+            files = self._changes.base(self.project_id, record.id)
+            if files is None:
+                with self._changes.locks[self.project_id]:
+                    files = collect_project_files(self.project_path, space.exclude)
+                self._changes.save_base(self.project_id, record.id, files)
+            return files
+
+        try:
+            files = await asyncio.to_thread(copy)
+        except (WorkspaceError, OSError) as e:
+            raise SpaceError(str(e)) from e
+        await space.open(files)
+
+    async def _propose(self, record: SessionRecord, space: SessionSpace) -> dict[str, bytes]:
+        """Keep the changes so far, in place of earlier ones. Returns the whole project as the session has it."""
+
+        base = await asyncio.to_thread(self._changes.base, self.project_id, record.id)
+        if base is None:
+            raise SpaceError("找不到任務開始時的專案內容")
+        left = await space.result(base)
+
+        def keep() -> dict:
+            return self._changes.propose(self.project_id, record.id, *compare(base, left, space.exclude))
+
+        try:
+            await self._sessions.update(record.id, changes=await asyncio.to_thread(keep))
+        except (ChangesError, OSError) as e:
+            raise SpaceError(str(e)) from e
+        return left.files
+
+    async def _write(self, record: SessionRecord) -> None:
+        """The changes into the project. Raises :class:`ChangesError` when nothing was written; then it is the
+        user's turn again. The approval is kept first, so a restart goes on from here."""
+
+        await self._sessions.update(record.id, status="writing")
+        try:
+            await asyncio.to_thread(self._changes.apply, self.project_id, record.id, Path(self.project_path))
+        except ChangesError:
+            await self._sessions.update(record.id, status="awaiting_approval")
+            raise
+        stored = await self._sessions.get(record.id)
+        await self._sessions.update(record.id, changes={**(stored.changes or {}), "state": "applied"})
+
+    async def deliver(self, task_id: str) -> bool:
+        """Approve: write the changes, then let the task go on. ``False``: it does not wait for the user.
+        After a :class:`ChangesError` it still waits."""
+
+        if task_id in self._deciding or not self.is_awaiting_approval(task_id):
+            return False
+        self._deciding.add(task_id)
+        try:
+            await self._write(await self._sessions.latest(self.project_id, task_id))
+            return self.approve(task_id)
+        finally:
+            self._deciding.discard(task_id)
+
+    def reject(self, task_id: str, note: str = "", budget_usd: float | None = None) -> bool:
+        if budget_usd is not None:
+            self._raised[task_id] = budget_usd
+        if super().reject(task_id, note):
+            return True
+        self._raised.pop(task_id, None)
+        return False
+
+    def abandon(self, task_id: str) -> bool:
+        """Nothing is written and the task fails; the changes can still be looked at."""
+
+        return self._resolve_gate(task_id, "abandon", "")
+
+    def _resolve_gate(self, task_id: str, decision: str, note: str) -> bool:
+        if decision != "approve" and task_id in self._deciding:
+            return False
+        return super()._resolve_gate(task_id, decision, note)
 
     async def _close(self, record: SessionRecord, space: SessionSpace) -> None:
         try:
@@ -241,7 +346,7 @@ class SessionOrchestrator(PipelineOrchestrator):
                 await self._sessions.update(record.id, status="testing")
                 step = "testing"
             elif step == "testing":
-                check = await space.check(n)
+                check = await space.check(n, await self._propose(record, space))
                 await self._report(task, check, n - asked)
                 await self._sessions.update(record.id, tests_passed=check.passed)
                 step = "awaiting_approval"
@@ -255,6 +360,12 @@ class SessionOrchestrator(PipelineOrchestrator):
                     prompt, step = prompts.tests_failed_prompt(check.feedback), "next"
             elif step == "writing":  # approved before a restart
                 self._asking.add(task.id)
+                try:
+                    await self._write(record)
+                except ChangesError as e:
+                    logger.warning("Task %s: approved before the restart, but not written: %s", task.id, e)
+                    step = "awaiting_approval"
+                    continue
                 if task.status is Status.AWAITING_APPROVAL:
                     await self._gate_exit(task, LEAD_ID, "approve", "")
                 return None
@@ -264,13 +375,26 @@ class SessionOrchestrator(PipelineOrchestrator):
                 if task.id not in self._gate_events:  # else back at its gate after a restart: announced long ago
                     await self._gate_enter(task, LEAD_ID)
                 decision, note = await self._gate_wait(task)
-                if decision == "approve":  # kept before anything else happens: it is not asked for twice
-                    await self._sessions.update(record.id, status="writing")
+                if decision == "approve":
+                    try:
+                        await self._write(record)  # done already when it came through ``deliver``
+                    except ChangesError as e:
+                        logger.warning("Task %s: approved, but not written: %s", task.id, e)
+                        continue  # asked again
+                if decision == "abandon":
+                    self._set_station(LEAD_ID, "idle", None)
+                    await self._set_task_status(task, Status.IN_PROGRESS)
+                    return REASON_ABANDONED
                 await self._gate_exit(task, LEAD_ID, decision, note)
                 if decision == "approve":
                     return None
                 self._asking.discard(task.id)
                 left, asked = limit, n
+                if budget := self._raised.pop(task.id, None):
+                    await space.limit(budget)
+                    await self._sessions.update(record.id, budget_usd=budget)
+                    record = replace(record, budget_usd=budget)
+                    self.running["budget_usd"] = budget
                 await self._again(task)  # the user's wish: not counted against ``max_reworks``
                 prompt, step = prompts.rework_prompt(note), "next"
         return REASON_STOPPED

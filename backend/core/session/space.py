@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from core.session.export import Export
 from core.stores import SessionRecord
 from models.task import Task
 
@@ -71,7 +72,11 @@ class SessionSpace(Protocol):
     def commands(self) -> list[list[str]]:
         """What the system will run to test the work, for the lead to know."""
 
-    async def open(self) -> None:
+    @property
+    def exclude(self) -> list[str]:
+        """Patterns of project files that neither go in nor come back."""
+
+    async def open(self, files: dict[str, bytes]) -> None:
         """Copy the project in; nothing runs yet."""
 
     async def start(self, n: int, spec: TurnSpec) -> None: ...
@@ -92,7 +97,11 @@ class SessionSpace(Protocol):
     async def limit(self, budget_usd: float) -> None:
         """From now on no request once the session has cost this much in all."""
 
-    async def check(self, n: int) -> Check: ...
+    async def result(self, base: dict[str, bytes]) -> Export:
+        """The project as the session has it now; ``base`` is how it was."""
+
+    async def check(self, n: int, files: dict[str, bytes]) -> Check:
+        """The system's own test of these files."""
 
     async def close(self) -> None:
         """Stop what runs and remove everything. More than once is fine."""

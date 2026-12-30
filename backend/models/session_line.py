@@ -13,6 +13,7 @@ LEAD_ID = "lead"
 DELEGATIONS = ("auto", "encourage")
 INSTRUCTIONS_MAX = 4000
 
+BUDGET_MAX = 20.0  # USD for one task
 DEFAULTS = {
     "lead_name": "Lead",
     "model": None,  # the project's
@@ -27,7 +28,7 @@ DEFAULTS = {
 LIMITS = {
     "max_concurrent": ("同時人數", 1, 8, True),
     "max_total": ("累計人數", 0, 30, True),
-    "budget_usd": ("費用上限", 0.1, 20, False),
+    "budget_usd": ("費用上限", 0.1, BUDGET_MAX, False),
     "timeout_min": ("時間上限", 5, 120, True),
 }
 

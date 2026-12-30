@@ -53,7 +53,8 @@ class SessionWorld(World):
         app = create_app(projects_dir=str(root))
         app.state.runtime = FactoryRuntime(
             projects_dir=root, task_store="db", task_repo=self.tasks, run_repo=self.runs, project_repo=self.projects,
-            lineup_repo=self.lineups, checkpointer=self.saver, runner=self.runner, session_repo=self.sessions)
+            lineup_repo=self.lineups, checkpointer=self.saver, runner=self.runner, session_repo=self.sessions,
+            session_data=root.parent / f"{root.name}-sessions")
         return app
 
 
@@ -324,7 +325,7 @@ def remote(tmp_path, monkeypatch):
                 "agents": {"a": {**use, "cache_read": 0, "cache_write_5m": 0, "cache_write_1h": 0}}})
         return httpx.Response(200, json=there[request.url.host])
 
-    there["service"] = SessionService(InMemorySessionRepository(), transport=httpx.MockTransport(answer))
+    there["service"] = SessionService(InMemorySessionRepository(), tmp_path, transport=httpx.MockTransport(answer))
     return there
 
 
@@ -443,3 +444,89 @@ def test_the_gateway_needs_a_key(remote):
     remote["has_key"] = False
     asyncio.run(service.probe())
     assert "金鑰" in service.status()["reason"]
+
+
+# -- approve, reject, abandon, undo (plan S9, S10) -------------------------------------------------
+def _at_gate(client, title="[solo]"):
+    if "ai" not in _lines(client):
+        _post(client, "/pipelines", AI)
+    id = _task(client, title, "ai")
+    wait_status(client, id, "awaiting_approval")
+    return id
+
+
+def _changes(client, id, **params):
+    return client.get(_url(f"/tasks/{id}/changes"), params=params)
+
+
+def test_changes_are_shown_written_and_undone(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client)
+        demo, seen = tmp_path / PROJECT / f"mock-demo/{id}.md", _changes(client, id).json()
+        assert (seen["state"], seen["kept"], seen["tests_passed"], seen["budget_usd"]) == ("proposed", True, True, 2.0)
+        (file,) = seen["files"]
+        assert file["path"] == f"mock-demo/{id}.md" and file["lines"][1] == "+# 示範" and not demo.exists()
+        assert _changes(client, id, path=file["path"]).json()["files"] == [file]
+        assert _changes(client, id, path="other").status_code == _changes(client, "task-999").status_code == 404
+        assert _post(client, f"/tasks/{id}/changes/undo").status_code == 409
+        demo.parent.mkdir()
+        demo.write_text("mine")
+        r = _post(client, f"/tasks/{id}/approve")
+        assert r.status_code == 409 and r.json()["conflicts"] == [file["path"]] and demo.read_text() == "mine"
+        assert client.get(_url(f"/tasks/{id}")).json()["task"]["status"] == "awaiting_approval"
+        demo.unlink()
+        assert _post(client, f"/tasks/{id}/approve").json() == {"task_id": id, "decision": "approved"}
+        assert "\n".join(x[1:] for x in file["lines"][1:]) + "\n" == demo.read_text()  # just as shown
+        wait_status(client, id, "done")
+        assert _post(client, f"/tasks/{id}/approve").status_code == 409
+        assert _changes(client, id).json()["state"] == "applied"
+    with TestClient(world.app(tmp_path)) as client:  # also after a restart
+        demo.write_text("later work")
+        assert _post(client, f"/tasks/{id}/changes/undo").json()["conflicts"] == [file["path"]]
+        demo.write_text("\n".join(x[1:] for x in file["lines"][1:]) + "\n")
+        assert _post(client, f"/tasks/{id}/changes/undo").json() == {"task_id": id, "state": "undone"}
+        assert not demo.exists() and _changes(client, id).json()["state"] == "undone"
+        assert _post(client, f"/tasks/{id}/changes/undo").status_code == 409
+
+
+def test_a_wish_with_a_higher_budget(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client)
+        for budget in (1.0, 21, 0):
+            assert _post(client, f"/tasks/{id}/reject", {"note": "x", "budget_usd": budget}).status_code == 422
+        assert _post(client, f"/tasks/{id}/reject", {"note": "改短", "budget_usd": 3}).status_code == 200
+        until = time.monotonic() + 10
+        while client.app.state.runtime.run_on_loop(world.sessions.latest(PROJECT, id)).turn < 2 and time.monotonic() < until:
+            time.sleep(0.02)
+        wait_status(client, id, "awaiting_approval")
+        assert _changes(client, id).json()["budget_usd"] == 3
+        assert _post(client, f"/tasks/{id}/abandon").json()["decision"] == "abandoned"
+        wait_status(client, id, "failed")
+        assert _post(client, f"/tasks/{id}/abandon").status_code == 409
+        assert _changes(client, id).json()["files"] and not (tmp_path / PROJECT / "mock-demo").exists()
+
+
+def test_a_write_cut_off_by_the_end_of_the_backend(world, tmp_path, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client)
+        record = client.app.state.runtime.run_on_loop(world.sessions.latest(PROJECT, id))
+        store = client.app.state.runtime.sessions.changes
+
+    def step(what):
+        if what.startswith("place"):
+            raise Killed
+
+    asyncio.run(world.sessions.update(record.id, status="writing"))
+    monkeypatch.setattr("core.session.changes._step", step)
+    with pytest.raises(Killed):
+        store.apply(PROJECT, record.id, tmp_path / PROJECT)
+    monkeypatch.setattr("core.session.changes._step", lambda what: None)
+    assert list((tmp_path / PROJECT).glob(".ala-write-*"))
+    with TestClient(world.app(tmp_path)) as client:
+        wait_status(client, id, "awaiting_approval")
+        assert not list((tmp_path / PROJECT).glob(".ala-write-*")) and not (tmp_path / PROJECT / "mock-demo").exists()
+        assert _post(client, f"/tasks/{id}/approve").status_code == 200
+        wait_status(client, id, "done")

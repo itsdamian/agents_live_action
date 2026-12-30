@@ -10,6 +10,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 
+from core.session.export import Export
 from core.session.space import Account, Check, TurnEnd, TurnSpec, Use
 from core.stores import SessionRecord
 from models.task import Task
@@ -43,7 +44,7 @@ class FakeSession:
     """``pace`` is the time between two events in seconds."""
 
     def __init__(self, task: Task, record: SessionRecord, *, pace: float = 0.6) -> None:
-        self._scenario = scenario_of(task.title)
+        self._task_id, self._scenario = task.id, scenario_of(task.title)
         self._max_total = record.settings["max_total"]
         self._budget = record.budget_usd
         self._model = record.settings["model"]
@@ -53,9 +54,14 @@ class FakeSession:
         self._stopped = asyncio.Event()
 
     commands: list[list[str]] = []
+    exclude: list[str] = []
 
-    async def open(self) -> None:
+    async def open(self, files: dict[str, bytes]) -> None:
         pass
+
+    async def result(self, base: dict[str, bytes]) -> Export:
+        text = f"# 示範\n\n這是 Mock session 為任務 {self._task_id} 提出的示範檔案，不是模型寫的。\n"
+        return Export(files=base | {f"mock-demo/{self._task_id}.md": text.encode()})
 
     async def start(self, n: int, spec: TurnSpec) -> None:
         self._turns[n] = [json.dumps(e, ensure_ascii=False).encode() + b"\n" for e in self._events(n)]
@@ -120,7 +126,7 @@ class FakeSession:
     async def limit(self, budget_usd: float) -> None:
         self._budget = budget_usd
 
-    async def check(self, n: int) -> Check:
+    async def check(self, n: int, files: dict[str, bytes]) -> Check:
         if self._scenario == "fix" and n == 1:
             return Check(False, "（示範）tests/test_api.py：預期 200，實際 500", "（示範）1 個測試失敗")
         return Check(True, report="（示範）全部通過")
