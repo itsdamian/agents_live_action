@@ -75,7 +75,10 @@ def _argv(turn: Turn, n: int) -> list[str]:
         "--forward-subagent-text", "--permission-mode", "bypassPermissions",
         # Nothing the project brings along (hooks, MCP servers, settings) is used.
         "--setting-sources", "user", "--strict-mcp-config", "--settings", "/opt/claude/settings.json",
-        "--disallowedTools", "WebFetch", "WebSearch", "--max-budget-usd", f"{turn.budget_usd:.6f}",
+        "--disallowedTools", "WebFetch", "WebSearch",
+        # These start work the limit of subagents does not see, or work that outlives the turn.
+        "Workflow", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "EnterWorktree", "ExitWorktree",
+        "--max-budget-usd", f"{turn.budget_usd:.6f}",
         "--append-system-prompt-file", f"{HOME}/turn-{n}.system",
         "--resume" if turn.resume else "--session-id", turn.claude_session,
     ]

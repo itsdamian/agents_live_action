@@ -21,7 +21,7 @@ from db.session import create_engine_for, session_factory
 
 BACKEND = Path(__file__).resolve().parent.parent
 TABLES = {"projects", "tasks", "task_runs", "task_run_steps", "task_run_executions", "usage_records", "agents",
-          "pipelines", "imports", "staffing_proposals"}
+          "pipelines", "imports", "staffing_proposals", "session_runs", "session_agents", "project_notes"}
 FAKE_URL = "postgresql+psycopg://user:pw@db.invalid:5432/factory"
 
 
@@ -64,7 +64,7 @@ def test_child_tables_reference_their_run_and_cascade(table):
 
 def test_no_other_table_has_foreign_keys():
     # Project rows are never created implicitly: nothing points at projects.
-    children = {"task_run_steps", "task_run_executions"}
+    children = {"task_run_steps", "task_run_executions", "session_runs", "session_agents"}
     assert [n for n, t in Base.metadata.tables.items() if n not in children and t.foreign_keys] == []
 
 
@@ -112,7 +112,7 @@ def test_alembic_ini_is_at_the_backend_root_where_start_sh_looks_for_it():
 def test_there_is_a_single_linear_head():
     script = ScriptDirectory.from_config(_config())
 
-    assert script.get_heads() == ["0005"]
+    assert script.get_heads() == ["0006"]
     assert script.get_revision("0001").down_revision is None
     assert script.get_revision("0002").down_revision == "0001"
     assert script.get_revision("0003").down_revision == "0002"
@@ -139,7 +139,7 @@ def test_offline_downgrade_drops_every_table():
     cfg = _config()
     cfg.output_buffer = out
 
-    command.downgrade(cfg, "0005:base", sql=True)
+    command.downgrade(cfg, "0006:base", sql=True)
 
     sql = out.getvalue()
     for table in TABLES:

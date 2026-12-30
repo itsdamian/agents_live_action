@@ -8,10 +8,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 
 from core.stores import (
+    NOTE_UPDATABLE_FIELDS,
+    NoteRecord,
+    SESSION_FIXED,
+    SESSION_OVER,
+    SessionAgentRecord,
+    SessionRecord,
     IMPORT_STATUSES,
     PROPOSAL_STATUSES,
     ExecutionRecord,
@@ -487,13 +493,14 @@ class InMemoryLineupRepository:
 
     @staticmethod
     def _out(record: PipelineRecord) -> PipelineRecord:
-        # The route is the only mutable part: hand out a copy, as a database would.
-        return record if record.route is None else replace(record, route=deepcopy(record.route))
+        # Hand out copies of the mutable parts, as a database would.
+        return replace(record, route=deepcopy(record.route), session=deepcopy(record.session))
 
     def _pipeline(self, record: PipelineRecord) -> PipelineRecord:
         pending = None if record.pending_seats is None else tuple(record.pending_seats)
         route = None if record.route is None else deepcopy(record.route)
-        return replace(record, seats=tuple(record.seats), pending_seats=pending, route=route, updated_at=self._clock())
+        return replace(record, seats=tuple(record.seats), pending_seats=pending, route=route,
+                       session=deepcopy(record.session), updated_at=self._clock())
 
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         self._pipelines.setdefault(project_id, {})[record.id] = self._pipeline(record)
@@ -609,4 +616,82 @@ class InMemoryProposalRepository:
         self._proposals[proposal_id] = replace(
             self._proposals[proposal_id], status=status, proposal=deepcopy(proposal), errors=deepcopy(errors),
             fallback=fallback, decided_at=decided_at)
+        return True
+
+
+class InMemorySessionRepository:
+    def __init__(self, *, clock: Clock = datetime.now) -> None:
+        self._clock = clock
+        self._runs: dict[str, SessionRecord] = {}
+        self._agents: dict[str, dict[str, SessionAgentRecord]] = {}
+
+    async def create(self, record: SessionRecord) -> None:
+        if record.id in self._runs:
+            raise ValueError(f"duplicate session {record.id!r}")
+        now = self._clock()
+        self._runs[record.id] = replace(deepcopy(record), created_at=record.created_at or now, updated_at=now)
+
+    async def get(self, session_id: str) -> SessionRecord | None:
+        return deepcopy(self._runs.get(session_id))
+
+    def _sorted(self, keep) -> list[SessionRecord]:
+        return deepcopy(sorted((r for r in self._runs.values() if keep(r)), key=lambda r: (r.created_at, r.id)))
+
+    async def latest(self, project_id: str, task_id: str) -> SessionRecord | None:
+        found = self._sorted(lambda r: (r.project_id, r.task_id) == (project_id, task_id))
+        return found[-1] if found else None
+
+    async def list_open(self, project_id: str) -> list[SessionRecord]:
+        return self._sorted(lambda r: r.project_id == project_id and r.status not in SESSION_OVER)
+
+    async def update(self, session_id: str, **changed) -> bool:
+        if wrong := set(changed) & SESSION_FIXED or set(changed) - {f.name for f in fields(SessionRecord)}:
+            raise ValueError(f"session fields can not be updated: {sorted(wrong)}")
+        if session_id not in self._runs:
+            return False
+        self._runs[session_id] = replace(self._runs[session_id], **deepcopy(changed), updated_at=self._clock())
+        return True
+
+    async def save_agent(self, record: SessionAgentRecord) -> None:
+        if record.session_id not in self._runs:
+            raise ValueError(f"no session {record.session_id!r}")
+        self._agents.setdefault(record.session_id, {})[record.id] = record
+
+    async def list_agents(self, session_id: str) -> list[SessionAgentRecord]:
+        return sorted(self._agents.get(session_id, {}).values(), key=lambda a: (a.started_at, a.id))
+
+
+class InMemoryNoteRepository:
+    def __init__(self, *, clock: Clock = datetime.now) -> None:
+        self._clock = clock
+        self._notes: dict[int, NoteRecord] = {}
+        self._last = 0
+
+    async def list(self, project_id: str, status: str | None = None) -> list[NoteRecord]:
+        return [n for n in self._notes.values() if n.project_id == project_id and status in (None, n.status)]
+
+    async def get(self, project_id: str, note_id: int) -> NoteRecord | None:
+        note = self._notes.get(note_id)
+        return note if note is not None and note.project_id == project_id else None
+
+    async def add(self, record: NoteRecord) -> NoteRecord:
+        self._last += 1
+        now = self._clock()
+        note = replace(record, id=self._last, created_at=record.created_at or now, updated_at=now)
+        self._notes[note.id] = note
+        return note
+
+    async def update(self, project_id: str, note_id: int, **changed) -> bool:
+        if wrong := set(changed) - NOTE_UPDATABLE_FIELDS:
+            raise ValueError(f"note fields can not be updated: {sorted(wrong)}")
+        note = await self.get(project_id, note_id)
+        if note is None:
+            return False
+        self._notes[note_id] = replace(note, **changed, updated_at=self._clock())
+        return True
+
+    async def delete(self, project_id: str, note_id: int) -> bool:
+        if await self.get(project_id, note_id) is None:
+            return False
+        del self._notes[note_id]
         return True

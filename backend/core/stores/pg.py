@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from datetime import datetime, timedelta
+from dataclasses import asdict, fields
 from decimal import Decimal
 
 from sqlalchemy import case, delete, func, null, select, text, update
@@ -28,8 +29,14 @@ from core.stores import (
     AGENT_UPDATABLE_FIELDS,
     AgentRecord,
     MigratedTask,
+    NOTE_UPDATABLE_FIELDS,
+    NoteRecord,
     PipelineRecord,
     RunRecord,
+    SESSION_FIXED,
+    SESSION_OVER,
+    SessionAgentRecord,
+    SessionRecord,
     StepRecord,
     TaskMeta,
     UsageTotals,
@@ -43,6 +50,9 @@ from db.models import (
     ImportRow,
     PipelineRow,
     Project,
+    ProjectNoteRow,
+    SessionAgentRow,
+    SessionRunRow,
     StaffingProposalRow,
     TaskRow,
     TaskRun,
@@ -662,7 +672,8 @@ def _agent_from_row(row: AgentRow) -> AgentRecord:
 def _pipeline_from_row(row: PipelineRow) -> PipelineRecord:
     pending = None if row.pending_seats is None else tuple(row.pending_seats)
     return PipelineRecord(id=row.id, name=row.name, is_default=row.is_default, seats=tuple(row.seats),
-                          pending_seats=pending, route=deepcopy(row.route), updated_at=row.updated_at)
+                          pending_seats=pending, route=deepcopy(row.route), updated_at=row.updated_at,
+                          mode=row.mode, session=deepcopy(row.session))
 
 
 class PgLineupRepository:
@@ -750,14 +761,16 @@ class PgLineupRepository:
         pending = None if record.pending_seats is None else list(record.pending_seats)
         return dict(project_id=project_id, id=record.id, name=record.name, is_default=record.is_default,
                     seats=list(record.seats), pending_seats=pending,
-                    route=None if record.route is None else deepcopy(record.route), updated_at=now)
+                    route=None if record.route is None else deepcopy(record.route), updated_at=now,
+                    mode=record.mode, session=null() if record.session is None else deepcopy(record.session))
 
     async def save_pipeline(self, project_id: str, record: PipelineRecord) -> None:
         values = self._pipeline_values(project_id, record, self._clock())
         stmt = pg_insert(PipelineRow).values(**values)
         stmt = stmt.on_conflict_do_update(
             index_elements=["project_id", "id"],
-            set_={k: stmt.excluded[k] for k in ("name", "is_default", "seats", "pending_seats", "route", "updated_at")},
+            set_={k: stmt.excluded[k] for k in ("name", "is_default", "seats", "pending_seats", "route", "mode", "session",
+                                            "updated_at")},
         )
         async with self._sessions.begin() as session:
             await session.execute(stmt)
@@ -913,5 +926,113 @@ class PgProposalRepository:
         stmt = update(StaffingProposalRow).where(StaffingProposalRow.id == proposal_id).values(
             status=status, proposal=null() if proposal is None else proposal, errors=errors, fallback=fallback,
             decided_at=decided_at)
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
+
+def _record(kind, row):
+    """A dataclass whose fields are the columns of ``row``; money becomes ``float``."""
+
+    if row is None:
+        return None
+    values = {f.name: getattr(row, f.name) for f in fields(kind)}
+    return kind(**{k: float(v) if isinstance(v, Decimal) else deepcopy(v) for k, v in values.items()})
+
+
+class PgSessionRepository:
+    """``session_runs`` and ``session_agents`` (specs/claude-session-lines)."""
+
+    def __init__(self, sessions: async_sessionmaker, *, clock: Clock = datetime.now) -> None:
+        self._sessions = sessions
+        self._clock = clock
+
+    @staticmethod
+    def _values(values: dict) -> dict:
+        # SQL NULL, not the JSON value null.
+        return {k: null() if k == "changes" and v is None else deepcopy(v) for k, v in values.items()}
+
+    async def create(self, record: SessionRecord) -> None:
+        now = self._clock()
+        values = {**asdict(record), "created_at": record.created_at or now, "updated_at": now}
+        async with self._sessions.begin() as session:
+            session.add(SessionRunRow(**self._values(values)))
+
+    async def get(self, session_id: str) -> SessionRecord | None:
+        async with self._sessions() as session:
+            return _record(SessionRecord, await session.get(SessionRunRow, session_id))
+
+    async def latest(self, project_id: str, task_id: str) -> SessionRecord | None:
+        stmt = (select(SessionRunRow).where(SessionRunRow.project_id == project_id, SessionRunRow.task_id == task_id)
+                .order_by(SessionRunRow.created_at.desc(), SessionRunRow.id.desc()).limit(1))
+        async with self._sessions() as session:
+            return _record(SessionRecord, (await session.scalars(stmt)).first())
+
+    async def list_open(self, project_id: str) -> list[SessionRecord]:
+        stmt = (select(SessionRunRow).where(SessionRunRow.project_id == project_id, SessionRunRow.status.not_in(SESSION_OVER))
+                .order_by(SessionRunRow.created_at, SessionRunRow.id))
+        async with self._sessions() as session:
+            return [_record(SessionRecord, r) for r in (await session.scalars(stmt)).all()]
+
+    async def update(self, session_id: str, **changed) -> bool:
+        if wrong := set(changed) & SESSION_FIXED or set(changed) - {f.name for f in fields(SessionRecord)}:
+            raise ValueError(f"session fields can not be updated: {sorted(wrong)}")
+        stmt = (update(SessionRunRow).where(SessionRunRow.id == session_id)
+                .values(**self._values(changed), updated_at=self._clock()))
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
+    async def save_agent(self, record: SessionAgentRecord) -> None:
+        stmt = pg_insert(SessionAgentRow).values(**asdict(record))
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["session_id", "id"],
+            set_={f.name: stmt.excluded[f.name] for f in fields(SessionAgentRecord) if f.name not in ("session_id", "id")})
+        async with self._sessions.begin() as session:
+            await session.execute(stmt)
+
+    async def list_agents(self, session_id: str) -> list[SessionAgentRecord]:
+        stmt = (select(SessionAgentRow).where(SessionAgentRow.session_id == session_id)
+                .order_by(SessionAgentRow.started_at, SessionAgentRow.id))
+        async with self._sessions() as session:
+            return [_record(SessionAgentRecord, r) for r in (await session.scalars(stmt)).all()]
+
+
+class PgNoteRepository:
+    """``project_notes``."""
+
+    def __init__(self, sessions: async_sessionmaker, *, clock: Clock = datetime.now) -> None:
+        self._sessions = sessions
+        self._clock = clock
+
+    async def list(self, project_id: str, status: str | None = None) -> list[NoteRecord]:
+        stmt = select(ProjectNoteRow).where(ProjectNoteRow.project_id == project_id).order_by(ProjectNoteRow.id)
+        if status is not None:
+            stmt = stmt.where(ProjectNoteRow.status == status)
+        async with self._sessions() as session:
+            return [_record(NoteRecord, r) for r in (await session.scalars(stmt)).all()]
+
+    async def get(self, project_id: str, note_id: int) -> NoteRecord | None:
+        async with self._sessions() as session:
+            row = await session.get(ProjectNoteRow, note_id)
+            return None if row is None or row.project_id != project_id else _record(NoteRecord, row)
+
+    async def add(self, record: NoteRecord) -> NoteRecord:
+        now = self._clock()
+        values = {k: v for k, v in asdict(record).items() if k != "id"}
+        row = ProjectNoteRow(**{**values, "created_at": record.created_at or now, "updated_at": now})
+        async with self._sessions.begin() as session:
+            session.add(row)
+            await session.flush()
+            return _record(NoteRecord, row)
+
+    async def update(self, project_id: str, note_id: int, **changed) -> bool:
+        if wrong := set(changed) - NOTE_UPDATABLE_FIELDS:
+            raise ValueError(f"note fields can not be updated: {sorted(wrong)}")
+        stmt = (update(ProjectNoteRow).where(ProjectNoteRow.project_id == project_id, ProjectNoteRow.id == note_id)
+                .values(**changed, updated_at=self._clock()))
+        async with self._sessions.begin() as session:
+            return (await session.execute(stmt)).rowcount > 0
+
+    async def delete(self, project_id: str, note_id: int) -> bool:
+        stmt = delete(ProjectNoteRow).where(ProjectNoteRow.project_id == project_id, ProjectNoteRow.id == note_id)
         async with self._sessions.begin() as session:
             return (await session.execute(stmt)).rowcount > 0

@@ -132,6 +132,8 @@ def test_a_team_works_and_the_next_turn_goes_on_with_the_same_session(world):
     events = world.go(id, 1, script({"tools": [helper("one", bash("echo 1 > one.txt")), helper("two", bash("echo 2 > two.txt"))]}, {"text": "waiting"}),
                       system="Answer in one word.")
     assert sum(e.get("subtype") == "task_started" for e in events) == 2
+    # Nothing that goes round the limit of subagents, works after the turn, or needs the network.
+    assert not {"Workflow", "CronCreate", "ScheduleWakeup", "EnterWorktree", "WebFetch", "WebSearch"} & set(events[0]["tools"])
     assert world.status(id, 1) == {"state": "exited", "exit_code": 0, "out_of_memory": False, "timed_out": False, "stderr": ""}
     assert world.files(id) == {"src/src/main.py": "print(1)\n", "src/one.txt": "1\n", "src/two.txt": "2\n"}
     assert not world.docker.networks.list(filters={"label": f"ala.session={id}"}) or world.manager.sweep() is None

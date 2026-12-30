@@ -22,7 +22,7 @@
 
 ## 第 3 批：後端流程與 Mock
 
-- [ ] 10. 資料表與儲存：migration 0006、`session_runs`、`session_agents`、`project_notes`、線的 `mode` 與 `session` 設定及驗證（S1） — done when: 升級與降級都通過，既有資料都是 `seats`
+- [x] 10. 資料表與儲存：migration 0006、`session_runs`、`session_agents`、`project_notes`、線的 `mode` 與 `session` 設定及驗證（S1） — done when: 升級與降級都通過，既有資料都是 `seats`
 - [x] 11. CLI 事件解析：lead 與 subagent 的開始、動作、結束；不認識的事件略過；動作摘要限長並遮蔽疑似金鑰（S7、S12） — done when: 第 1 項與試驗的輸出都能正確還原人數與順序
 - [ ] 12. lead 指示與角色：固定指示、`auto`／`encourage`、`CLAUDE.md`、專案筆記、自訂 agent（S2、S14） — done when: 測試確認各段內容、順序與長度上限
 - [ ] 13. `SessionOrchestrator` 與 `FakeSession`：從接到任務到等待核准，五種 Mock 情境（S7、S10、S13） — done when: 不需 Docker 與網路就能跑完各情境，事件與歷史正確

@@ -3,7 +3,8 @@
 Tables of phase 1a: projects, tasks, task_runs, task_run_steps, usage_records, agents,
 pipelines. The execution station adds task_run_executions (revision 0002) and
 agents.execution (revision 0003, per-run-agent settings); imports is revision 0004, staffing_proposals
-0005. A later phase adds gate_decisions through a new Alembic revision. LangGraph's checkpointer creates and migrates its own tables
+0005; the session lines add session_runs, session_agents, project_notes and two columns of pipelines in
+0006. A later phase adds gate_decisions through a new Alembic revision. LangGraph's checkpointer creates and migrates its own tables
 (``AsyncPostgresSaver.setup()``); they are not modelled here and Alembic ignores them
 (see ``db.migration_filters``).
 
@@ -59,6 +60,11 @@ RUN_OUTCOMES = ("done", "failed")
 STEP_KINDS = ("station", "rework", "gate")
 AGENT_KINDS = ("make", "check", "run")
 PROPOSAL_STATUSES = ("running", "awaiting_review", "applied", "rejected", "failed")
+LINE_MODES = ("seats", "session")
+SESSION_STATUSES = ("working", "testing", "awaiting_approval", "writing", "done", "failed", "stopped")
+SESSION_AGENT_STATUSES = ("working", "done", "failed", "stopped")
+NOTE_STATUSES = ("approved", "proposed")
+NOTE_ACTIONS = ("add", "change", "delete")
 IMPORT_STATUSES = ("queued", "copying", "done", "failed")
 
 
@@ -226,6 +232,7 @@ class PipelineRow(Base):
             unique=True,
             postgresql_where=text("is_default"),
         ),
+        CheckConstraint(_in("mode", LINE_MODES), name="mode_valid"),
     )
 
     project_id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -235,6 +242,9 @@ class PipelineRow(Base):
     seats: Mapped[list[str]] = mapped_column(ARRAY(Text))
     pending_seats: Mapped[list[str] | None] = mapped_column(ARRAY(Text), nullable=True)
     route: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # "session": a task is one Claude Code session, set up by ``session`` (models.session_line; revision 0006).
+    mode: Mapped[str] = mapped_column(Text, server_default="seats")
+    session: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
 
@@ -273,3 +283,84 @@ class StaffingProposalRow(Base):
     fallback: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(DateTime)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class SessionRunRow(Base):
+    """The Claude Code session of one task run (specs/claude-session-lines, plan S7-S11; revision 0006)."""
+
+    __tablename__ = "session_runs"
+    __table_args__ = (
+        CheckConstraint(_in("status", SESSION_STATUSES), name="status_valid"),
+        Index("ix_session_runs_project_task", "project_id", "task_id"),
+    )
+
+    # Also the id of the runner's containers and of the gateway's account.
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Text)
+    task_id: Mapped[str] = mapped_column(Text)
+    run_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("task_runs.id", ondelete="CASCADE"), nullable=True
+    )
+    pipeline_id: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    # The turn under way (1, 2, ...) and how much of its output has been read.
+    turn: Mapped[int] = mapped_column(Integer, server_default="0")
+    output_offset: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    resumes: Mapped[int] = mapped_column(Integer, server_default="0")
+    budget_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6))
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default="0")
+    # Did the system's own test pass? null: none was run.
+    tests_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # What the task started with, so a rework and a resume see the same: the line's settings, the notes.
+    settings: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    notes: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
+    # The changed files, without their content.
+    changes: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class SessionAgentRow(Base):
+    """The lead ("lead") or a subagent of a session."""
+
+    __tablename__ = "session_agents"
+    __table_args__ = (CheckConstraint(_in("status", SESSION_AGENT_STATUSES), name="status_valid"),)
+
+    session_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("session_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text)
+    role: Mapped[str] = mapped_column(Text, server_default="")
+    model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(Text, server_default="")
+    input_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    output_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default="0")
+    started_at: Mapped[datetime] = mapped_column(DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ProjectNoteRow(Base):
+    """A note every session of the project reads, or a lead's proposal for one (plan S14)."""
+
+    __tablename__ = "project_notes"
+    __table_args__ = (
+        CheckConstraint(_in("status", NOTE_STATUSES), name="status_valid"),
+        CheckConstraint(_in("action", NOTE_ACTIONS), name="action_valid"),
+        Index("ix_project_notes_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(Text)
+    task_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # A proposal: what it does, to which note, and how that note read at the time.
+    action: Mapped[str] = mapped_column(Text, server_default="add")
+    target_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)

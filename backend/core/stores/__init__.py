@@ -482,6 +482,10 @@ class PipelineRecord:
     # None = no rule. Checked by ``models.lineup.validate_route`` (plan 10.1).
     route: dict | None = None
     updated_at: datetime | None = None
+    # "seats" (a fixed lineup) or "session" (one Claude Code session per task, set up by ``session``;
+    # checked by ``models.session_line``).
+    mode: str = "seats"
+    session: dict | None = None
 
 
 def agent_sort_key(record: AgentRecord, position: int) -> tuple:
@@ -564,3 +568,109 @@ class LineupRepository(Protocol):
 
         With ``project_llm`` the project row's ``settings.llm`` is set too. All or nothing.
         """
+
+
+# -- session lines (specs/claude-session-lines) ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    """One row of ``session_runs``; the columns are described there."""
+
+    id: str
+    project_id: str
+    task_id: str
+    pipeline_id: str
+    status: str
+    budget_usd: float
+    run_id: int | None = None
+    turn: int = 0
+    output_offset: int = 0
+    resumes: int = 0
+    cost_usd: float = 0.0
+    tests_passed: bool | None = None
+    settings: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
+    changes: dict | None = None
+    error: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class SessionAgentRecord:
+    """One row of ``session_agents``."""
+
+    session_id: str
+    id: str
+    name: str
+    status: str
+    started_at: datetime
+    role: str = ""
+    model: str | None = None
+    summary: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    ended_at: datetime | None = None
+
+
+# What a session keeps for its whole life.
+SESSION_FIXED = frozenset({"id", "project_id", "task_id", "created_at", "updated_at"})
+SESSION_OVER = ("done", "failed", "stopped")
+
+
+@runtime_checkable
+class SessionRepository(Protocol):
+    async def create(self, record: SessionRecord) -> None: ...
+
+    async def get(self, session_id: str) -> SessionRecord | None: ...
+
+    async def latest(self, project_id: str, task_id: str) -> SessionRecord | None:
+        """The session of the task's newest run."""
+
+    async def list_open(self, project_id: str) -> list[SessionRecord]:
+        """Those not done, failed or stopped, oldest first."""
+
+    async def update(self, session_id: str, **fields) -> bool:
+        """Change the given fields (none of ``SESSION_FIXED``, else ``ValueError``)."""
+
+    async def save_agent(self, record: SessionAgentRecord) -> None:
+        """Insert or replace."""
+
+    async def list_agents(self, session_id: str) -> list[SessionAgentRecord]:
+        """In the order they started."""
+
+
+@dataclass(frozen=True)
+class NoteRecord:
+    """One row of ``project_notes``; ``id`` is given by the store."""
+
+    project_id: str
+    status: str
+    text: str
+    id: int = 0
+    task_id: str | None = None
+    action: str = "add"
+    target_id: int | None = None
+    target_text: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+NOTE_UPDATABLE_FIELDS = frozenset({"status", "text", "action", "target_id", "target_text"})
+
+
+@runtime_checkable
+class NoteRepository(Protocol):
+    async def list(self, project_id: str, status: str | None = None) -> list[NoteRecord]:
+        """Oldest first."""
+
+    async def get(self, project_id: str, note_id: int) -> NoteRecord | None: ...
+
+    async def add(self, record: NoteRecord) -> NoteRecord: ...
+
+    async def update(self, project_id: str, note_id: int, **fields) -> bool:
+        """Change the given fields (``NOTE_UPDATABLE_FIELDS`` only, else ``ValueError``)."""
+
+    async def delete(self, project_id: str, note_id: int) -> bool: ...
