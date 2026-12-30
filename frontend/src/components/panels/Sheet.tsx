@@ -4,6 +4,7 @@
 
 import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { focusableIn, trapTab } from "../../hooks/useFocusTrap";
+import { useKeepFocus } from "../../hooks/useKeepFocus";
 import { useViewportWidth } from "../../hooks/useViewport";
 import ui from "../../styles/ui.module.css";
 import styles from "./Sheet.module.css";
@@ -23,6 +24,7 @@ export function Sheet({ title, onClose, children }: SheetProps) {
   const titleId = useId();
   const ref = useRef<HTMLElement>(null);
   const openedFull = useRef(full);
+  useKeepFocus(ref);
 
   // Focus moves in once, on open, and back to the opener on close.
   useEffect(() => {

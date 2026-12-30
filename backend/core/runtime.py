@@ -614,17 +614,17 @@ class FactoryRuntime:
 
         line = self.orchestrators[project_id].session_gate(task_id)
         if line is None or not await line.deliver(task_id, picks, revision):
-            raise ValueError(f"Task {task_id} is not awaiting approval")
+            raise ValueError("這張任務已經不在等你決定了")
 
     async def reject_session(self, project_id: str, task_id: str, note: str, budget_usd: float | None) -> None:
         line = self.orchestrators[project_id].session_gate(task_id)
         if line is None:
-            raise ValueError(f"Task {task_id} is not awaiting approval")
+            raise ValueError("這張任務已經不在等你決定了")
         record = await self.sessions.repo.latest(project_id, task_id)
         if budget_usd is not None and not record.budget_usd <= budget_usd <= BUDGET_MAX:
             raise ChangesError(f"費用上限只能提高，範圍是 {record.budget_usd:g} 到 {BUDGET_MAX:g} 美元")
         if not line.reject(task_id, note, budget_usd):
-            raise ValueError(f"Task {task_id} is not awaiting approval")
+            raise ValueError("這張任務已經不在等你決定了")
 
     async def session_changes(self, project_id: str, task_id: str, path: str | None = None) -> dict | None:
         """What the task's newest session changed, for the user; ``path``: one file in full. ``None``: no session
@@ -670,7 +670,7 @@ class FactoryRuntime:
 
         record = await self.sessions.repo.latest(project_id, task_id) if self.sessions is not None else None
         if record is None or record.status not in SESSION_OVER or (record.changes or {}).get("state") != "applied":
-            raise ValueError(f"Nothing to undo for task {task_id}")
+            raise ValueError("這張任務沒有可以復原的修改，可能已經在別的地方復原了")
         await asyncio.to_thread(self.sessions.changes.undo, project_id, record.id, self.project_path(project_id))
         await self.sessions.repo.update(record.id, changes={**record.changes, "state": "undone"})
         return await self.notes.of_task(project_id, task_id) if self.notes is not None else []
@@ -2504,6 +2504,11 @@ class FactoryRuntime:
                     key = "done_count" if event == "task:completed" else "failed_count"
                     if key in data:
                         data[key] = getattr(orchestrator, key)
+            elif self.task_store == "db" and event == "station:update":
+                # A task goes to work after its ``task:created``; who connects now must see it at work.
+                for t in self._task_cache.get(project_id, []):
+                    if t.id == data["task"]["id"]:
+                        t.status, t.rework_count = Status(data["task"]["status"]), data["task"]["rework_count"]
             await self.event_bus.publish(project_id, event, data, **self._line_of(project_id, event, data, pipeline_id))
 
         return forward

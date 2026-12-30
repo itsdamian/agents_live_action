@@ -55,7 +55,7 @@ export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen =
     .join(" ");
 
   return (
-    <div className={cls} data-desk={view.id} data-state={desk.state} data-sub={view.sub} data-compact={compact || undefined} data-pending-exit={desk.pendingExit || undefined} role="group" aria-label={`${name}：${status}`}>
+    <div className={cls} data-desk={view.id} data-state={desk.state} data-sub={view.sub} data-lead={view.lead ? true : undefined} data-compact={compact || undefined} data-pending-exit={desk.pendingExit || undefined} role="group" aria-label={`${name}：${status}`}>
       <Bubble deskId={view.id} state={desk.state} text={bubbleText(view)} typed={TYPED_STATES.has(desk.state)} />
       <div className={styles.tail} />
       {view.gate && <GateControls gate={view.gate} />}

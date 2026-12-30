@@ -314,6 +314,19 @@ def test_only_the_last_ones_are_kept(tmp_path, monkeypatch):
     assert [bool(store.proposal("p", f"{i}" * 32)) for i in range(5)] == [False, True, True, True, True]
 
 
+def test_the_names_of_old_files_outlive_the_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "KEEP", 0)
+    store, root = ChangeStore(tmp_path / "data"), tmp_path / "p"
+    root.mkdir()
+    (root / "a.ala-old-1").write_text("old")
+    for id in ("0" * 32, "1" * 32):
+        store.propose("p", id, [Change("f", None, b"x")], {})
+    (tmp_path / "data/p" / ("0" * 32) / "beside.json").write_text('["a.ala-old-1"]')
+    store.tidy("p", [])
+    assert store.beside("p", "0" * 32, root) == ["a.ala-old-1"] and store.proposal("p", "0" * 32) is None
+    assert not (tmp_path / "data/p" / ("1" * 32)).exists()
+
+
 # -- somebody saves while it is written (gate C) -----------------------------------------------------
 def does_at(monkeypatch, start, does):
     """``does()`` once, right before the first step that starts so."""

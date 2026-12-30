@@ -22,7 +22,8 @@ export function ConfirmDialog({ title, children, confirmLabel, cancelLabel = "Âè
   const bodyId = useId();
   useFocusTrap(ref, { onEscape: onCancel, initialFocus: cancelRef });
   return (
-    <div className={styles.backdrop}>
+    // A press beside the dialog must not take the focus out of it: Escape would stop working.
+    <div className={styles.backdrop} onMouseDown={(e) => { if (e.target === e.currentTarget) e.preventDefault(); }}>
       <div ref={ref} className={`${ui.panel} ${styles.dialog}`} role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={bodyId}>
         <h2 id={titleId}>{title}</h2>
         <div id={bodyId} className={styles.body}>{children}</div>

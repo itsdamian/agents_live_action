@@ -3,6 +3,7 @@
 
 import { useId, useRef, useState, type FormEvent } from "react";
 import { APPROVAL_OPTIONS, PRIORITY_OPTIONS } from "../../lib/approval";
+import { isSessionLine } from "../../lib/sessionLine";
 import { previewLine } from "../../lib/lines";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
@@ -31,7 +32,10 @@ export function TaskForm() {
   const project = env.projectId ?? state.projectId;
   const many = state.pipelines.length > 1;
   const chosen = many && state.pipelines.some((p) => p.id === line) ? line : "";
-  const autoName = state.pipelines.find((p) => p.id === previewLine(state.pipelines, title.trim(), priority))?.name;
+  const auto = state.pipelines.find((p) => p.id === previewLine(state.pipelines, title.trim(), priority));
+  const autoName = auto?.name;
+  // A session's changes always wait for the user, whatever is chosen here.
+  const session = isSessionLine(chosen ? state.pipelines.find((p) => p.id === chosen) : (auto ?? state.pipelines[0]));
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -108,7 +112,7 @@ export function TaskForm() {
           {!chosen && autoName && <p id={`${uid}-auto`} className={ui.hint}>依目前的標題與優先序，會走「{autoName}」。</p>}
         </div>
       )}
-      <fieldset className={ui.fieldset}>
+      {session ? <p className={ui.hint}>這條線是 Claude Code session：做完一定會先讓你看過差異，才寫進專案。</p> : <fieldset className={ui.fieldset}>
         <legend className={ui.legend}>核准時機</legend>
         <div className={ui.radios}>
           {APPROVAL_OPTIONS.map((o) => (
@@ -117,7 +121,7 @@ export function TaskForm() {
             </label>
           ))}
         </div>
-      </fieldset>
+      </fieldset>}
       <div className={`${ui.actions} ${ui.wide}`}>
         <button type="submit" className={`${ui.btn} ${ui.primary}`} disabled={busy}>派出任務</button>
         {error && <p className={ui.err} role="alert">{error}</p>}

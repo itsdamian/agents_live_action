@@ -93,8 +93,9 @@ test("[team]: a desk for each subagent; approved from the desk, the proposed not
   await expect(page.locator("[data-session-meter]")).toContainText("上限 $2.00");
   await waits(page);
   await expect(subs(page)).toHaveCount(0);
-  await lead(page).getByRole("button", { name: "可以" }).click();
+  await press(page, lead(page), "可以");
   await expect.poll(async () => (await detail(request, id)).task.status).toBe("done");
+  await expect(page.locator("[data-floor] :focus")).toHaveCount(1); // not lost with the button
   await page.getByRole("button", { name: "專案筆記" }).click();
   const waiting = page.getByRole("region", { name: "等你決定的提議" });
   await expect(waiting.getByRole("listitem")).toHaveCount(1);
@@ -120,6 +121,10 @@ test("[fix]: the system's own test fails once, the session repairs it, then it i
   await press(page, lead(page), "看差異");
   await press(page, panel(page), "可以，寫入專案");
   await expect(panel(page).getByRole("alert")).toContainText(`mock-demo/${id}.md`);
+  await expect(panel(page).getByRole("button", { name: "可以，寫入專案" })).toBeFocused();
+  await press(page, panel(page), "重做");
+  await page.keyboard.press("Escape");
+  await expect(panel(page).locator(":focus")).toHaveCount(1);
   expect(readFileSync(inProject(`mock-demo/${id}.md`), "utf8")).toBe("mine\n");
   await press(page, panel(page), "放棄");
   await press(page, page.getByRole("alertdialog"), "放棄");
@@ -142,6 +147,8 @@ for (const [scenario, reason] of [["cap", /費用達到上限/], ["error", /./]]
 test("中止 ends a session at work", async ({ page, request }) => {
   const id = await send(page, request, "停下來 [team]");
   await expect(subs(page).first()).toBeVisible();
+  await page.reload(); // the task is still known to be at work
+  await expect(page.getByTestId("stat-in-flight")).toContainText("1");
   await page.getByRole("button", { name: "中止" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "中止" }).click();
   await expect.poll(async () => (await detail(request, id)).task.status).toBe("failed");

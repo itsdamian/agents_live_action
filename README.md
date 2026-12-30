@@ -166,7 +166,7 @@ python scripts/anthropic_smoke.py --model claude-haiku-5-5
 
 ### 用法
 
-1. 「**生產線**」→「新增一條線」→ 做事方式選「Claude Code session」（能用時是預設；不能用時會寫原因）。
+1. 「**生產線**」→「新增一條線」→ 「這條線怎麼工作」選 Claude Code session（能用時是預設；不能用時會寫原因）。
    可以設定模型、分工方式、人數、費用上限、時間上限與額外指示。
 2. 派任務到這條線。每位 subagent 會有自己的桌子，做完就離開；上方是花費、上限與「中止」。
 3. 輪到你時按「**看差異**」：逐檔看修改、測試結果與花費，再選「可以，寫入專案」、「重做」（可附意見、提高費用上限）或「放棄」。
@@ -180,7 +180,7 @@ python scripts/anthropic_smoke.py --model claude-haiku-5-5
 - `TASK_STORE=db`（Docker 預設）。
 - 真的模型：`.env` 裡的 `ANTHROPIC_API_KEY`，並加上 `compose.runner.yml` 啟動（多了 `gateway` 與 `runner`）。
   金鑰只在 gateway；session 的容器拿到的是一次性通行碼，而且只連得到 gateway。
-- 沒有金鑰也能看流程：`FORCE_MOCK=true` 時 session 是假的，不花錢，只會提議新增一個 `mock-demo/<任務>.md`。
+- 沒有金鑰也能看流程：`FORCE_MOCK=true` 時 session 是假的，畫面上的花費只是示範、不計入統計，只會提議新增一個 `mock-demo/<任務>.md`。
   任務標題放 `[solo]`、`[team]`、`[fix]`、`[cap]`、`[error]` 可以指定情境，沒放時用 `[team]`。
 - 不需要後端也能看：`?replay=recorded-session`；重錄用 `python backend/scripts/record_session_replay.py --out frontend/public/replay/recorded-session.jsonl`。
 
@@ -190,7 +190,7 @@ python scripts/anthropic_smoke.py --model claude-haiku-5-5
 - 同時最多 8 人、一張任務最多 30 人、最長 120 分鐘。預設是 4 人、10 人、30 分鐘。
 - `.env`、`.git/` 等受保護的檔案不會交給 session，也不會被寫回。session 連不到外部網路，不能安裝套件。
 - 只有最近 20 張已寫入、20 張未寫入的任務保留逐行差異，更早的只剩檔案清單。
-- 還原時若原位置被占用，舊檔會以 `.ala-old-…` 存在旁邊，「看差異」會列出檔名。
+- 還原時若原位置被占用，舊檔會以 `.ala-old-…` 存在旁邊，「看差異」會列出檔名，直到你移走它。
 - gateway 在請求途中被強制關閉時，那一次請求的費用不會被記到。
 
 ## 執行站（Execution station，選用）

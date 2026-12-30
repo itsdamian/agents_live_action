@@ -3,7 +3,7 @@
 // default one. Seat changes wait for the line's task (202, like the desk "×"); a 422 lists what is
 // wrong under the form; a 409 (a line busy, three lines already) shows the server's reason.
 
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useLineup } from "../../hooks/useLineup";
 import { useSessionStatus } from "../../hooks/useSessionStatus";
 import { PRIORITY_OPTIONS } from "../../lib/approval";
@@ -158,6 +158,11 @@ function LineEditor({ line, isDefault, takenIds, agents, taskId, busy, onCancel,
   const [formError, setFormError] = useState<string | null>(null);
   const [serverErrors, setServerErrors] = useState<string[]>([]);
   const nameRef = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => nameRef.current?.focus(), []);
+  useEffect(() => {
+    if (Object.keys(sessionErrors).length > 0) formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }, [sessionErrors]);
   const uid = useId();
   const byId = new Map(agents.map((a) => [a.id, a]));
   const free = agents.filter((a) => !seats.includes(a.id));
@@ -226,7 +231,7 @@ function LineEditor({ line, isDefault, takenIds, agents, taskId, busy, onCancel,
     ) : null;
 
   return (
-    <form className={ui.form} onSubmit={submit} noValidate aria-label={isNew ? "新增一條線" : `編輯 ${line.name}`}>
+    <form ref={formRef} className={ui.form} onSubmit={submit} noValidate aria-label={isNew ? "新增一條線" : `編輯 ${line.name}`}>
       <label className={ui.field}>
         <span>名稱（最多 {LIMITS.pipelineName} 字）</span>
         <input ref={nameRef} className={ui.input} value={name} onChange={(e) => setName(e.target.value)} placeholder="快線" autoComplete="off" {...invalid("name")} />

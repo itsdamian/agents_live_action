@@ -709,7 +709,8 @@ class ChangeStore:
 
     # -- the end
     def tidy(self, project_id: str, open_sessions: Iterable[str]) -> None:
-        """Sessions that are over need no base, and only the last ones keep their changes."""
+        """Sessions that are over need no base, and only the last ones keep their changes. The names of old files
+        kept beside their place stay."""
 
         kept: dict[bool, int] = defaultdict(int)
         busy = {*open_sessions, *self.at_work}
@@ -721,5 +722,11 @@ class ChangeStore:
             (path / "base.tar").unlink(missing_ok=True)
             applied = state.get("state") == "applied"
             kept[applied] += 1
-            if not state or kept[applied] > KEEP:
+            if state and kept[applied] <= KEEP:
+                continue
+            if not (path / "beside.json").exists():
                 shutil.rmtree(path, ignore_errors=True)
+                continue
+            for other in path.iterdir():  # the user can still find the old files by their names
+                if other.name not in ("beside.json", "state.json"):
+                    shutil.rmtree(other) if other.is_dir() else other.unlink()

@@ -78,6 +78,17 @@ it("takes over only the proposals that are ticked, in the user's words", async (
   expect(api.approve).toHaveBeenCalledWith("demo", "t1", { revision: "r1", notes: [{ id: 2, text: "筆記 2！" }] });
 });
 
+it("lets go of a ticked proposal whose note has changed meanwhile", async () => {
+  const notes = vi.fn().mockResolvedValueOnce({ proposals: [proposed(1)] }).mockResolvedValue({ proposals: [proposed(1, { stale: true, action: "change", target_text: "舊" })] });
+  const approve = vi.fn().mockRejectedValueOnce(new ApiRequestError(409, "已經變更")).mockResolvedValue({});
+  open(waiting(), {}, { notes, approve });
+  await userEvent.click(await screen.findByRole("checkbox"));
+  await click("可以，寫入專案");
+  await waitFor(() => expect(screen.getByRole("checkbox")).not.toBeChecked());
+  await click("可以，寫入專案");
+  expect(approve).toHaveBeenLastCalledWith("demo", "t1", { revision: "r1" });
+});
+
 it("asks before giving up", async () => {
   const api = open();
   await click("放棄");

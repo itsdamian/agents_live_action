@@ -181,7 +181,7 @@ function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, 
             <dt>生產線</dt><dd data-testid="detail-line">{lineText(t, detail.runs, lines)}</dd>
           </>
         )}
-        <dt>核准時機</dt><dd>{approvalLabel(t.approval)}</dd>
+        <dt>核准時機</dt><dd>{session ? "看過差異後" : approvalLabel(t.approval)}</dd>
         <dt>重做次數</dt><dd>{t.rework_count}</dd>
         <dt>用量</dt>
         <dd>{detail.usage.input_tokens} 輸入 / {detail.usage.output_tokens} 輸出 tokens，{formatCost(detail.usage.cost)}（{detail.usage.call_count} 次呼叫）</dd>

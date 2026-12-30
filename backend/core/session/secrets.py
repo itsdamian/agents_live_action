@@ -20,9 +20,17 @@ _ASSIGNED = re.compile(
     (?![$<{\s"'])([^\s"',;&|]{6,})"""
 )
 
+# The same in Chinese. Without a colon the value needs a digit: 密碼 bcrypt is no password.
+_NAMED = re.compile(
+    r"""((?:密碼|密码|口令|金鑰|密鑰|密钥)\s*(?:[:：=＝]\s*|(?:是|為|为)?\s*(?=[!-~]*\d)))(?![$<{])([!-~]{6,})"""
+)
+
 
 def hide(text: str) -> str:
-    return _ASSIGNED.sub(lambda m: m[1] + HIDDEN, _TOKEN.sub(HIDDEN, text))
+    text = _TOKEN.sub(HIDDEN, text)
+    for named in (_ASSIGNED, _NAMED):
+        text = named.sub(lambda m: m[1] + HIDDEN, text)
+    return text
 
 
 def has_secret(text: str) -> bool:

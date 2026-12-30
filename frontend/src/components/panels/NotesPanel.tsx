@@ -16,7 +16,8 @@ export function NotesPanel() {
   const state = useFactoryState();
   const project = env.projectId ?? state.projectId;
   const [view, setView] = useState<NotesView | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  /** Shown where the button was pressed: by a note, or "add". */
+  const [error, setError] = useState<{ text: string; at: number | "add" | null } | null>(null);
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
   const statusRef = useRef<HTMLParagraphElement>(null);
@@ -28,14 +29,15 @@ export function NotesPanel() {
       setView(await env.api.notes(project));
       setError(null);
     } catch (err) {
-      setError(err instanceof ApiRequestError ? err.detail : "載入失敗，請再試一次。");
+      setError({ text: err instanceof ApiRequestError ? err.detail : "載入失敗，請再試一次。", at: null });
     }
   }, [env.api, project]);
   useEffect(() => { void load(); }, [load, waiting]);
 
   /** True when it worked. The list is read again either way: someone else may have changed it. */
-  async function run(work: () => Promise<unknown>): Promise<boolean> {
+  async function run(at: number | "add", work: () => Promise<unknown>): Promise<boolean> {
     setBusy(true);
+    setError(null);
     let failed: string | null = null;
     try {
       await work();
@@ -43,19 +45,21 @@ export function NotesPanel() {
       failed = err instanceof ApiRequestError ? err.detail : "儲存失敗，請再試一次。";
     }
     await load();
-    setError(failed);
+    if (failed) setError({ text: failed, at });
     setBusy(false);
     if (!failed) statusRef.current?.focus();
     return failed === null;
   }
 
   if (!project || env.mode === "replay") return <p className={ui.hint}>回放模式沒有後端，不能看專案筆記。</p>;
-  if (!view) return error ? <p className={ui.err} role="alert">{error}</p> : <p className={ui.hint}>載入中…</p>;
+  if (!view) return error ? <p className={ui.err} role="alert">{error.text}</p> : <p className={ui.hint}>載入中…</p>;
   const { notes, proposals, limits } = view;
+  const here = (at: number | "add" | null) => at === "add" || [...notes, ...proposals].some((n) => n.id === at);
+  const errorAt = (at: number | "add") => (error?.at === at ? error.text : null);
 
   async function add(e: FormEvent) {
     e.preventDefault();
-    if (await run(() => env.api.addNote(project!, text))) setText("");
+    if (await run("add", () => env.api.addNote(project!, text))) setText("");
   }
   return (
     <div className={styles.notes} aria-busy={busy || undefined}>
@@ -63,7 +67,7 @@ export function NotesPanel() {
       <p ref={statusRef} tabIndex={-1} role="status" className={styles.count}>
         {notes.length} 條筆記（最多 {limits.notes} 條）{proposals.length > 0 && `，${proposals.length} 個提議等你決定`}
       </p>
-      {error && <p className={ui.err} role="alert">{error}</p>}
+      {error && !here(error.at) && <p className={ui.err} role="alert">{error.text}</p>}
       {view.proposals_full && <p className={ui.err}>待處理的提議已滿，新的提議不會再收進來。請先處理下面的提議。</p>}
 
       {proposals.length > 0 && (
@@ -71,10 +75,10 @@ export function NotesPanel() {
           <h3>等你決定的提議</h3>
           <ul className={styles.list}>
             {proposals.map((n) => (
-              <NoteRow key={n.id} note={n} proposal={n} max={limits.text} busy={busy}
-                onAccept={() => run(() => env.api.changeNote(project, n.id, { accept: true }))}
-                onSave={(t) => run(() => env.api.changeNote(project, n.id, { text: t }))}
-                onRemove={() => run(() => env.api.deleteNote(project, n.id))} />
+              <NoteRow key={n.id} note={n} proposal={n} max={limits.text} busy={busy} error={errorAt(n.id)}
+                onAccept={() => run(n.id, () => env.api.changeNote(project, n.id, { accept: true }))}
+                onSave={(t) => run(n.id, () => env.api.changeNote(project, n.id, { text: t }))}
+                onRemove={() => run(n.id, () => env.api.deleteNote(project, n.id))} />
             ))}
           </ul>
         </section>
@@ -84,9 +88,9 @@ export function NotesPanel() {
         {notes.length === 0 ? <p className={ui.hint}>還沒有筆記。</p> : (
           <ul className={styles.list}>
             {notes.map((n) => (
-              <NoteRow key={n.id} note={n} max={limits.text} busy={busy}
-                onSave={(t) => run(() => env.api.changeNote(project, n.id, { text: t }))}
-                onRemove={() => run(() => env.api.deleteNote(project, n.id))} />
+              <NoteRow key={n.id} note={n} max={limits.text} busy={busy} error={errorAt(n.id)}
+                onSave={(t) => run(n.id, () => env.api.changeNote(project, n.id, { text: t }))}
+                onRemove={() => run(n.id, () => env.api.deleteNote(project, n.id))} />
             ))}
           </ul>
         )}
@@ -97,6 +101,7 @@ export function NotesPanel() {
           <textarea className={ui.input} value={text} maxLength={limits.text} onChange={(e) => setText(e.target.value)} />
         </label>
         <button type="submit" className={`${ui.btn} ${ui.primary}`} disabled={busy || text.trim() === ""}>新增筆記</button>
+        {errorAt("add") && <p className={ui.err} role="alert">{errorAt("add")}</p>}
       </form>
     </div>
   );
@@ -107,14 +112,16 @@ interface NoteRowProps {
   proposal?: NoteProposal;
   max: number;
   busy: boolean;
+  error: string | null;
   onAccept?: () => Promise<boolean>;
   onSave: (text: string) => Promise<boolean>;
   onRemove: () => Promise<boolean>;
 }
 
-function NoteRow({ note, proposal, max, busy, onAccept, onSave, onRemove }: NoteRowProps) {
+function NoteRow({ note, proposal, max, busy, error, onAccept, onSave, onRemove }: NoteRowProps) {
   const [draft, setDraft] = useState<string | null>(null);
   const id = useId();
+  const refused = error && <p className={ui.err} role="alert">{error}</p>;
   const from = note.task_id ? `來自任務 ${taskLabel(note.task_id)}` : "你新增的";
   if (draft !== null) {
     return (
@@ -129,6 +136,7 @@ function NoteRow({ note, proposal, max, busy, onAccept, onSave, onRemove }: Note
             <button type="submit" className={`${ui.btn} ${ui.small} ${ui.primary}`} disabled={busy || draft.trim() === ""}>儲存</button>
             <button type="button" className={`${ui.btn} ${ui.small}`} onClick={() => setDraft(null)}>取消</button>
           </div>
+          {refused}
         </form>
       </li>
     );
@@ -142,6 +150,7 @@ function NoteRow({ note, proposal, max, busy, onAccept, onSave, onRemove }: Note
         {proposal?.action !== "delete" && <button type="button" className={`${ui.btn} ${ui.small}`} aria-describedby={id} disabled={busy} onClick={() => setDraft(note.text)}>修改</button>}
         <button type="button" className={`${ui.btn} ${ui.small} ${ui.danger}`} aria-describedby={id} disabled={busy} onClick={() => void onRemove()}>{proposal ? "拒絕" : "刪除"}</button>
       </div>
+      {refused}
     </li>
   );
 }

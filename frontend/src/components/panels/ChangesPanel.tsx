@@ -63,7 +63,7 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
       if (n !== asked.current) return;
       const mine = notes?.proposals.filter((p) => p.task_id === taskId) ?? [];
       setProposals(mine);
-      setPicked((old) => Object.fromEntries(Object.entries(old).filter(([id]) => mine.some((p) => p.id === Number(id)))));
+      setPicked((old) => Object.fromEntries(Object.entries(old).filter(([id]) => mine.some((p) => p.id === Number(id) && !p.stale))));
       setChanges(found);
       setError(null);
     } catch (err) {
@@ -122,7 +122,7 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
       <p ref={statusRef} tabIndex={-1} role="status" className={styles.situation} data-waiting={waiting || undefined}>{situation}</p>
       <dl className={styles.facts}>
         <div><dt>系統測試</dt><dd data-tests={changes.tests_passed ?? "none"}>{TESTS(changes.tests_passed)}</dd></div>
-        <div><dt>花費／上限</dt><dd>{formatCost(changes.cost_usd)}／{formatCost(changes.budget_usd)}</dd></div>
+        <div><dt>花費／上限{state.forceMock && "（Mock，不收費）"}</dt><dd>{formatCost(changes.cost_usd)}／{formatCost(changes.budget_usd)}</dd></div>
         <div><dt>檔案</dt><dd>{files.length} 個　<ins>+{sum("added")}</ins> <del>−{sum("removed")}</del></dd></div>
       </dl>
       {changes.error && <p className={ui.err}>{changes.error}</p>}

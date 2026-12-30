@@ -44,7 +44,7 @@ export function SessionMeter({ running, waiting }: SessionMeterProps) {
     <div className={styles.meter} data-session-meter={taskId}>
       <span className={styles.cost}>
         <span className={styles.bar} data-high={share >= 0.8 || undefined} aria-hidden="true"><i style={{ width: `${share * 100}%` }} /></span>
-        <span>{taskLabel(taskId)}　花費 {formatCost(cost)}／上限 {formatCost(budget)}</span>
+        <span>{taskLabel(taskId)}　花費 {formatCost(cost)}／上限 {formatCost(budget)}{state.forceMock && "（Mock，不收費）"}</span>
       </span>
       {!waiting && env.mode === "live" && (
         <button type="button" className={`${ui.btn} ${ui.small} ${ui.danger}`} disabled={busy} onClick={() => setAsking(true)}>中止</button>

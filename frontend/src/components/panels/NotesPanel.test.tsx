@@ -42,7 +42,8 @@ it("changes a note, and keeps the text when the server refuses it", async () => 
   await userEvent.type(screen.getByLabelText("修改內容"), "x");
   await userEvent.click(screen.getByRole("button", { name: "儲存" }));
   expect(api.changeNote).toHaveBeenCalledWith("demo", 5, { text: "筆記 5x" });
-  expect(await screen.findByRole("alert")).toHaveTextContent("像金鑰");
+  expect((await screen.findByRole("alert")).closest("li")).toContainElement(screen.getByLabelText("修改內容")); // beside it
+  expect(screen.getByRole("alert")).toHaveTextContent("像金鑰");
   expect(screen.getByLabelText("修改內容")).toHaveValue("筆記 5x");
 });
 

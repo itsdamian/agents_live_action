@@ -650,6 +650,17 @@ def test_an_approval_that_can_not_even_be_taken_back(world, tmp_path, monkeypatc
         assert _post(client, f"/tasks/{id}/changes/undo").status_code == 200 and not demo.exists()
 
 
+def test_a_screen_that_connects_in_the_middle_sees_the_task_at_work(world, tmp_path, monkeypatch):
+    monkeypatch.setattr("core.session.service.FakeSession", lambda task, record: FakeSession(task, record, pace=0.2))
+    with TestClient(world.app(tmp_path)) as client:
+        _post(client, "/pipelines", AI)
+        id = _task(client, "[solo]", "ai")
+        wait_status(client, id, "in_progress")
+        time.sleep(0.1)
+        (task,) = _snapshot(client)["tasks"]
+        assert (task["id"], task["status"]) == (id, "in_progress")
+
+
 def test_who_did_what_and_what_each_of_them_cost(world, tmp_path):
     with TestClient(world.app(tmp_path)) as client:
         seen = _changes(client, _at_gate(client, "[team]")).json()

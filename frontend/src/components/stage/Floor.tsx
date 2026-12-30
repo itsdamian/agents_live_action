@@ -1,6 +1,8 @@
 // One pipeline = one floor: inbox tray, the desks in seat order, outbox tray.
 // Metrics (desk width etc.) arrive as CSS custom properties.
 
+import { useRef } from "react";
+import { useKeepFocus } from "../../hooks/useKeepFocus";
 import type { CSSProperties } from "react";
 import { metricsStyle, type DeskMetrics } from "../../lib/layout";
 import type { DeskView } from "../../state/selectors";
@@ -33,8 +35,11 @@ export interface FloorProps {
 
 export function Floor({ pipelineId, name, showName = false, views, metrics, queue, done, failed, onRemoveAgent, onOpenInbox, onOpenOutbox, onToggleCard, cardDesk = null, cardInline = true, hidden = 0 }: FloorProps) {
   const lead = views.find((v) => v.lead);
+  const ref = useRef<HTMLDivElement>(null);
+  useKeepFocus(ref);
   return (
     <div
+      ref={ref}
       className={styles.floor}
       data-floor={pipelineId}
       data-compact={metrics.compact || undefined}
