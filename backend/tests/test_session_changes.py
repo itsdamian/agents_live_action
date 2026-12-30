@@ -370,9 +370,10 @@ def test_a_file_system_without_hard_links(tmp_path, monkeypatch):
     assert tree(w.root) == before
 
 
-@pytest.mark.skipif(os.path.exists(__file__.upper()), reason="one file here, whatever the case")
 def test_somebody_elses_file_with_the_name_in_the_other_case(tmp_path):
     w = World(tmp_path, {"Read.md": b"1"}, {"read.md": b"1"})
+    if (w.root / "read.md").exists():
+        pytest.skip("one file here, whatever the case")
     change(w, "read.md")
     with pytest.raises(Conflict):
         w.apply()
@@ -416,3 +417,60 @@ def test_the_base_of_a_session_at_work_stays(tmp_path):
 
 def test_blank_characters_are_named():
     assert show(Change("a", None, "x\u3164\u2800\ufe0f = 1\n".encode()))["lines"][1] == "+x<U+3164><U+2800><U+FE0F> = 1"
+
+
+@pytest.mark.parametrize("does", ["apply", "undo"])
+def test_a_mount_that_says_for_a_moment_that_something_is_not_there(tmp_path, monkeypatch, does):
+    """Seen on folders of a Mac in Docker Desktop: nothing may be taken for put back that is not."""
+
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    real = mod._Folder.look
+    for wrong in range(1, 60):
+        w = World(tmp_path / str(wrong))
+        if does == "undo":
+            w.apply()
+        old, calls = w.files(), []
+
+        def step(what):
+            if what.startswith("state") and "doing" not in what:
+                calls.append(0)
+                raise OSError(28, "disk full")  # all is written: put it back
+
+        def look(self, path):
+            if calls:
+                calls.append(path)
+                if len(calls) == wrong:
+                    return None
+            return real(self, path)
+
+        monkeypatch.setattr(mod, "_step", _once(step))
+        monkeypatch.setattr(mod._Folder, "look", look)
+        with pytest.raises(ChangesError):
+            getattr(w, does)()
+        monkeypatch.setattr(mod._Folder, "look", real)
+        monkeypatch.setattr(mod, "_step", lambda what: None)
+        assert w.files() == old, wrong
+
+
+def _once(step):
+    done = []
+
+    def guarded(what):
+        if not done:
+            try:
+                step(what)
+            except OSError:
+                done.append(1)
+                raise
+
+    return guarded
+
+
+@pytest.mark.parametrize("before, after", [({"a": b"1", "d/b": b"2"}, {}), ({}, {"a": b"1", "d/b": b"2"})], ids=["only deleted", "only added"])
+def test_changes_of_one_kind(tmp_path, before, after):
+    w = World(tmp_path, {"k": b"", **before}, {"k": b"", **after})
+    old = tree(w.root)
+    w.apply()
+    assert w.files() == {"k": b"", **after}
+    w.undo()
+    assert tree(w.root) == old

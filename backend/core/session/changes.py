@@ -23,6 +23,7 @@ import shutil
 import stat
 import tarfile
 import threading
+import time
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 MAX_CHANGED = 200
 MAX_FILE = 512 * 1024
 MAX_TOTAL = 5 * 1024 * 1024
+PUT_BACK_TRIES = 3
 KEEP = 20  # per project: sessions that were written back, and as many that were not
 DIFF_LINES = 1500  # per file, unless one file is asked for
 MAX_COMPARED = 1_000_000  # old lines x new lines; beyond it a file is shown as replaced
@@ -206,13 +208,17 @@ class _Folder:
         os.chmod(name, mode, dir_fd=fd)
 
     def look(self, path: str) -> os.stat_result | None:
-        """``None``: nothing there. ``OSError``: something on the way is no folder."""
+        """``None``: nothing there. ``OSError``: something on the way is no folder.
+
+        The folder's list decides: where Docker Desktop mounts a folder of a Mac, a name in another case is
+        still found by itself long after the file has gone."""
 
         try:
             with self.within(path) as (fd, name):
-                return os.stat(name, dir_fd=fd, follow_symlinks=False)
+                found, names = os.stat(name, dir_fd=fd, follow_symlinks=False), os.listdir(fd)
         except FileNotFoundError:
             return None
+        return found if name in names or _key(name) in map(_key, names) else None
 
     def holds(self, path: str, content: bytes | None) -> bool:
         """Whether the path is a plain file with this content (``None``: is not there)."""
@@ -297,6 +303,15 @@ class _Folder:
                 os.fsync(f.fileno())
             self._own(name, fd, owned or (0o644, self.owner.st_uid, self.owner.st_gid))
 
+    def _move_aside(self, path: str, to: str) -> None:
+        """Into our own folder, so nothing can be there yet. A plain rename: on a folder that Docker Desktop
+        mounts, a name that was linked and then removed still seems to be there."""
+
+        with self.within(path) as (source, name), self.within(to, make=True) as (target, last):
+            _step(f"move {path} to {to}")
+            os.rename(name, last, src_dir_fd=source, dst_dir_fd=target)
+            os.fsync(target)
+
     def _move(self, path: str, to: str) -> None:
         """Only to a name that is free: what somebody just put there is never replaced."""
 
@@ -304,15 +319,10 @@ class _Folder:
             _step(f"move {path} to {to}")
             try:
                 os.link(name, last, src_dir_fd=source, dst_dir_fd=target, follow_symlinks=False)
-            except FileExistsError:
-                raise
-            except OSError:  # a file system without hard links
-                try:
-                    os.stat(last, dir_fd=target, follow_symlinks=False)
-                except FileNotFoundError:
-                    os.rename(name, last, src_dir_fd=source, dst_dir_fd=target)
-                else:
+            except OSError:  # a file system without hard links, or a name that is only remembered (see ``look``)
+                if _key(last) in map(_key, os.listdir(target)):
                     raise FileExistsError(errno.EEXIST, "exists", to) from None
+                os.rename(name, last, src_dir_fd=source, dst_dir_fd=target)
             else:
                 _step(f"unlink {path}")
                 os.unlink(name, dir_fd=source)
@@ -356,7 +366,7 @@ class _Folder:
         aside = [(f"{stage}/old-{i}", c) for i, c in enumerate(changes) if c.old is not None]
         for name, c in aside:
             try:
-                self._move(c.path, name)
+                self._move_aside(c.path, name)
             except FileNotFoundError:
                 raise Conflict([c.path]) from None
             if not self.holds(name, c.old):
@@ -386,11 +396,7 @@ class _Folder:
 
         others = []
         for i, c in enumerate(changes):
-            if c.new is None or not self.holds(c.path, c.new):
-                continue
-            # Our own new file, not one that only looks like it: until it was moved, ours is still prepared.
-            ours = f"{stage}/new-{i}"
-            if (self.look(ours) is None or self.same_file(ours, c.path)) and (
+            if c.new is not None and self.holds(c.path, c.new) and (
                     c.old is None or self.look(f"{stage}/old-{i}") is not None):
                 self._remove(c.path)
         self.remove_empty(made)
@@ -407,6 +413,12 @@ class _Folder:
                     self._move(f"{stage}/back-{i}", c.path)
             elif not self.holds(c.path, c.old):
                 others.append(c.path)
+        # Looked at once more before the old files here go: a folder that Docker Desktop mounts says now and
+        # then that something is not there although it is.
+        if left := [c.path for c in changes if c.new is not None and self.holds(c.path, c.new)]:
+            raise OSError(errno.EAGAIN, "not put back", left[0])
+        if left := [c.path for c in changes if c.old is not None and self.holds(c.path, None)]:
+            raise OSError(errno.EAGAIN, "not put back", left[0])
         self.clear(stage)
         return others
 
@@ -558,8 +570,15 @@ class ChangeStore:
             changes = self.proposal(project_id, session_id)[0]
             if doing["to"] != "applied":
                 changes = [c.reversed() for c in changes]
-            with _Folder(project) as folder:
-                others = folder.put_back(changes, state["owners"], doing["stage"], doing["made"])
+            for left in reversed(range(PUT_BACK_TRIES)):
+                try:
+                    with _Folder(project) as folder:
+                        others = folder.put_back(changes, state["owners"], doing["stage"], doing["made"])
+                    break
+                except OSError:
+                    if not left:
+                        raise
+                    time.sleep(0.3)
             if others:
                 logger.warning("session %s: changed by others since, so left as they are: %s", session_id, others)
             self._write_state(project_id, session_id, state)
