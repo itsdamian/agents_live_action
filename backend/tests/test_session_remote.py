@@ -242,6 +242,21 @@ def test_a_stop_does_not_wait_for_a_gateway_that_is_away(tmp_path, monkeypatch):
     assert w.keys[-1] == "POST runner/stop"
 
 
+def test_once_stopped_nothing_waits_for_a_gateway_that_is_away(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, **{"GET gateway": 503})
+
+    async def go():
+        asking = asyncio.create_task(w.space.account())
+        while w.keys.count("GET gateway") < 2:
+            await asyncio.sleep(0.001)
+        w.space._halted = True
+        async with asyncio.timeout(1):
+            with pytest.raises(SpaceError):
+                await asking
+
+    asyncio.run(go())
+
+
 def test_closing_revokes_the_token_first_and_goes_on_after_a_failure(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, **{"DELETE runner": 500})
     asyncio.run(w.space.close())

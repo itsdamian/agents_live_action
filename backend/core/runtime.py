@@ -2095,7 +2095,8 @@ class FactoryRuntime:
                 return False
             logger.info("Task %s of project %s waits at its approval gate again", task.id, project_id)
             return True
-        if orchestrator.is_budget_paused():  # going on would spend: the user reruns it when it is lifted
+        # Going on would spend: the user reruns it when the pause is lifted.
+        if orchestrator.is_budget_paused() and not await orchestrator.costs_nothing_more(task):
             logger.warning("Task %s of project %s is not resumed: the budget is paused", task.id, project_id)
             return False
         run = await self.run_repo.find_open_run(project_id, task.id) if self.run_repo is not None else None

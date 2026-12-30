@@ -573,6 +573,30 @@ def test_the_subagents_of_a_lost_container_are_not_at_work_any_more(tmp_path):
     assert now["agents"] == [] and all(r.status != "working" and r.ended_at for r in rows)
 
 
+def test_what_a_lost_container_cost_is_counted_also_when_it_was_the_last_try(tmp_path):
+    old = paid(Line(tmp_path, "[team]"), price=0.01)
+
+    async def go():
+        await killed(old, lambda: any(r.output_offset for r in old.sessions._runs.values()))
+        await old.sessions.update((await old.record()).id, resumes=3)
+        space = old.spaces[0]
+        space._costs[1] += 0.2  # ten more events while the backend was away
+
+        async def has(n):
+            return False
+
+        space.has = has
+        new = reborn(tmp_path, old, space=space)
+        await new.orch.restore_interrupted(new.task)
+        new.orch.start()
+        await until(lambda: new.names and new.names[-1] == "task:failed")
+        await new.orch.stop()
+        return (await space.account()).cost_usd, await new.record()
+
+    cost, record = asyncio.run(go())
+    assert cost > 0 and record.cost_usd == pytest.approx(cost) == old.tracker.project_cost("demo")
+
+
 def test_what_a_session_cost_is_counted_when_the_turn_could_not_be_followed(tmp_path):
     line, price = Line(tmp_path, "[solo]"), []
 

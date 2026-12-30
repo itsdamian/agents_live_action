@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from datetime import datetime
 
 import httpx
@@ -17,11 +18,15 @@ import config
 from core.execution.runner_client import FakeRunner
 from core.runtime import FactoryRuntime
 from core.session.fake import FakeSession
+from core.session.orchestrator import count
+from core.session.space import Account, Use
 from core.session.service import NOT_TAKEN_UP, SessionService
 from core.stores import AgentRecord, SessionAgentRecord, SessionRecord
 from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
 from core.usage_tracker import UsageTracker
 from main import create_app
+from models.session_line import DEFAULTS
+from models.task import Status
 from tests.test_execution_api import (  # noqa: F401  (the env fixture comes with the module)
     PROJECT,
     World,
@@ -324,7 +329,8 @@ def remote(tmp_path, monkeypatch):
 
 
 def _record(id, **more):
-    return SessionRecord(id, "p", f"task-{id}", "ai", "working", 2.0, created_at=datetime.now(), **more)
+    return SessionRecord(id, "p", f"task-{id}", "ai", "working", 2.0, created_at=datetime.now(),
+                         settings={**DEFAULTS, "model": "claude-sonnet-5-6"}, **more)
 
 
 def test_what_no_session_needs_any_more_is_removed(remote):
@@ -360,10 +366,51 @@ def test_what_a_lost_session_cost_is_counted_before_its_account_goes(remote):
             await service.sweep(in_use, tracker, runs)
         return await service.repo.get("older"), await service.repo.list_agents("older"), await runs.list_runs("p", "task-older")
 
-    record, (agent,), (run,) = asyncio.run(go())
+    record, agents, (run,) = asyncio.run(go())
+    agent, lead = sorted(agents, key=lambda a: a.id)
     assert remote["asked"].count("gateway /sessions/older") == 2
     assert tracker.project_cost("p") == record.cost_usd == run.cost_usd == agent.cost_usd == 0.3
     assert (record.status, agent.status, agent.ended_at is not None) == ("failed", "stopped", True)
+
+
+def test_a_lost_session_and_the_next_one_of_the_same_task_are_counted_apart(remote):
+    service, tracker = remote["service"], UsageTracker()
+
+    async def in_use():
+        return {"live"}
+
+    async def go():
+        await service.repo.create(replace(_record("older"), task_id="t"))
+        await service.repo.update("older", status="failed")
+        second = replace(_record("live"), task_id="t")
+        await service.repo.create(second)
+
+        def account(cost):
+            return Account(cost, models={"claude-sonnet-5-6": Use(int(cost * 1000), int(cost * 100), cost)})
+
+        await count(tracker, second, account(0.5))
+        await service.sweep(in_use, tracker)
+        assert tracker.project_cost("p") == pytest.approx(0.8)
+        await count(tracker, second, account(0.6))  # the late record is not taken for its own
+        assert tracker.project_cost("p") == pytest.approx(0.9)
+        return await service.repo.list_agents("older")
+
+    (lead,) = asyncio.run(go())
+    assert lead.id == "lead"
+
+
+def test_an_approved_task_is_finished_though_the_budget_is_paused(world, tmp_path, monkeypatch):
+    with TestClient(world.app(tmp_path)) as client:
+        _post(client, "/pipelines", AI)
+        id = _task(client, "[solo]", "ai")
+        wait_status(client, id, "awaiting_approval")
+        record = client.app.state.runtime.run_on_loop(world.sessions.latest(PROJECT, id))
+    # The backend died right after the approval.
+    asyncio.run(world.sessions.update(record.id, status="writing"))
+    asyncio.run(world.tasks.set_status(PROJECT, id, Status.IN_PROGRESS))
+    monkeypatch.setattr("core.project_pipelines.ProjectPipelines.is_budget_paused", lambda self: True)
+    with TestClient(world.app(tmp_path)) as client:
+        wait_status(client, id, "done")
 
 
 def test_a_database_that_does_not_answer_removes_nothing(remote):

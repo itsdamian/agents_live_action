@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -282,6 +282,12 @@ class SessionOrchestrator(PipelineOrchestrator):
             return None
         return record
 
+    async def costs_nothing_more(self, task: Task) -> bool:
+        """Its session waits for the user or was approved, so going on after a restart spends nothing."""
+
+        record = await self._found(task)
+        return record is not None and record.status in ("awaiting_approval", "writing")
+
     async def restore_gate(self, task: Task) -> bool:
         record = await self._found(task)
         if record is None or record.status not in ("awaiting_approval", "writing"):
@@ -339,7 +345,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         if before is not None and not there and before.output_offset > 0:
             gone = _Watch(self, task, record, space)  # it had begun; its container and its subagents are gone
             await gone.go_on(0)
-            await gone.end_open()
+            await gone.finish(False)
             return None, True, 0.0
         self._set_station(LEAD_ID, "working", task)
         if before is None:
@@ -533,12 +539,9 @@ class _Watch:
             except Exception:  # noqa: BLE001 - only the display; ``finish`` settles it
                 logger.warning("session %s: update failed", self._record.id, exc_info=True)
 
-    async def end_open(self) -> None:
+    async def finish(self, ok: bool) -> float:
         for agent in list(self._open):  # stopped along with the session
             await self._end(agent, "stopped")
-
-    async def finish(self, ok: bool) -> float:
-        await self.end_open()
         await self._flush()
         clock = asyncio.get_running_loop().time
         until = clock() + SETTLE_S
@@ -552,18 +555,24 @@ class _Watch:
 
     async def _save_costs(self, account: Account, ok: bool) -> None:
         sessions, now = self._line._sessions, datetime.now()
-        rows = {row.id: row for row in await sessions.list_agents(self._record.id)}
-        settings = self._record.settings
-        rows[LEAD_ID] = replace(
-            rows.get(LEAD_ID) or SessionAgentRecord(self._record.id, LEAD_ID, settings["lead_name"], "working", self._began,
-                                                    role=LEAD_ID, model=settings["model"]),
-            status="done" if ok else "failed", ended_at=now)
-        if self.result:
-            rows[LEAD_ID] = replace(rows[LEAD_ID], summary=self.result)
-        await save_costs(sessions, rows.values(), account)
+        lead = next((row for row in await sessions.list_agents(self._record.id) if row.id == LEAD_ID), None) or replace(
+            lead_row(self._record), started_at=self._began)
+        await sessions.save_agent(replace(lead, status="done" if ok else "failed", ended_at=now,
+                                          summary=self.result or lead.summary))
+        await save_costs(sessions, self._record, account)
 
 
-async def save_costs(sessions: SessionRepository, rows: Iterable[SessionAgentRecord], account: Account) -> None:
+def lead_row(record: SessionRecord) -> SessionAgentRecord:
+    return SessionAgentRecord(record.id, LEAD_ID, record.settings["lead_name"], "failed", record.created_at,
+                              role=LEAD_ID, model=record.settings["model"], ended_at=record.updated_at)
+
+
+async def save_costs(sessions: SessionRepository, record: SessionRecord, account: Account) -> None:
+    """What each agent cost; the lead gets its row here if the session was lost before its first turn ended."""
+
+    rows = await sessions.list_agents(record.id)
+    if not any(row.id == LEAD_ID for row in rows):
+        rows.append(lead_row(record))
     for row in rows:
         use = account.agents.get("" if row.id == LEAD_ID else row.id, Use())
         await sessions.save_agent(replace(row, input_tokens=use.input_tokens, output_tokens=use.output_tokens,
@@ -585,17 +594,24 @@ async def count(tracker: UsageTracker, record: SessionRecord, account: Account,
         counted[model] = use
         made.append(await tracker.arecord(
             project_id=record.project_id, task_id=record.task_id, provider=account.provider, model=model,
-            input_tokens=new.input_tokens, output_tokens=new.output_tokens, cost=new.cost_usd))
+            input_tokens=new.input_tokens, output_tokens=new.output_tokens, cost=new.cost_usd, at=_ended(record)))
     return made
+
+
+def _ended(record: SessionRecord) -> datetime | None:
+    return record.updated_at if record.status in SESSION_OVER else None
 
 
 def _counted(tracker: UsageTracker | None, record: SessionRecord) -> dict[str, Use]:
     """What of this session is in the usage records already, by model. Read from the records themselves, so
-    a restart between a record and a note about it can not count anything twice."""
+    a restart between a record and a note about it can not count anything twice. They do not name the session,
+    but the sessions of a task follow each other: what is counted after the end of one is dated at its end."""
 
+    until = _ended(record)
     found: dict[str, Use] = {}
     for r in tracker.records() if tracker is not None else ():
-        if (r.project_id, r.task_id) == (record.project_id, record.task_id) and r.timestamp >= record.created_at:
+        if (r.project_id, r.task_id) == (record.project_id, record.task_id) and (
+                r.timestamp >= record.created_at and (until is None or r.timestamp <= until)):
             had = found.get(r.model, Use())
             found[r.model] = Use(had.input_tokens + r.input_tokens, had.output_tokens + r.output_tokens,
                                  round(had.cost_usd + r.cost, 6))

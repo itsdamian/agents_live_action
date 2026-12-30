@@ -308,10 +308,12 @@ class UsageTracker:
         input_tokens: int,
         output_tokens: int,
         cost: float | None = None,
+        at: datetime | None = None,
     ) -> UsageRecord:
         """:meth:`record` for async code: the write runs in a worker thread, with retries.
 
-        ``cost`` is given when it is known exactly (a session: caching has its own prices).
+        ``cost`` is given when it is known exactly (a session: caching has its own prices), ``at`` when it was
+        spent earlier.
 
         The record is stored (after any kept earlier) before this returns, unless every attempt
         of :attr:`store_retry_delays` failed; then it is kept and written by the next write or
@@ -321,6 +323,8 @@ class UsageTracker:
         record = self._new_record(project_id, task_id, provider, model, input_tokens, output_tokens)
         if cost is not None:
             record = replace(record, cost=round(cost, 6))
+        if at is not None:
+            record = replace(record, timestamp=at)
         if self._store is not None:
             with self._unsaved_lock:
                 self._unsaved.append(record)

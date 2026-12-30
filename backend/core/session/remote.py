@@ -183,7 +183,8 @@ class RemoteSession:
         return TurnEnd(status["exit_code"], status["timed_out"], status["out_of_memory"], status["stderr"])
 
     async def account(self) -> Account:
-        return read_account((await self._gateway.ask("GET", self._account)).json())
+        # Once stopped, a gateway that is away does not keep the line: the sweep counts the cost later.
+        return read_account((await self._gateway.ask("GET", self._account, unless=lambda: self._halted)).json())
 
     async def _files(self) -> dict[str, bytes]:
         """The project as the session left it, with the platform's own files as they were."""
@@ -223,7 +224,9 @@ class RemoteSession:
             except _Away:
                 if not left or self._halted:
                     raise
-                await self._runner.ask("GET", "/health")  # waits until it is back
+                await self._runner.ask("GET", "/health", unless=lambda: self._halted)  # waits until it is back
+                if self._halted:
+                    raise
         return Check(meta["passed"], meta["feedback"], report=meta["report_full"], commands=meta["commands"], files=meta["files"])
 
     async def close(self) -> None:

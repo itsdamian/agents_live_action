@@ -119,7 +119,7 @@ class SessionService:
             return False
         await count(tracker, record, account)
         await self.repo.update(id, cost_usd=account.cost_usd)
-        await save_costs(self.repo, await self.repo.list_agents(id), account)
+        await save_costs(self.repo, record, account)
         if runs is not None and record.run_id is not None:
             await runs.update_totals(
                 record.run_id, cost_usd=account.cost_usd, input_tokens=sum(u.input_tokens for u in account.models.values()),

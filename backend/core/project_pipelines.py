@@ -343,6 +343,9 @@ class ProjectPipelines:
 
         return {line.running["session_id"] for line in self._session_lines if line.running is not None}
 
+    async def costs_nothing_more(self, task: Task) -> bool:
+        return any([await line.costs_nothing_more(task) for line in self._session_lines])
+
     async def stop_task(self, task_id: str) -> bool:
         """End the session that works on the task; ``False`` when none does."""
 
