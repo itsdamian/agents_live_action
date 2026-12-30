@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import datetime
 
 import httpx
 
@@ -12,9 +14,11 @@ import config
 from core.execution.runner_client import Runner
 from core.execution.settings import ExecutionSettings
 from core.session.fake import FakeSession
-from core.session.remote import RemoteSession, Service
+from core.session.orchestrator import count, save_costs
+from core.session.remote import RemoteSession, Service, read_account
 from core.session.space import SessionSpace, SpaceError
-from core.stores import SessionRecord, SessionRepository
+from core.stores import RunRepository, SessionRecord, SessionRepository
+from core.usage_tracker import UsageTracker
 from models.task import Task
 
 logger = logging.getLogger(__name__)
@@ -65,31 +69,59 @@ class SessionService:
                              execution=execution)
 
     async def close_lost(self, project_id: str, taken_up: set[str]) -> None:
-        """After a restart: the sessions of this project that no line goes on with are over."""
+        """After a restart: the sessions of this project that no line goes on with are over. What they cost is
+        counted by :meth:`sweep`."""
 
         for record in await self.repo.list_open(project_id):
-            if record.id not in taken_up:
-                await self.repo.update(record.id, status="failed", error=NOT_TAKEN_UP)
+            if record.id in taken_up:
+                continue
+            for row in await self.repo.list_agents(record.id):
+                if row.status == "working":
+                    await self.repo.save_agent(replace(row, status="stopped", ended_at=datetime.now()))
+            # Approved, and the task was done: only this last note was missing.
+            over = {"status": "done"} if record.status == "writing" else {"status": "failed", "error": NOT_TAKEN_UP}
+            await self.repo.update(record.id, **over)
 
-    async def sweep(self, projects: Callable[[], Awaitable[list[str]]]) -> list[str]:
-        """Remove what the runner and the gateway have of sessions that are over or unknown. They are asked
-        first: a session has its row before it has anything there, so a new one is never taken for a lost one."""
+    async def sweep(self, in_use: Callable[[], Awaitable[set[str]]], tracker: UsageTracker,
+                    runs: RunRepository | None = None) -> list[str]:
+        """Remove what the runner and the gateway have of sessions that are over or unknown, after counting
+        what they cost. They are asked first: a session has its row before it has anything there, so a new one
+        is never taken for a lost one."""
 
         if config.is_force_mock() or not self._remote:
             return []
         there: set[str] = set()
         for service, path in ((self._runner, "/v1/sessions"), (self._gateway, "/sessions")):
             there |= set((await service.ask("GET", path, patience=10)).json())
-        known = {r.id for p in await projects() for r in await self.repo.list_open(p)} if there else set()
-        lost = sorted(there - known)
+        lost = sorted(there - await in_use()) if there else []
         for id in lost:
-            # The token first, as in RemoteSession.close.
-            for service, path in ((self._gateway, f"/sessions/{id}/token"), (self._runner, f"/v1/sessions/{id}"),
-                                  (self._gateway, f"/sessions/{id}")):
-                try:
-                    await service.ask("DELETE", path, ok=(404,), patience=10, timeout=60)
-                except SpaceError as e:
-                    logger.warning("session %s: not everything was removed: %s", id, e)
+            try:
+                # The token first, as in RemoteSession.close.
+                await self._gateway.ask("DELETE", f"/sessions/{id}/token", ok=(404,), patience=10)
+                await self._runner.ask("DELETE", f"/v1/sessions/{id}", ok=(404,), patience=10, timeout=60)
+                if await self._settle(id, tracker, runs):
+                    await self._gateway.ask("DELETE", f"/sessions/{id}", ok=(404,), patience=10)
+            except SpaceError as e:
+                logger.warning("session %s: not everything was removed: %s", id, e)
         if lost:
             logger.warning("Removed what was left of %d session(s): %s", len(lost), ", ".join(lost))
         return lost
+
+    async def _settle(self, id: str, tracker: UsageTracker, runs: RunRepository | None) -> bool:
+        """Count what a lost session cost. ``False``: a request has not ended, so ask again next time."""
+
+        record = await self.repo.get(id)
+        reply = await self._gateway.ask("GET", f"/sessions/{id}", ok=(404,), patience=10)
+        if record is None or reply.status_code == 404:
+            return True
+        account = read_account(reply.json())
+        if account.active:
+            return False
+        await count(tracker, record, account)
+        await self.repo.update(id, cost_usd=account.cost_usd)
+        await save_costs(self.repo, await self.repo.list_agents(id), account)
+        if runs is not None and record.run_id is not None:
+            await runs.update_totals(
+                record.run_id, cost_usd=account.cost_usd, input_tokens=sum(u.input_tokens for u in account.models.values()),
+                output_tokens=sum(u.output_tokens for u in account.models.values()))
+        return True

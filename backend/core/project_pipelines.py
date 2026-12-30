@@ -337,6 +337,12 @@ class ProjectPipelines:
     def sessions_taken_up(self) -> set[str]:
         return set().union(*(line.taken_up for line in self._session_lines))
 
+    @property
+    def sessions_at_work(self) -> set[str]:
+        """Also those that have just ended and are being removed."""
+
+        return {line.running["session_id"] for line in self._session_lines if line.running is not None}
+
     async def stop_task(self, task_id: str) -> bool:
         """End the session that works on the task; ``False`` when none does."""
 

@@ -36,6 +36,10 @@ def _error(field: str, message: str) -> dict:
     return {"field": field, "message": message}
 
 
+def _storable(text: str) -> bool:
+    return not any(c == "\x00" or "\ud800" <= c <= "\udfff" for c in text)  # PostgreSQL takes neither
+
+
 def validate_mode(mode) -> list[dict]:
     return [] if mode in MODES else [_error("mode", f"mode 只能是 {'、'.join(MODES)}")]
 
@@ -60,7 +64,7 @@ def validate_session(value, *, field: str = "session") -> list[dict]:
         errors.append(_error(f"{field}.delegation", f"delegation 只能是 {'、'.join(DELEGATIONS)}"))
     if "instructions" in value:
         text = value["instructions"]
-        if not isinstance(text, str) or len(text) > INSTRUCTIONS_MAX or "\x00" in text:
+        if not isinstance(text, str) or len(text) > INSTRUCTIONS_MAX or not _storable(text):
             errors.append(_error(f"{field}.instructions", f"額外指示必須是文字，最多 {INSTRUCTIONS_MAX} 個字"))
     for name, (label, low, high, whole) in LIMITS.items():
         if name not in value:

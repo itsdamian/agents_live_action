@@ -4,6 +4,7 @@ Task 17). In-memory repositories and Mock sessions; the runner and the gateway a
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import datetime
 
@@ -17,8 +18,9 @@ from core.execution.runner_client import FakeRunner
 from core.runtime import FactoryRuntime
 from core.session.fake import FakeSession
 from core.session.service import NOT_TAKEN_UP, SessionService
-from core.stores import AgentRecord, SessionRecord
-from core.stores.memory import InMemorySessionRepository
+from core.stores import AgentRecord, SessionAgentRecord, SessionRecord
+from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
+from core.usage_tracker import UsageTracker
 from main import create_app
 from tests.test_execution_api import (  # noqa: F401  (the env fixture comes with the module)
     PROJECT,
@@ -85,7 +87,7 @@ def _until(true):
 
 
 def _post(client, path, body=None):
-    return client.post(_url(path), json=body or {})
+    return client.post(_url(path), content=json.dumps(body or {}), headers={"content-type": "application/json"})
 
 
 def test_a_session_line_beside_a_line_of_seats(world, tmp_path):
@@ -141,6 +143,7 @@ def test_stop(world, tmp_path):
 
 @pytest.mark.parametrize("body, field", [
     ({"mode": "other"}, "mode"), ({"session": {"budget_usd": 99}}, "session.budget_usd"), ({"seats": ["pm"]}, "seats"),
+    ({"session": {"instructions": "\ud800"}}, "session.instructions"),
     ({"mode": "seats", "session": {}, "seats": ["pm", "swe"]}, "session"), ({"mode": "seats"}, "seats"),
 ])
 def test_what_is_refused(world, tmp_path, body, field):
@@ -257,6 +260,30 @@ def test_the_yaml_file_carries_session_lines(world, tmp_path):
         assert _lines(client)["ai"]["session"]["max_total"] == 5
 
 
+@pytest.mark.parametrize("change", ["mode", "remove"])
+def test_an_import_while_a_task_is_about_to_begin(world, tmp_path, change):
+    with TestClient(world.app(tmp_path)) as client:
+        _post(client, "/pipelines", AI)
+        runtime, replace_all = client.app.state.runtime, world.lineups.replace_all
+        file = yaml.safe_load(client.get(_url("/agents/export")).text)
+        ai = file["pipelines"].pop()
+        if change == "mode":
+            file["pipelines"].append({"id": "ai", "name": ai["name"], "default": False, "seats": ["pm", "swe"]})
+
+        async def slow(*args, **kwargs):
+            task = await world.tasks.create(PROJECT, "[solo]", pipeline_id="ai")
+            runtime.orchestrators[PROJECT].enqueue(task)
+            slow.id = task.id
+            await asyncio.sleep(0.2)  # time enough to begin
+            await replace_all(*args, **kwargs)
+
+        world.lineups.replace_all = slow
+        r = client.post(_url("/agents/import"), content=yaml.safe_dump(file).encode(), headers={"content-type": "application/yaml"})
+        assert r.status_code == 200, r.text
+        assert "mode" not in _lines(client).get("ai", {})
+        wait_status(client, slow.id, "done")
+
+
 def test_without_the_services_there_is_a_reason(world, tmp_path, monkeypatch):
     with TestClient(world.app(tmp_path)) as client:
         assert client.get("/api/health").json()["sessions"] == {"mode": "fake", "ok": True, "reason": None}
@@ -277,7 +304,7 @@ def remote(tmp_path, monkeypatch):
                         "GATEWAY_URL": "http://gateway", "RUNNER_TOKEN_FILE": str(secret),
                         "GATEWAY_SECRET_FILE": str(secret)}.items():
         monkeypatch.setenv(name, value)
-    there = {"runner": ["old", "live"], "gateway": ["live", "older"], "has_key": True, "asked": []}
+    there = {"runner": ["old", "live"], "gateway": ["live", "older"], "has_key": True, "asked": [], "active": 0}
 
     def answer(request):
         if request.method == "DELETE":
@@ -285,6 +312,11 @@ def remote(tmp_path, monkeypatch):
             return httpx.Response(204)
         if request.url.path == "/health":
             return httpx.Response(200, json={"has_key": there["has_key"]})
+        if request.url.path != "/sessions" and request.url.host == "gateway":
+            use = {"input": 100, "output": 10, "cost": 0.3}
+            return httpx.Response(200, json={
+                "spent_usd": 0.3, "active": there["active"], "by_model": {"claude-sonnet-5-6": use},
+                "agents": {"a": {**use, "cache_read": 0, "cache_write_5m": 0, "cache_write_1h": 0}}})
         return httpx.Response(200, json=there[request.url.host])
 
     there["service"] = SessionService(InMemorySessionRepository(), transport=httpx.MockTransport(answer))
@@ -298,24 +330,48 @@ def _record(id, **more):
 def test_what_no_session_needs_any_more_is_removed(remote):
     service = remote["service"]
 
-    async def projects():
-        return ["p"]
+    async def in_use():
+        return {"live"}
 
     async def go():
-        await service.repo.create(_record("live"))
-        return await service.sweep(projects)
+        return await service.sweep(in_use, UsageTracker())
 
     assert asyncio.run(go()) == ["old", "older"]
     assert remote["asked"][:3] == ["gateway /sessions/old/token", "runner /v1/sessions/old", "gateway /sessions/old"]
     assert not any("live" in asked for asked in remote["asked"])
 
 
+def test_what_a_lost_session_cost_is_counted_before_its_account_goes(remote):
+    service, tracker, runs = remote["service"], UsageTracker(), InMemoryRunRepository()
+
+    async def in_use():
+        return {"live"}
+
+    async def go():
+        run = await runs.open_run("p", "task-older", started_at=datetime.now())
+        await service.repo.create(_record("older", run_id=run.id))
+        await service.repo.save_agent(SessionAgentRecord("older", "a", "寫後端", "working", datetime.now()))
+        await service.close_lost("p", set())
+        remote["active"] = 1  # a request has not ended
+        await service.sweep(in_use, tracker, runs)
+        assert "gateway /sessions/older" not in remote["asked"] and tracker.project_cost("p") == 0
+        remote["active"] = 0
+        for _ in range(2):  # and never twice
+            await service.sweep(in_use, tracker, runs)
+        return await service.repo.get("older"), await service.repo.list_agents("older"), await runs.list_runs("p", "task-older")
+
+    record, (agent,), (run,) = asyncio.run(go())
+    assert remote["asked"].count("gateway /sessions/older") == 2
+    assert tracker.project_cost("p") == record.cost_usd == run.cost_usd == agent.cost_usd == 0.3
+    assert (record.status, agent.status, agent.ended_at is not None) == ("failed", "stopped", True)
+
+
 def test_a_database_that_does_not_answer_removes_nothing(remote):
-    async def projects():
+    async def in_use():
         raise OSError("no database")
 
     with pytest.raises(OSError):
-        asyncio.run(remote["service"].sweep(projects))
+        asyncio.run(remote["service"].sweep(in_use, UsageTracker()))
     assert remote["asked"] == []
 
 

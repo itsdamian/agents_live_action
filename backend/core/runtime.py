@@ -543,15 +543,18 @@ class FactoryRuntime:
     async def _watch_sessions(self, service: SessionService) -> None:
         """What is left of old sessions goes at once and then every ``SWEEP_EVERY_S``; the state every 10 s."""
 
-        async def projects() -> list[str]:
-            return list(self.orchestrators)
+        async def in_use() -> set[str]:
+            found: set[str] = set()
+            for project_id, lines in list(self.orchestrators.items()):
+                found |= lines.sessions_at_work | {r.id for r in await service.repo.list_open(project_id)}
+            return found
 
         n = 0
         while True:
             try:
                 await service.probe()
                 if n % (SWEEP_EVERY_S // 10) == 0:
-                    await service.sweep(projects)
+                    await service.sweep(in_use, self.usage_tracker, self.run_repo)
             except Exception as e:  # noqa: BLE001 - tried again
                 logger.warning("Looking after the sessions failed: %s", e)
             n += 1
@@ -1813,7 +1816,8 @@ class FactoryRuntime:
         through ``request_lineup`` (deferred while a task runs)."""
 
         orchestrator = await self._writable(project_id)
-        async with self._lock_for(project_id):
+        # No task begins meanwhile: a line found idle here must still be so once the tables are replaced.
+        async with self._lock_for(project_id), orchestrator.holding_queue():
             try:
                 plan = parse_import(text, self._rosters[project_id])
             except LineupImportError as exc:

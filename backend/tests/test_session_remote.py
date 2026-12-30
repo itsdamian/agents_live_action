@@ -11,7 +11,7 @@ import httpx
 import pytest
 from tests.pipeline_harness import make_project, make_task
 
-from core.execution.runner_client import ExecResult, FakeRunner
+from core.execution.runner_client import ExecResult, FakeRunner, RunnerUnavailable
 from core.execution.settings import ExecutionSettings
 from core.execution.workspace import WorkspaceError
 from core.session import export, remote
@@ -209,6 +209,37 @@ def test_a_sandbox_that_can_not_run_is_our_error(tmp_path, monkeypatch):
     w.space._sandbox = None
     with pytest.raises(SpaceError, match="系統測試無法執行"):
         asyncio.run(w.space.check(1))
+
+
+def test_a_runner_that_goes_away_during_the_test_is_asked_again(tmp_path, monkeypatch):
+    class Restarts(FakeRunner):
+        times = 1
+
+        def exec(self, *args, **kwargs):
+            if self.times:
+                self.times -= 1
+                raise RunnerUnavailable("gone")
+            return super().exec(*args, **kwargs)
+
+    def world(name):
+        (tmp_path / name).mkdir()
+        return World(tmp_path / name, monkeypatch, sandbox=Restarts(step_delay_ms=0), **{
+            "GET runner/files": httpx.Response(200, content=tar({"src/a": b"a"})), "GET runner/health": {"docker": True}})
+
+    w = world("once")
+    assert asyncio.run(w.space.check(1)).passed is True and w.keys.count("GET runner/files") == 2
+    w = world("always")
+    w.sandbox.times = 99
+    with pytest.raises(SpaceError, match="gone"):
+        asyncio.run(w.space.check(1))
+    assert w.keys.count("GET runner/files") == remote.TEST_TRIES
+
+
+def test_a_stop_does_not_wait_for_a_gateway_that_is_away(tmp_path, monkeypatch):
+    monkeypatch.setattr(remote, "STOP_PATIENCE_S", 0)
+    w = World(tmp_path, monkeypatch, **{"DELETE gateway/token": 503, "POST runner/stop": 204})
+    asyncio.run(w.space.halt())
+    assert w.keys[-1] == "POST runner/stop"
 
 
 def test_closing_revokes_the_token_first_and_goes_on_after_a_failure(tmp_path, monkeypatch):

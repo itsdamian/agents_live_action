@@ -221,6 +221,21 @@ def test_stop_ends_the_work_and_leaves_the_files(world):
     assert world.client.post(f"/v1/sessions/{id}/stop").status_code == 204  # again: fine
 
 
+def test_a_gateway_that_was_down_when_a_session_ended_starts_again(world):
+    id = world.session()
+    world.turn(id, 1, script(bash("sleep 60")))
+    world.gateway.stop(timeout=1)
+    try:
+        assert world.client.delete(f"/v1/sessions/{id}").status_code == 204
+        assert not world.docker.networks.list(filters={"label": f"ala.session={id}"})
+    finally:
+        world.gateway.start()  # fails when it is still connected to a network that is gone
+    world.gateway.reload()
+    assert world.gateway.status == "running"
+    id = world.session()
+    assert world.go(id, 1, script({"text": "hello"}))[-1]["is_error"] is False
+
+
 def test_the_time_limit_is_kept_by_the_runner(world):
     id = world.session()
     world.turn(id, 1, script({"text": "x", "delay_s": 60}), timeout_s=2)

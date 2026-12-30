@@ -317,6 +317,11 @@ class SessionManager:
                 network.reload()
                 for container in network.containers:
                     network.disconnect(container, force=True)
+                # A stopped gateway is not in that list, and it could never start again without a network it
+                # is still connected to.
+                for gateway in self.client.containers.list(all=True, filters={"label": f"{LABEL_GATEWAY}={self.space}"}):
+                    if network.name in gateway.attrs["NetworkSettings"]["Networks"]:
+                        network.disconnect(gateway, force=True)
                 network.remove()
             except docker.errors.NotFound:
                 pass

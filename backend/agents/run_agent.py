@@ -72,6 +72,7 @@ class RunAgent:
             notes=list(manifest.notes),
         )
         error: str | None = None
+        away = False  # the runner: trying again may help
         try:
             # Not an author mistake, so no rework: the station is switched off (settings or RUNNER_MODE).
             if not self.settings.enabled:
@@ -87,7 +88,7 @@ class RunAgent:
                 self._wait_for_runner(context.get("wait_for_runner_s") or 0, on_progress)
                 self._execute(task, manifest, project_path, outcome, on_progress, files)
         except (RunnerError, WorkspaceError) as exc:
-            error = str(exc)
+            error, away = str(exc), self.runner is not None and isinstance(exc, RunnerUnavailable)
         except Exception as exc:  # noqa: BLE001 - never crash the pipeline
             logger.exception("Run station %s failed on task %s", self.name, task.id)
             error = f"{type(exc).__name__}: {exc}"
@@ -102,6 +103,7 @@ class RunAgent:
             "report_full": full_report(outcome),
             "report_qa": qa_report(outcome),
             "feedback": rework_feedback(outcome) if not outcome.passed else "",
+            **({"runner_away": True} if away else {}),
         }
         return AgentResult(
             agent_name=self.name,

@@ -33,7 +33,13 @@ logger = logging.getLogger(__name__)
 PATIENCE_S = 120  # how long a service may be away
 QUEUE_S = 900  # how long a turn waits for a free place, like the execution station
 RETRY_S = 2.0
+TEST_TRIES = 3  # when the runner goes away during the system's test
+STOP_PATIENCE_S = 5
 CLI_SHARE = 0.9  # the CLI is told less than the gateway allows, so the lead can still end properly
+
+
+class _Away(SpaceError):
+    """The runner broke off; asking again may help."""
 
 
 class Service:
@@ -75,6 +81,14 @@ def _detail(reply: httpx.Response) -> str:
         return str(reply.json()["detail"])[:200]
     except (ValueError, KeyError, TypeError):
         return reply.text[:200]
+
+
+def read_account(given: dict) -> Account:
+    return Account(
+        given["spent_usd"], given["active"],
+        {k: Use(v["input"], v["output"], v["cost"]) for k, v in given["by_model"].items()},
+        {k: Use(v["input"] + v["cache_read"] + v["cache_write_5m"] + v["cache_write_1h"], v["output"], v["cost"])
+         for k, v in given["agents"].items()})
 
 
 class RemoteSession:
@@ -130,7 +144,10 @@ class RemoteSession:
 
     async def halt(self) -> None:
         self._halted = True
-        await self._gateway.ask("DELETE", f"{self._account}/token", ok=(404,))
+        try:
+            await self._gateway.ask("DELETE", f"{self._account}/token", ok=(404,), patience=STOP_PATIENCE_S)
+        except SpaceError as e:  # without the gateway nothing can be spent, and soon nobody has the token
+            logger.warning("session %s: its token is not revoked yet: %s", self._record.id, e)
         await self._runner.ask("POST", f"{self._path}/stop", ok=(404,), timeout=60)
 
     async def _status(self, n: int) -> dict | None:
@@ -166,12 +183,7 @@ class RemoteSession:
         return TurnEnd(status["exit_code"], status["timed_out"], status["out_of_memory"], status["stderr"])
 
     async def account(self) -> Account:
-        given = (await self._gateway.ask("GET", self._account)).json()
-        return Account(
-            given["spent_usd"], given["active"],
-            {k: Use(v["input"], v["output"], v["cost"]) for k, v in given["by_model"].items()},
-            {k: Use(v["input"] + v["cache_read"] + v["cache_write_5m"] + v["cache_write_1h"], v["output"], v["cost"])
-             for k, v in given["agents"].items()})
+        return read_account((await self._gateway.ask("GET", self._account)).json())
 
     async def _files(self) -> dict[str, bytes]:
         """The project as the session left it, with the platform's own files as they were."""
@@ -185,7 +197,7 @@ class RemoteSession:
                     async for chunk in reply.aiter_bytes():
                         await asyncio.to_thread(kept.write, chunk)
             except httpx.TransportError as e:
-                raise SpaceError("讀取 session 的檔案時中斷；檔案可能太大") from e
+                raise _Away("讀取 session 的檔案時中斷；檔案可能太大") from e
             kept.seek(0)
             try:
                 export = await asyncio.to_thread(read_export, kept, self._execution.exclude)
@@ -194,14 +206,24 @@ class RemoteSession:
                 raise SpaceError(str(e)) from e
         return export.files | {p: data for p, data in before.items() if p.casefold() in SYSTEM_FILES}
 
-    async def check(self, n: int) -> Check:
-        if not self.commands:
-            return Check(None)
+    async def _test(self) -> dict:
         agent = RunAgent("session_tests", self._execution, self._sandbox)
         result = await asyncio.to_thread(agent.run, self._task, {"files": await self._files()}, self._project)
         if not result.success:
-            raise SpaceError(f"系統測試無法執行：{result.error}")
-        meta = result.meta
+            raise (_Away if result.meta.get("runner_away") else SpaceError)(f"系統測試無法執行：{result.error}")
+        return result.meta
+
+    async def check(self, n: int) -> Check:
+        if not self.commands:
+            return Check(None)
+        for left in reversed(range(TEST_TRIES)):
+            try:
+                meta = await self._test()
+                break
+            except _Away:
+                if not left or self._halted:
+                    raise
+                await self._runner.ask("GET", "/health")  # waits until it is back
         return Check(meta["passed"], meta["feedback"], report=meta["report_full"], commands=meta["commands"], files=meta["files"])
 
     async def close(self) -> None:

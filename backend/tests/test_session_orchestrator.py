@@ -15,6 +15,7 @@ from core.stores import SessionRecord
 from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
 from core.task_history import HistoryRecorder, TrackerUsage
 from core.usage_tracker import UsageTracker
+from models.task import Status
 
 
 class Line:
@@ -512,6 +513,141 @@ def test_a_task_at_its_gate_waits_there_again(tmp_path, decide, last):
 
     new, record = asyncio.run(go())
     assert (record.turn, record.status) == ((1, "done") if decide == "approve" else (2, "awaiting_approval"))
+
+
+def test_an_approval_is_not_asked_for_twice(tmp_path):
+    """The backend dies between the approval and the end of the task."""
+
+    old = Line(tmp_path, "[solo]")
+
+    async def go():
+        closing = asyncio.Event()
+
+        async def close():
+            closing.set()
+            await asyncio.Event().wait()
+
+        old.orch.enqueue(old.task)
+        old.orch.start()
+        await old.gate()
+        old.spaces[0].close = close
+        old.orch.approve("task-001")
+        await closing.wait()
+        assert (await old.record()).status == "writing" and not await old.orch.stop_task("task-001")
+        await old.orch.stop()
+        results = []
+        for status in ("in_progress", "awaiting_approval"):  # the task's own row may be a step behind
+            new = reborn(tmp_path / status, old)
+            await new.sessions.update((await old.record()).id, status="writing")
+            new.task.status = Status(status)
+            taken = await (new.orch.restore_gate if status == "awaiting_approval" else new.orch.restore_interrupted)(new.task)
+            assert taken and not new.orch.is_awaiting_approval("task-001")
+            new.orch.start()
+            await until(lambda: new.names and new.names[-1] == "task:completed")
+            async with asyncio.timeout(5):
+                while (await new.record()).status != "done":
+                    await asyncio.sleep(0.005)
+            await new.orch.stop()
+            results.append(new.names)
+        return results
+
+    for status in ("in_progress", "awaiting_approval"):
+        (tmp_path / status).mkdir()
+    assert asyncio.run(go()) == [["task:completed"], ["task:approved", "task:completed"]]
+
+
+def test_the_subagents_of_a_lost_container_are_not_at_work_any_more(tmp_path):
+    old = Line(tmp_path, "[team]", pace=0.03)
+
+    async def go():
+        await killed(old, lambda: any(e == "session:agent" for e, _ in old.live))
+        new = reborn(tmp_path, old)  # nothing is left at the runner
+        await new.orch.restore_interrupted(new.task)
+        new.orch.start()
+        await new.gate()
+        now, rows = new.orch.now(), await new.sessions.list_agents((await new.record()).id)
+        await new.orch.stop()
+        return now, rows
+
+    now, rows = asyncio.run(go())
+    assert now["agents"] == [] and all(r.status != "working" and r.ended_at for r in rows)
+
+
+def test_what_a_session_cost_is_counted_when_the_turn_could_not_be_followed(tmp_path):
+    line, price = Line(tmp_path, "[solo]"), []
+
+    def space(task, record):
+        made = Paid(task, record)
+        output = made.output
+
+        async def breaks(n, offset):
+            async for chunk in output(n, offset):
+                yield chunk
+            price.append((await made.account()).cost_usd)
+            raise SpaceError("runner 無法使用")
+
+        made.output = breaks
+        return made
+
+    line.orch._space = space
+    line.run()
+    assert price[0] > 0 and line.tracker.project_cost("demo") == pytest.approx(price[0])
+    assert line.session.status == "failed" and line.session.cost_usd == pytest.approx(price[0])
+
+
+def test_an_account_that_can_not_be_read_stays_for_the_sweep(tmp_path):
+    line, closed = Line(tmp_path, "[solo]"), []
+
+    def space(task, record):
+        made = FakeSession(task, record, pace=0)
+
+        async def away():
+            raise SpaceError("gateway 無法使用")
+
+        async def close():
+            closed.append(1)
+
+        made.account, made.close = away, close
+        return made
+
+    line.orch._space = space
+    line.run()
+    assert line.session.status == "failed" and not closed
+
+
+def test_a_stop_just_before_the_question_is_refused(tmp_path):
+    line = Line(tmp_path, "[solo]")
+    set_status, asked = line.orch._set_task_status, []
+
+    async def slow(task, status):
+        if status is Status.AWAITING_APPROVAL:
+            asked.append(await line.orch.stop_task(task.id))
+        await set_status(task, status)
+
+    line.orch._set_task_status = slow
+    line.run(("approve",))
+    assert asked == [False] and line.names[-1] == "task:completed"
+
+
+def test_waiting_for_a_place_is_no_working_time(tmp_path):
+    line = Line(tmp_path, "[fix]")
+    line.orch.settings["timeout_min"] = 1.3 / 60
+    space = line.orch._space
+
+    def busy(task, record):
+        made = space(task, record)
+        start = made.start
+
+        async def queued(n, spec):
+            await asyncio.sleep(0.5 if n == 1 else 0)
+            await start(n, spec)
+
+        made.start = queued
+        return made
+
+    line.orch._space = busy
+    line.run(("approve",))
+    assert line.session.status == "done" and line.session.turn == 2
 
 
 def test_nothing_is_taken_up_without_an_open_session(tmp_path):
