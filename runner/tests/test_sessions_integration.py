@@ -324,12 +324,22 @@ def test_a_replaced_gateway_is_connected_again(world):
     assert world.files(id)["src/ok.txt"] == "ok\n"
 
 
+def test_a_session_outlives_its_containers(world):
+    """``docker container prune`` between two turns must not end the task."""
+
+    id = world.session()
+    world.go(id, 1, script(bash("echo one > one.txt")))
+    assert world.turn(id, 1, script({"text": "x"})).status_code == 409  # over
+    world.docker.containers.get(f"ala-session-{id}-1").remove()
+    events = world.go(id, 2, script(bash("cat one.txt > two.txt")), resume=True)
+    assert events[-1]["is_error"] is False and world.files(id)["src/two.txt"] == "one\n"
+
+
 def test_what_the_api_refuses(world):
     id = world.session()
     say = script({"text": "x", "delay_s": 5})
     assert world.client.put(f"/v1/sessions/{id}", files={"files": ("p.tar", make_tar({}))}).status_code == 409
     assert world.client.put("/v1/sessions/UP..", files={"files": ("p.tar", make_tar({}))}).status_code == 422
-    assert world.turn(id, 2, say).status_code == 409  # not the next one
     assert world.turn("nobody", 1, say).status_code == 404
     assert world.turn(id, 1, say, image="evil:1").status_code == 403
     assert world.turn(id, 1, say, model="--dangerous").status_code == 422

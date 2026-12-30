@@ -233,8 +233,8 @@ class SessionManager:
             mine = self._containers(id)
             if any(self._runs(c) for c in mine):
                 raise Conflict("a turn of this session is running")
-            if n != max((int(c.attrs["Labels"][LABEL_TURN]) for c in mine), default=0) + 1:
-                raise Conflict(f"turn {n} is not the next one")
+            if n <= max((int(c.attrs["Labels"][LABEL_TURN]) for c in mine), default=0):
+                raise Conflict(f"turn {n} is over")
             self._ensure(turn.image)
             with self._starting:
                 self._start(id, n, turn, env)

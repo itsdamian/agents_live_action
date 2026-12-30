@@ -20,7 +20,7 @@ from core.session import prompts
 from core.session.events import OutputReader, SessionEvent
 from core.session.secrets import hide
 from core.session.space import Account, Check, SessionSpace, SpaceError, SpaceFactory, TurnSpec, Use
-from core.stores import SessionAgentRecord, SessionRecord, SessionRepository
+from core.stores import SESSION_OVER, SessionAgentRecord, SessionRecord, SessionRepository
 from core.usage_tracker import UsageTracker
 from models.lineup import Lineup
 from models.session_line import LEAD_ID, session_lineup, session_settings
@@ -34,6 +34,10 @@ EVENT_SESSION_USAGE = "session:usage"
 TICK_S = 0.2
 USAGE_EVERY = 10  # ticks
 SETTLE_S = 60  # how long to wait for the cost of requests that were cut off
+MAX_RESUMES = 3
+# How a container ends when it is killed from outside: SIGKILL, SIGTERM, or unknown to Docker.
+CUT_OFF = (137, 143, 255)
+REASON_STOPPED = "使用者中止"
 REASON_TESTS = "系統測試沒有通過，已達修正次數上限"
 
 
@@ -68,6 +72,9 @@ class SessionOrchestrator(PipelineOrchestrator):
         self._default_model = default_model
         self._roles = roles
         self._run_id = run_id
+        self._restored: dict[str, SessionRecord] = {}  # by task: sessions from before the restart
+        self._spaces: dict[str, SessionSpace] = {}
+        self._stopped: set[str] = set()
         super().__init__(
             project_id, project_path, None, None, None, engine="legacy",  # no graph is built
             lineup=session_lineup(pipeline_id, self.settings),
@@ -85,25 +92,35 @@ class SessionOrchestrator(PipelineOrchestrator):
 
     # -- one task ---------------------------------------------------------------------------------
     async def _run_engine(self, task: Task, pid: str) -> Task:
-        await self._start_task(task)
-        settings = {**self.settings, "model": self.settings["model"] or self._default_model}
-        record = SessionRecord(
-            id=uuid.uuid4().hex, project_id=self.project_id, task_id=task.id, pipeline_id=pid, status="working",
-            budget_usd=settings["budget_usd"], settings=settings,
-            run_id=await self._run_id(task.id) if self._run_id else None, created_at=datetime.now())
-        await self._sessions.create(record)
+        record = self._restored.pop(task.id, None)
+        if record is None:
+            await self._start_task(task)
+            settings = {**self.settings, "model": self.settings["model"] or self._default_model}
+            record = SessionRecord(
+                id=uuid.uuid4().hex, project_id=self.project_id, task_id=task.id, pipeline_id=pid, status="working",
+                budget_usd=settings["budget_usd"], settings=settings, prompt=prompts.task_prompt(task),
+                run_id=await self._run_id(task.id) if self._run_id else None, created_at=datetime.now())
+            await self._sessions.create(record)
         space = self._space(task, record)
+        self._spaces[task.id] = space
         try:
-            await space.open()
+            if record.turn == 0:
+                await space.open()
             failed = await self._work(task, record, space)
         except SpaceError as e:
             failed = str(e)
         except Exception:
             await self._over(record, space, "failed", "系統內部錯誤")
             raise  # the worker fails the task
-        # Cancelled (the backend stops): neither; the session is found again after the restart.
+        finally:
+            # Cancelled (the backend stops): the session is found again after the restart.
+            self._spaces.pop(task.id, None)
+            stopped = task.id in self._stopped
+            self._stopped.discard(task.id)
+        if stopped:
+            failed = REASON_STOPPED
         if failed is not None:
-            await self._over(record, space, "failed", failed)
+            await self._over(record, space, "stopped" if stopped else "failed", failed)
             return await self._fail_task(task, failed)
         await self._over(record, space, "done")
         return await self._complete_task(task, [])
@@ -115,41 +132,102 @@ class SessionOrchestrator(PipelineOrchestrator):
             logger.exception("Could not remove the space of session %s", record.id)
         await self._sessions.update(record.id, status=status, error=error)
 
-    async def _work(self, task: Task, record: SessionRecord, space: SessionSpace) -> str | None:
-        """Turns until the user approves (``None``) or it can not go on (the reason)."""
+    async def stop_task(self, task_id: str) -> bool:
+        """End the session of a task that is being worked on; the task then fails as stopped. From the moment
+        this returns nothing new can cost money. ``False``: no such work (also while the user is asked)."""
 
-        prompt, n, asked = prompts.task_prompt(task), 0, 0
+        space = self._spaces.get(task_id)
+        if space is None or task_id in self._awaiting:
+            return False
+        self._stopped.add(task_id)
+        await space.halt()
+        return True
+
+    async def _work(self, task: Task, record: SessionRecord, space: SessionSpace) -> str | None:
+        """Turns until the user approves (``None``) or it can not go on (the reason). A record from before a
+        restart is taken up at the step it names."""
+
+        prompt, n, asked = record.prompt, record.turn, 0
+        step = record.status if n else "next"
         left = limit = record.settings["timeout_min"] * 60  # working time until the user is asked
         clock = asyncio.get_running_loop().time
-        while True:
-            n += 1
-            if left < 1:
-                return self._too_long(record)
-            began = clock()
-            await self._sessions.update(record.id, status="working", turn=n, output_offset=0)
-            if problem := await self._turn(task, record, space, n, prompt, max(1, int(left))):
-                return problem
-            await self._sessions.update(record.id, status="testing")
-            left -= clock() - began
-            check = await space.check(n)
-            await self._report(task, check, n - asked)
-            await self._sessions.update(record.id, tests_passed=check.passed)
-            if check.passed is False:
-                task.rework_count += 1
-                if self._task_repo is not None:
-                    await self._task_repo.set_rework_count(self.project_id, task.id, task.rework_count)
-                if task.rework_count > task.max_reworks:
-                    return REASON_TESTS
-                await self._again(task)
-                prompt = prompts.tests_failed_prompt(check.feedback)
-                continue
-            await self._sessions.update(record.id, status="awaiting_approval")
-            decision, note = await self._await_approval(task, LEAD_ID)
-            if decision == "approve":
-                return None
-            left, asked = limit, n
-            await self._again(task)  # the user's wish: not counted against ``max_reworks``
-            prompt = prompts.rework_prompt(note)
+        while task.id not in self._stopped:
+            if step in ("next", "working"):
+                if left < 1:
+                    return self._too_long(record)
+                began, before = clock(), None
+                if step == "next":
+                    n += 1
+                    await self._sessions.update(record.id, status="working", turn=n, output_offset=0, prompt=prompt)
+                else:
+                    before = record
+                problem, cut = await self._turn(task, record, space, n, prompt, max(1, int(left)), before)
+                left -= clock() - began
+                if cut:  # the container ended with the machine or Docker, not by itself
+                    if record.resumes >= MAX_RESUMES:
+                        return "執行環境多次中斷，不再自動接續"
+                    record = replace(record, resumes=record.resumes + 1)
+                    await self._sessions.update(record.id, resumes=record.resumes)
+                    prompt, step = prompts.resume_prompt(), "next"
+                    continue
+                if problem:
+                    return problem
+                await self._sessions.update(record.id, status="testing")
+                step = "testing"
+            elif step == "testing":
+                check = await space.check(n)
+                await self._report(task, check, n - asked)
+                await self._sessions.update(record.id, tests_passed=check.passed)
+                step = "awaiting_approval"
+                if check.passed is False:
+                    task.rework_count += 1
+                    if self._task_repo is not None:
+                        await self._task_repo.set_rework_count(self.project_id, task.id, task.rework_count)
+                    if task.rework_count > task.max_reworks:
+                        return REASON_TESTS
+                    await self._again(task)
+                    prompt, step = prompts.tests_failed_prompt(check.feedback), "next"
+            else:
+                await self._sessions.update(record.id, status="awaiting_approval")
+                if task.id in self._gate_events:  # back at its gate after a restart: announced long ago
+                    decision, note = await self._gate_wait(task)
+                    await self._gate_exit(task, LEAD_ID, decision, note)
+                else:
+                    decision, note = await self._await_approval(task, LEAD_ID)
+                if decision == "approve":
+                    return None
+                left, asked = limit, n
+                await self._again(task)  # the user's wish: not counted against ``max_reworks``
+                prompt, step = prompts.rework_prompt(note), "next"
+        return REASON_STOPPED
+
+    # -- after a restart of the backend -----------------------------------------------------------
+    async def _found(self, task: Task) -> SessionRecord | None:
+        record = await self._sessions.latest(self.project_id, task.id)
+        if record is None or record.status in SESSION_OVER or record.pipeline_id != self.default_pipeline_id:
+            return None
+        return record
+
+    async def restore_gate(self, task: Task) -> bool:
+        record = await self._found(task)
+        if record is None or record.status != "awaiting_approval":
+            return False
+        self._take_up(task, record)
+        self._gate_register(task, LEAD_ID)
+        return True
+
+    async def restore_interrupted(self, task: Task, since: datetime | None = None) -> tuple[str, bool] | None:
+        record = await self._found(task)
+        if record is None:
+            return None
+        self._resuming.add(task.id)
+        self._take_up(task, record)
+        return LEAD_ID, False
+
+    def _take_up(self, task: Task, record: SessionRecord) -> None:
+        self._restored[task.id] = record
+        self._task_lines[task.id] = self.default_pipeline_id
+        self._resume_first.append(task)
 
     @staticmethod
     def _too_long(record: SessionRecord) -> str:
@@ -170,14 +248,25 @@ class SessionOrchestrator(PipelineOrchestrator):
 
     # -- one turn ---------------------------------------------------------------------------------
     async def _turn(self, task: Task, record: SessionRecord, space: SessionSpace, n: int, prompt: str,
-                    timeout_s: int) -> str | None:
+                    timeout_s: int, before: SessionRecord | None = None) -> tuple[str | None, bool]:
+        """Run turn ``n``, or go on with it (``before``: as it was stored when the backend stopped). Returns
+        the reason it failed, and whether it was only cut off."""
+
+        there = before is not None and await space.has(n)
+        if before is not None and not there and before.output_offset > 0:
+            return None, True  # it had begun, and its container is gone
         self._set_station(LEAD_ID, "working", task)
-        await self._emit(EVENT_STATION_UPDATE, {"station": LEAD_ID, "status": "working", "task": self._task_summary(task)})
+        if before is None:
+            await self._emit(EVENT_STATION_UPDATE, {
+                "station": LEAD_ID, "status": "working", "task": self._task_summary(task)})
         started = asyncio.get_running_loop().time()
         watch = _Watch(self, task, record, space)
         await watch.usage()  # before anything is spent: the project may have less left than the task may cost
-        await space.start(n, TurnSpec(
-            prompt, await self._system(record, space), timeout_s, await self._roles() if self._roles else {}))
+        if there:
+            await watch.go_on(before.output_offset)
+        else:
+            await space.start(n, TurnSpec(
+                prompt, await self._system(record, space), timeout_s, await self._roles() if self._roles else {}))
         ticker = asyncio.create_task(watch.tick())
         try:
             async for chunk in space.output(n, 0):
@@ -193,8 +282,14 @@ class SessionOrchestrator(PipelineOrchestrator):
         cost = await watch.finish(end.exit_code == 0 and watch.ok)
         await self._persist_deliverable(task, LEAD_ID, "\n\n".join(watch.said) or None)
 
+        stopped = task.id in self._stopped
+        if (before is not None and not watch.ok and not stopped and end.exit_code in CUT_OFF
+                and not end.timed_out and not end.out_of_memory):
+            return None, True
         problem = None
-        if end.exit_code != 0 or not watch.ok:
+        if stopped:
+            problem = REASON_STOPPED
+        elif end.exit_code != 0 or not watch.ok:
             if cost >= watch.limit or watch.ended == "error_max_budget_usd":
                 shared = watch.limit < record.budget_usd
                 problem = "專案或每日預算已用完" if shared else f"費用達到上限（${record.budget_usd:g}）"
@@ -211,7 +306,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             "success": problem is None, "error": problem,
             "execution_time": asyncio.get_running_loop().time() - started,
         })
-        return problem
+        return problem, False
 
     async def _system(self, record: SessionRecord, space: SessionSpace) -> str:
         return prompts.system_prompt(record.settings, claude_md=await asyncio.to_thread(_claude_md, self.project_path),
@@ -235,7 +330,7 @@ class _Watch:
         self._reader = OutputReader()
         self._doing: dict[str | None, str] = {}
         self._open: dict[str, SessionAgentRecord] = {}
-        self._stored = 0
+        self._stored = self._known_until = 0
         self._cost = -1.0
         self.limit = record.budget_usd  # less when the project or the day has less left
         self._counted = _counted(line._usage_tracker, record)
@@ -245,7 +340,23 @@ class _Watch:
         self.result = self.ended = ""
         self.ok = False  # until a result says so
 
+    async def go_on(self, offset: int) -> None:
+        """The first ``offset`` bytes were handled before the restart: they are read again to know what was
+        said and who is at work, but nothing is stored or announced twice."""
+
+        self._known_until = self._stored = offset
+        for row in await self._line._sessions.list_agents(self._record.id):
+            if row.status == "working" and row.id != LEAD_ID:
+                self._open[row.id] = row
+
     async def feed(self, chunk: bytes) -> None:
+        old, chunk = chunk[:self._known_until], chunk[self._known_until:]
+        self._known_until -= len(old)
+        for event in self._reader.feed(old):
+            if event.kind == "text" and event.agent is None:
+                self.said.append(event.text)
+            elif event.kind == "result":
+                self.result, self.ok, self.ended = event.text, event.ok, event.name
         for event in self._reader.feed(chunk):
             await self._handle(event)
 
@@ -286,7 +397,7 @@ class _Watch:
                     "passed": None, "rework_target": None})
             elif agent in self._open:
                 await self._send(self._open[agent], action)
-        if self._reader.offset != self._stored:
+        if self._reader.offset > self._stored:
             self._stored = self._reader.offset
             await self._line._sessions.update(self._record.id, output_offset=self._stored)
 

@@ -99,6 +99,12 @@ class FakeSession:
                 yield line
             at += len(line)
 
+    async def has(self, n: int) -> bool:
+        return n in self._turns
+
+    async def halt(self) -> None:
+        self._stopped.set()
+
     async def end_of(self, n: int) -> TurnEnd:
         if self._stopped.is_set():
             return TurnEnd(143)

@@ -34,6 +34,7 @@ def upgrade() -> None:
         sa.Column('turn', sa.Integer(), server_default='0', nullable=False),
         sa.Column('output_offset', sa.BigInteger(), server_default='0', nullable=False),
         sa.Column('resumes', sa.Integer(), server_default='0', nullable=False),
+        sa.Column('prompt', sa.Text(), server_default='', nullable=False),
         sa.Column('budget_usd', sa.Numeric(precision=12, scale=6), nullable=False),
         sa.Column('cost_usd', sa.Numeric(precision=12, scale=6), server_default='0', nullable=False),
         sa.Column('tests_passed', sa.Boolean(), nullable=True),

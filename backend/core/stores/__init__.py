@@ -587,6 +587,7 @@ class SessionRecord:
     turn: int = 0
     output_offset: int = 0
     resumes: int = 0
+    prompt: str = ""
     cost_usd: float = 0.0
     tests_passed: bool | None = None
     settings: dict = field(default_factory=dict)

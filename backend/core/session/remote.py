@@ -49,8 +49,9 @@ class Service:
             raise SpaceError(f"讀不到 {self.name} 的密鑰檔") from e
 
     async def ask(self, method: str, path: str, *, patience: float = PATIENCE_S, ok: tuple[int, ...] = (),
-                  **kwargs) -> httpx.Response:
-        """Asked again while the service is away (no answer, 502-504); ``ok`` names error codes to return."""
+                  unless: Callable[[], bool] = lambda: False, **kwargs) -> httpx.Response:
+        """Asked again while the service is away (no answer, 502-504) and not ``unless``; ``ok`` names error
+        codes to return."""
 
         loop = asyncio.get_running_loop()
         until = loop.time() + patience
@@ -64,7 +65,7 @@ class Service:
                     raise SpaceError(f"{self.name} 拒絕了請求（{what}）")
             except httpx.TransportError as e:
                 what = type(e).__name__
-            if loop.time() >= until:
+            if loop.time() >= until or unless():
                 raise SpaceError(f"{self.name} 無法使用（{what}）")
             await asyncio.sleep(RETRY_S)
 
@@ -84,6 +85,7 @@ class RemoteSession:
         self._path = f"/v1/sessions/{record.id}"
         self._account = f"/sessions/{record.id}"
         self._budget = record.budget_usd
+        self._halted = False
 
     @property
     def commands(self) -> list[list[str]]:
@@ -116,9 +118,20 @@ class RemoteSession:
             "max_concurrent": settings["max_concurrent"], "max_total": settings["max_total"],
         }
         # The image may have to be pulled first, hence the long wait for an answer.
-        reply = await self._runner.ask("POST", f"{self._path}/turns/{n}", json=turn, patience=QUEUE_S, ok=(409,), timeout=600)
+        reply = await self._runner.ask("POST", f"{self._path}/turns/{n}", json=turn, patience=QUEUE_S, ok=(409,), timeout=600,
+                                       unless=lambda: self._halted)
         if reply.status_code == 409 and (await self._status(n)) is None:
             raise SpaceError(f"runner 拒絕了請求（{_detail(reply)}）")
+        if self._halted:  # stopped while it started
+            await self.halt()
+
+    async def has(self, n: int) -> bool:
+        return await self._status(n) is not None
+
+    async def halt(self) -> None:
+        self._halted = True
+        await self._gateway.ask("DELETE", f"{self._account}/token", ok=(404,))
+        await self._runner.ask("POST", f"{self._path}/stop", ok=(404,), timeout=60)
 
     async def _status(self, n: int) -> dict | None:
         reply = await self._runner.ask("GET", f"{self._path}/turns/{n}", ok=(404,), timeout=60)

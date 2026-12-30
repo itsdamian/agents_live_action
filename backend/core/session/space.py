@@ -76,6 +76,12 @@ class SessionSpace(Protocol):
 
     async def start(self, n: int, spec: TurnSpec) -> None: ...
 
+    async def has(self, n: int) -> bool:
+        """Whether the container of turn ``n`` is there, running or not."""
+
+    async def halt(self) -> None:
+        """Nothing may cost money any more, then stop what runs. The files stay."""
+
     def output(self, n: int, offset: int) -> AsyncIterator[bytes]:
         """What turn ``n`` prints from ``offset`` on, until it has ended."""
 

@@ -10,7 +10,7 @@ from tests.pipeline_harness import make_project, make_task
 
 from core.session.fake import FakeSession
 from core.session.orchestrator import SessionOrchestrator, _Watch
-from core.session.space import Account, Check, SpaceError, Use
+from core.session.space import Account, Check, SpaceError, TurnEnd, Use
 from core.stores import SessionRecord
 from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
 from core.task_history import HistoryRecorder, TrackerUsage
@@ -362,3 +362,194 @@ def test_nothing_is_counted_twice_after_a_restart(tmp_path):
 
     asyncio.run(go())
     assert line.tracker.task_usage("demo", "task-001").cost == pytest.approx(1.0)
+
+
+# -- a restart of the backend, and stopping (AC10) ----------------------------------------------------
+async def until(true):
+    async with asyncio.timeout(5):
+        while not true():
+            await asyncio.sleep(0.005)
+
+
+async def killed(line, when):
+    """The backend dies as soon as ``when()``: nothing is cleaned up."""
+
+    line.orch.enqueue(line.task)
+    line.orch.start()
+    await until(when)
+    await line.orch.stop()
+
+
+def reborn(tmp_path, old, *, space=None):
+    """The same task in a new process. ``space``: what is still there at the runner."""
+
+    (tmp_path / "again").mkdir()
+    new = Line(tmp_path / "again", old.task.title, pace=0.01, tracker=old.tracker)
+    new.sessions, new.runs, new.orch._sessions = old.sessions, old.runs, old.sessions
+    new.task.status, new.task.rework_count = old.task.status, old.task.rework_count
+    if space is not None:
+        new.orch._space = lambda task, record: space
+    return new
+
+
+async def finished(line, decide="approve"):
+    line.orch.start()
+    await line.gate()
+    getattr(line.orch, decide)(line.task.id)
+    await until(lambda: line.names[-1] in ("task:completed", "task:failed"))
+    await line.orch.stop()
+    return await line.record()
+
+
+def test_a_session_that_went_on_alone_is_read_from_where_it_was(tmp_path):
+    old = Line(tmp_path, "[team]", pace=0.03)
+
+    async def go():
+        await killed(old, lambda: sum(d["status"] == "working" for e, d in old.live if e == "session:agent") >= 5)
+        space, before = old.spaces[0], await old.record()
+        new = reborn(tmp_path, old, space=space)
+        assert await new.orch.restore_interrupted(new.task) == ("lead", False)
+        return new, before, await finished(new)
+
+    new, before, after = asyncio.run(go())
+    assert before.status == "working" and before.output_offset > 0
+    assert (after.id, after.status, after.turn, after.resumes) == (before.id, "done", 1, 0)
+    assert new.names == ["lead:done", "run:executed", *APPROVED]  # not announced again
+    ended = [d["agent_id"] for e, d in old.live + new.live if e == "session:agent" and d["status"] == "done"]
+    assert sorted(ended) == ["fake-1", "fake-2", "fake-3"]
+    said = next((new.project / "deliverables" / "task-001").glob("*lead.md")).read_text()
+    assert "分成 3 部分" in said  # said before the restart
+
+
+def test_a_turn_that_ended_while_nobody_looked(tmp_path):
+    old = Line(tmp_path, "[solo]", pace=0.01)
+
+    async def go():
+        await killed(old, lambda: len(old.spaces) and old.spaces[0]._costs)
+        space = old.spaces[0]
+        whole = b"".join([c async for c in space.output(1, 0)])
+        await old.sessions.update((await old.record()).id, output_offset=len(whole))  # all read, not acted on
+        new = reborn(tmp_path, old, space=space)
+        await new.orch.restore_interrupted(new.task)
+        return await finished(new)
+
+    after = asyncio.run(go())
+    assert (after.status, after.turn, after.error) == ("done", 1, None)
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_a_container_that_was_cut_off_is_resumed_in_a_new_turn(tmp_path, gone):
+    old = Line(tmp_path, "[team]", pace=0.03)
+
+    async def go():
+        await killed(old, lambda: any(e == "session:agent" for e, _ in old.live))
+        space = old.spaces[0]
+        await space.halt()  # as after a reboot: it ends with 143
+        if gone:
+            space._turns.clear()
+        space._stopped = asyncio.Event()
+        end_of, output = space.end_of, space.output
+
+        async def cut(n):
+            return TurnEnd(143) if n == 1 else await end_of(n)
+
+        async def nothing(n, offset):
+            if n > 1:
+                async for c in output(n, offset):
+                    yield c
+
+        space.end_of, space.output = cut, nothing
+        new = reborn(tmp_path, old, space=space)
+        await new.orch.restore_interrupted(new.task)
+        return await finished(new)
+
+    after = asyncio.run(go())
+    assert (after.status, after.turn, after.resumes) == ("done", 2, 1)
+
+
+def test_resuming_has_a_limit(tmp_path):
+    line = Line(tmp_path, "[team]")
+
+    async def go():
+        await line.sessions.create(SessionRecord("s", "demo", "task-001", "main", "working", 2.0, turn=4, output_offset=9, resumes=3,
+                                                 settings={**line.orch.settings, "model": "claude-sonnet-5-6"}, created_at=datetime.now()))
+        assert await line.orch.restore_interrupted(line.task)
+        line.orch.start()
+        await until(lambda: "task:failed" in line.names)
+        await line.orch.stop()
+        return await line.record()
+
+    assert "不再自動接續" in asyncio.run(go()).error
+
+
+def test_a_turn_that_never_began_starts_with_what_it_was_told(tmp_path):
+    line = Line(tmp_path, "[solo]")
+
+    async def go():
+        await line.sessions.create(SessionRecord("s", "demo", "task-001", "main", "working", 2.0, turn=2, prompt="按鈕要綠色",
+                                                 settings={**line.orch.settings, "model": "claude-sonnet-5-6"}, created_at=datetime.now()))
+        await line.orch.restore_interrupted(line.task)
+        return await finished(line)
+
+    after = asyncio.run(go())
+    assert (after.status, after.turn, after.resumes, line.specs[0].prompt) == ("done", 2, 0, "按鈕要綠色")
+
+
+@pytest.mark.parametrize("decide, last", [("approve", "task:completed"), ("reject", "task:awaiting_approval")])
+def test_a_task_at_its_gate_waits_there_again(tmp_path, decide, last):
+    old = Line(tmp_path, "[solo]")
+
+    async def go():
+        await killed(old, lambda: old.orch.is_awaiting_approval("task-001"))
+        new = reborn(tmp_path, old, space=old.spaces[0])
+        assert await new.orch.restore_gate(new.task) and new.orch.is_awaiting_approval("task-001")
+        assert new.events == []
+        new.orch.start()
+        getattr(new.orch, decide)("task-001")
+        await until(lambda: new.names and new.names[-1] == last)
+        await new.orch.stop()
+        return new, await new.record()
+
+    new, record = asyncio.run(go())
+    assert (record.turn, record.status) == ((1, "done") if decide == "approve" else (2, "awaiting_approval"))
+
+
+def test_nothing_is_taken_up_without_an_open_session(tmp_path):
+    line = Line(tmp_path, "[solo]").run(("approve",))
+
+    async def go():
+        return await line.orch.restore_gate(line.task), await line.orch.restore_interrupted(line.task)
+
+    assert asyncio.run(go()) == (False, None)
+
+
+def test_stopping_a_task(tmp_path):
+    line = Line(tmp_path, "[team]", pace=0.03)
+
+    async def go():
+        work = asyncio.create_task(line.orch.process_task(line.task))
+        assert not await line.orch.stop_task("other")
+        await until(lambda: any(e == "session:agent" for e, _ in line.live))
+        assert await line.orch.stop_task("task-001")
+        cost = (await line.spaces[0].account()).cost_usd
+        await work
+        assert (await line.spaces[0].account()).cost_usd == cost
+        return await line.record(), await line.sessions.list_agents((await line.record()).id)
+
+    record, agents = asyncio.run(go())
+    assert (record.status, record.error) == ("stopped", "使用者中止") and line.names[-1] == "task:failed"
+    assert line.events[-1][1]["reason"] == "使用者中止" and "stopped" in {a.status for a in agents}
+
+
+def test_a_task_that_waits_for_the_user_is_not_stopped_this_way(tmp_path):
+    line = Line(tmp_path, "[solo]")
+
+    async def go():
+        work = asyncio.create_task(line.orch.process_task(line.task))
+        await line.gate()
+        assert not await line.orch.stop_task("task-001")
+        line.orch.approve("task-001")
+        await work
+
+    asyncio.run(go())
+    assert line.names[-1] == "task:completed"

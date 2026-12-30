@@ -307,6 +307,8 @@ class SessionRunRow(Base):
     turn: Mapped[int] = mapped_column(Integer, server_default="0")
     output_offset: Mapped[int] = mapped_column(BigInteger, server_default="0")
     resumes: Mapped[int] = mapped_column(Integer, server_default="0")
+    # What the turn under way was told, to start it again if the backend stopped before it began.
+    prompt: Mapped[str] = mapped_column(Text, server_default="")
     budget_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6))
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default="0")
     # Did the system's own test pass? null: none was run.

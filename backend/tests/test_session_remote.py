@@ -180,7 +180,7 @@ def test_a_container_that_is_gone_ends_the_reading(tmp_path, monkeypatch):
 
 
 def test_a_service_that_stays_away_is_an_error_after_a_while(tmp_path, monkeypatch):
-    monkeypatch.setattr(remote.Service.ask, "__kwdefaults__", {"patience": 0.01, "ok": ()})
+    monkeypatch.setattr(remote.Service.ask, "__kwdefaults__", {**remote.Service.ask.__kwdefaults__, "patience": 0.01})
     w = World(tmp_path, monkeypatch, **{"GET gateway": httpx.ConnectError("x")})
     with pytest.raises(SpaceError, match="gateway 無法使用"):
         asyncio.run(w.space.account())
@@ -225,3 +225,26 @@ def test_the_account_as_the_gateway_tells_it(tmp_path, monkeypatch):
     account = asyncio.run(w.space.account())
     assert (account.cost_usd, account.active) == (0.4, 2)
     assert account.models == {"claude-haiku-5-5": Use(4321, 7, 0.4)} and account.agents == {"": Use(4321, 7, 0.4)}
+
+
+def test_a_stop_ends_the_wait_for_a_place_and_takes_the_token_first(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, **{"POST runner/turns/1": 503, "POST runner/stop": 204})
+
+    async def go():
+        waiting = asyncio.create_task(w.space.start(1, TurnSpec("p", "s", 60)))
+        while w.keys.count("POST runner/turns/1") < 3:
+            await asyncio.sleep(0.001)
+        await w.space.halt()
+        async with asyncio.timeout(1):
+            with pytest.raises(SpaceError):
+                await waiting
+
+    asyncio.run(go())
+    assert w.keys.index("DELETE gateway/token") < w.keys.index("POST runner/stop")
+
+
+def test_a_turn_that_started_during_the_stop_is_stopped_too(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, **{"POST runner/stop": 204})
+    w.space._halted = True
+    asyncio.run(w.space.start(1, TurnSpec("p", "s", 60)))
+    assert w.keys[-2:] == ["DELETE gateway/token", "POST runner/stop"]
