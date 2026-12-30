@@ -31,7 +31,7 @@ def test_the_defaults_are_valid_and_filled_in():
 
 
 @pytest.mark.parametrize("value, field", [
-    ("x", "session"), ({"key": 1}, "session"), ({"model": "gpt-4o"}, "session.model"), ({"delegation": "always"}, "session.delegation"),
+    ("x", "session"), ({"lead_name": " "}, "session.lead_name"), ({"lead_name": "x" * 15}, "session.lead_name"), ({"lead_name": "a\nb"}, "session.lead_name"), ({"key": 1}, "session"), ({"model": "gpt-4o"}, "session.model"), ({"delegation": "always"}, "session.delegation"),
     ({"instructions": None}, "session.instructions"), ({"instructions": "x" * 4001}, "session.instructions"),
     ({"max_concurrent": 0}, "session.max_concurrent"), ({"max_concurrent": 9}, "session.max_concurrent"),
     ({"max_concurrent": True}, "session.max_concurrent"), ({"max_total": 1.5}, "session.max_total"), ({"max_total": -1}, "session.max_total"),

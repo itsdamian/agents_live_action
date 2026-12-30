@@ -6,6 +6,7 @@ Pure functions, errors as in :mod:`models.lineup`: ``{"field", "message"}``, the
 from __future__ import annotations
 
 from core.llm_client import ANTHROPIC_MODELS
+from models.lineup import DISPLAY_NAME_MAX
 
 MODES = ("seats", "session")
 LEAD_ID = "lead"
@@ -13,6 +14,7 @@ DELEGATIONS = ("auto", "encourage")
 INSTRUCTIONS_MAX = 4000
 
 DEFAULTS = {
+    "lead_name": "Lead",
     "model": None,  # the project's
     "delegation": "auto",  # the lead decides alone; "encourage" asks it to share out independent parts
     "instructions": "",
@@ -48,6 +50,10 @@ def validate_session(value, *, field: str = "session") -> list[dict]:
     errors: list[dict] = []
     if extra := sorted(map(str, set(value) - set(DEFAULTS))):
         errors.append(_error(field, f"session 不接受這些欄位：{'、'.join(extra)}"))
+    if "lead_name" in value:
+        name = value["lead_name"]
+        if not isinstance(name, str) or not name.strip() or len(name) > DISPLAY_NAME_MAX or not name.isprintable():
+            errors.append(_error(f"{field}.lead_name", f"lead 的名稱必須是 1–{DISPLAY_NAME_MAX} 個字"))
     if value.get("model") is not None and value["model"] not in ANTHROPIC_MODELS:
         errors.append(_error(f"{field}.model", f"model 只能是 {'、'.join(ANTHROPIC_MODELS)} 其中之一"))
     if "delegation" in value and value["delegation"] not in DELEGATIONS:

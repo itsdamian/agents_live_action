@@ -157,7 +157,7 @@ Status: CONFIRMED（2026-12-30 使用者確認，含 S14 專案筆記）
 - `session_agents`：每個 subagent 的編號、名稱、角色、模型、開始與結束時間、結果、摘要、用量與費用
 - `project_notes`：專案筆記與待處理的提議（S14）
 
-`session` 設定：`model`、`delegation`、`instructions`、`max_concurrent`（1–8，預設 4）、`max_total`（0–30，預設 10）、`budget_usd`（0.1–20，預設 2）、`timeout_min`（5–120，預設 30）。
+`session` 設定：`lead_name`、`model`、`delegation`、`instructions`、`max_concurrent`（1–8，預設 4）、`max_total`（0–30，預設 10）、`budget_usd`（0.1–20，預設 2）、`timeout_min`（5–120，預設 30）。
 
 **REST**
 
