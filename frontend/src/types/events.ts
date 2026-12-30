@@ -92,6 +92,37 @@ export interface PipelineRoute {
   priority_in?: Priority[];
 }
 
+/** Settings of a session line (specs/claude-session-lines, plan S1). */
+export interface SessionSettings {
+  lead_name: string;
+  /** null: the project's. */
+  model: string | null;
+  delegation: "auto" | "encourage";
+  instructions: string;
+  max_concurrent: number;
+  max_total: number;
+  budget_usd: number;
+  timeout_min: number;
+}
+
+/** A subagent at work in a session. */
+export interface SessionAgent {
+  agent_id: string;
+  name: string;
+  role: string;
+  status: string;
+  action: string;
+}
+
+/** The session on a line: at work, or waiting for the user. */
+export interface RunningSession {
+  task_id: string;
+  session_id: string;
+  cost_usd: number;
+  budget_usd: number;
+  agents: SessionAgent[];
+}
+
 export interface PipelineView {
   id: string;
   name: string;
@@ -100,6 +131,11 @@ export interface PipelineView {
   /** Several lines (Task 43); absent in recordings from before them (the first line is the default). */
   is_default?: boolean;
   route?: PipelineRoute | null;
+  /** Session lines only: absent on a line of seats. */
+  mode?: "seats" | "session";
+  session?: SessionSettings | null;
+  /** In the snapshot; kept current by `session:usage` and `session:agent`. */
+  running?: RunningSession | null;
   /** Snapshot only (Task 42): this line's stations, keyed by seat id. */
   stations?: Record<string, StationSnapshot>;
 }
@@ -108,7 +144,7 @@ export interface PipelineView {
  * `{id, name, seats}` as carried by `pipeline:updated`; with several lines also the line's `route`
  * and `is_default` (Task 43b; a project with one line sends neither).
  */
-export type PipelineCore = Pick<PipelineView, "id" | "name" | "seats"> & Pick<PipelineView, "is_default" | "route">;
+export type PipelineCore = Pick<PipelineView, "id" | "name" | "seats"> & Pick<PipelineView, "is_default" | "route" | "mode" | "session">;
 
 export type DevOpsLevel = "info" | "warning" | "critical";
 

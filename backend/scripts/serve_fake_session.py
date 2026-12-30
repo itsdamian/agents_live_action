@@ -1,0 +1,67 @@
+"""A throwaway backend for the browser tests of the session lines (specs/claude-session-lines, Task 26).
+
+``python scripts/serve_fake_session.py --port 18766`` serves the real app with in-memory repositories and Mock
+sessions on a project ``demo`` that has a few files. No Docker, no database, no API key, nothing is spent.
+``--pace``: seconds between two events of a session. Everything lives in a temp directory removed on exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+os.environ.update({
+    "FORCE_MOCK": "true", "MOCK_LLM_DELAY": "0", "RUNNER_MODE": "fake", "PIPELINE_ENGINE": "langgraph",
+})
+os.environ.setdefault("MOCK_STEP_DELAY_MS", "100")
+for _name in ("TASK_STORE", "PIPELINE_CHECKPOINTER", "DATABASE_URL", "ANTHROPIC_API_KEY", "RUNNER_IMAGE_ALLOWLIST"):
+    os.environ.pop(_name, None)
+
+import uvicorn  # noqa: E402
+import yaml  # noqa: E402
+
+from core.runtime import FactoryRuntime  # noqa: E402
+from core.session import service  # noqa: E402
+from core.stores.memory import (  # noqa: E402
+    InMemoryLineupRepository,
+    InMemoryNoteRepository,
+    InMemoryProjectRepository,
+    InMemoryRunRepository,
+    InMemorySessionRepository,
+    InMemoryTaskRepository,
+)
+from main import create_app  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=18766)
+    parser.add_argument("--project", default="demo")
+    parser.add_argument("--pace", type=float, default=0.4)
+    args = parser.parse_args()
+    service.FakeSession = functools.partial(service.FakeSession, pace=args.pace)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "projects"
+        (root / args.project).mkdir(parents=True)
+        (root / args.project / "README.md").write_text("# demo\n", encoding="utf-8")
+        (root / args.project / "tasks.yaml").write_text(yaml.safe_dump({"tasks": []}), encoding="utf-8")
+        tasks, runs = InMemoryTaskRepository(), InMemoryRunRepository()
+        projects = InMemoryProjectRepository(tasks, runs)
+        app = create_app(projects_dir=str(root))
+        app.state.runtime = FactoryRuntime(
+            projects_dir=root, task_store="db", task_repo=tasks, run_repo=runs, project_repo=projects,
+            lineup_repo=InMemoryLineupRepository(projects),
+            session_repo=InMemorySessionRepository(), note_repo=InMemoryNoteRepository(), session_data=Path(tmp) / "sessions",
+        )
+        uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

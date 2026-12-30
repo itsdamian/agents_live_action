@@ -4,6 +4,7 @@
 
 import { useState } from "react";
 import { useLineup } from "../../hooks/useLineup";
+import { NO_SEAT_LINE, seatLine } from "../../lib/sessionLine";
 import { modelBadge, selectBench } from "../../state/selectors";
 import { LIMITS } from "../../lib/validation";
 import { useFactoryState } from "../../state/FactoryProvider";
@@ -18,8 +19,8 @@ export function Bench() {
   const bench = selectBench(state);
   if (bench.length === 0) return null;
   const many = state.pipelines.length > 1;
-  const line = picked && state.pipelines.some((p) => p.id === picked) ? picked : lineup.defaultLine;
-  const full = lineup.seatsOf(line).length >= LIMITS.seatsPerLine;
+  const { lines, line } = seatLine(state.pipelines, picked, lineup.defaultLine);
+  const full = line === null || lineup.seatsOf(line).length >= LIMITS.seatsPerLine;
 
   return (
     <section className={`${ui.panel} ${styles.bench}`} aria-label="板凳">
@@ -28,8 +29,8 @@ export function Bench() {
       {many && (
         <label className={styles.line}>
           <span>回座到</span>
-          <select className={ui.input} value={line} onChange={(e) => setPicked(e.target.value)}>
-            {state.pipelines.map((p) => (
+          <select className={ui.input} value={line ?? ""} onChange={(e) => setPicked(e.target.value)}>
+            {lines.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}
           </select>
@@ -46,7 +47,7 @@ export function Bench() {
               </span>
               <span className={styles.duty}>{a.duty}</span>
               <span className={styles.buttons}>
-                <button type="button" className={`${ui.btn} ${ui.small}`} disabled={lineup.busy || full} title={full ? `這條線已經有 ${LIMITS.seatsPerLine} 席` : undefined} onClick={() => void lineup.seatBack(a.id, line)}>
+                <button type="button" className={`${ui.btn} ${ui.small}`} disabled={lineup.busy || full} title={line === null ? NO_SEAT_LINE : full ? `這條線已經有 ${LIMITS.seatsPerLine} 席` : undefined} onClick={() => line !== null && void lineup.seatBack(a.id, line)}>
                   回座
                 </button>
                 {!a.builtin &&

@@ -19,6 +19,7 @@ import type {
   TaskRecord,
   TaskStatus,
   UsageSummary,
+  SessionSettings,
 } from "./events";
 
 /** FastAPI error body: `detail` is a string (our HTTPException) or Pydantic's 422 list. */
@@ -116,6 +117,15 @@ export interface HealthResponse {
   mock_mode: boolean;
   providers: string[];
   force_mock: boolean;
+  /** Absent on a server from before the session lines. */
+  sessions?: SessionStatus;
+}
+
+/** Whether a line can run as Claude Code sessions here; `reason` is for the user. */
+export interface SessionStatus {
+  mode: "off" | "fake" | "remote";
+  ok: boolean;
+  reason: string | null;
 }
 
 // ---- tasks -----------------------------------------------------------------
@@ -380,14 +390,20 @@ export interface PutPipelineRequest {
   seats?: string[];
   name?: string;
   route?: PipelineRoute | null;
+  /** Only while the line is idle (409 else); `seats` go with "seats", `session` with "session". */
+  mode?: "seats" | "session";
+  session?: SessionSettings;
 }
 
 /** `POST /pipelines`: a new line (never the default); without `id` the server makes one. */
 export interface NewPipelineRequest {
   id?: string;
   name: string;
-  seats: string[];
+  /** Not for a session line: it has only its lead. */
+  seats?: string[];
   route?: PipelineRoute | null;
+  mode?: "seats" | "session";
+  session?: SessionSettings;
 }
 
 /** 201: the new line runs at once. */

@@ -151,7 +151,7 @@ export function fakeCreatePipeline(state: FactoryState, req: NewPipelineRequest)
   if (state.pipelines.length >= LIMITS.pipelines) {
     throw new ApiRequestError(409, `一個專案最多 ${LIMITS.pipelines} 條線，請先刪掉一條`, []);
   }
-  const pipeline: PipelineView = { id, name: req.name.trim(), seats: [...req.seats], pending_seats: null, is_default: false, route: req.route ?? null };
+  const pipeline: PipelineView = { id, name: req.name.trim(), seats: [...(req.seats ?? [])], pending_seats: null, is_default: false, route: req.route ?? null };
   return {
     pipeline,
     events: [

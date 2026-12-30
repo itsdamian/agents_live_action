@@ -4,6 +4,7 @@
 import { useId, useRef, useState, type FormEvent } from "react";
 import { executionBlockedReason, useExecutionInfo } from "../../hooks/useExecutionInfo";
 import { useLineup } from "../../hooks/useLineup";
+import { NO_SEAT_LINE, seatLine } from "../../lib/sessionLine";
 import { DEFAULT_VALUE, fromSelectValue, llmOptions } from "../../lib/llmChoice";
 import { LIMITS, validateAgentForm, type FormErrors } from "../../lib/validation";
 import { useFactoryState } from "../../state/FactoryProvider";
@@ -33,8 +34,9 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
   const agents = Object.values(state.agents);
   const many = state.pipelines.length > 1;
   const [picked, setPicked] = useState<string | null>(null);
-  const line = picked && state.pipelines.some((p) => p.id === picked) ? picked : lineup.defaultLine;
-  const seats = lineup.seatsOf(line);
+  const { lines, line } = seatLine(state.pipelines, picked, lineup.defaultLine);
+  const noSeat = line === null && state.pipelines.length > 0;
+  const seats = line === null ? [] : lineup.seatsOf(line);
 
   const [displayName, setName] = useState("");
   const [duty, setDuty] = useState("");
@@ -89,7 +91,7 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
       look,
       llm: isRun ? null : fromSelectValue(llm),
       after: afterValue === "" ? null : afterValue,
-      ...(many ? { pipelineId: line } : {}),
+      ...(many && line !== null ? { pipelineId: line } : {}),
     });
     if (result.ok) {
       setName("");
@@ -164,8 +166,8 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
       {many && (
         <label className={ui.field}>
           <span>坐哪條線</span>
-          <select className={ui.input} value={line} onChange={(e) => setPicked(e.target.value)}>
-            {state.pipelines.map((p) => (
+          <select className={ui.input} value={line ?? ""} onChange={(e) => setPicked(e.target.value)}>
+            {lines.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}
           </select>
@@ -192,9 +194,10 @@ export function AddAgentForm({ onDone }: AddAgentFormProps) {
         </label>
       )}
       <div className={`${ui.actions} ${ui.wide}`}>
-        <button type="submit" className={`${ui.btn} ${ui.primary}`} disabled={lineup.busy}>
+        <button type="submit" className={`${ui.btn} ${ui.primary}`} disabled={lineup.busy || noSeat} aria-describedby={noSeat ? idOf("no-seat") : undefined}>
           請他上工
         </button>
+        {noSeat && <p id={idOf("no-seat")} className={ui.hint}>{NO_SEAT_LINE}</p>}
         {errors.form && (
           <div role="alert">
             <p className={ui.err}>{errors.form}</p>

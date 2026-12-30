@@ -160,7 +160,17 @@ const stationSnapshotCheck = obj({
 });
 
 const pipelineRoute = nullable(obj({ title_regex: optional(str), priority_in: optional(arr(str)) }));
+const sessionSettings = nullable(obj({
+  lead_name: str, model: nullable(str), delegation: str, instructions: str,
+  max_concurrent: int, max_total: int, budget_usd: num, timeout_min: int,
+}));
+const sessionAgent = obj({ agent_id: str, name: str, role: str, status: str, action: str });
+const runningSession = nullable(obj({ task_id: str, session_id: str, cost_usd: num, budget_usd: num, agents: arr(sessionAgent) }));
+const lineMode = literal("seats", "session");
 const pipelineView = obj({
+  mode: optional(lineMode),
+  session: optional(sessionSettings),
+  running: optional(runningSession),
   id: str,
   name: str,
   seats: arr(str),
@@ -169,7 +179,8 @@ const pipelineView = obj({
   route: optional(pipelineRoute),
   stations: optional(record(stationSnapshotCheck)),
 });
-const pipelineCore = obj({ id: str, name: str, seats: arr(str), is_default: optional(bool), route: optional(pipelineRoute) });
+const pipelineCore = obj({ id: str, name: str, seats: arr(str), is_default: optional(bool), route: optional(pipelineRoute),
+  mode: optional(lineMode), session: optional(sessionSettings) });
 
 const devopsAlert = obj({
   level: literal("info", "warning", "critical"),

@@ -5,13 +5,20 @@
 
 import { useId, useRef, useState, type FormEvent } from "react";
 import { useLineup } from "../../hooks/useLineup";
+import { useSessionStatus } from "../../hooks/useSessionStatus";
 import { PRIORITY_OPTIONS } from "../../lib/approval";
 import { describeRoute, routeOf, validateLineForm, type LineFormErrors } from "../../lib/lines";
+import {
+  describeSession, isSessionLine, sameSession, sessionForm, sessionOf, validateSessionForm, SESSION_DEFAULTS,
+  type SessionForm, type SessionFormErrors,
+} from "../../lib/sessionLine";
 import { LIMITS } from "../../lib/validation";
 import { useFactoryState } from "../../state/FactoryProvider";
+import { selectLineTaskId } from "../../state/selectors";
 import ui from "../../styles/ui.module.css";
-import type { AgentView, PipelineView, Priority } from "../../types/events";
+import type { AgentView, PipelineView, Priority, SessionSettings } from "../../types/events";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { SessionFields } from "./SessionFields";
 import styles from "./LinesPanel.module.css";
 
 type Editing = { kind: "new" } | { kind: "edit"; id: string } | null;
@@ -34,10 +41,11 @@ export function LinesPanel() {
         isDefault={line?.id === lineup.defaultLine}
         takenIds={state.pipelines.map((p) => p.id)}
         agents={Object.values(state.agents)}
+        taskId={line ? selectLineTaskId(state, line.id) : null}
         busy={lineup.busy}
         onCancel={() => setEditing(null)}
         onSave={async (req) => {
-          const r = line ? await lineup.updatePipeline(line.id, req) : await lineup.createPipeline({ ...req, name: req.name ?? "", seats: req.seats ?? [] });
+          const r = line ? await lineup.updatePipeline(line.id, req) : await lineup.createPipeline({ ...req, name: req.name ?? "" });
           if (r.ok) setEditing(null);
           return r;
         }}
@@ -60,9 +68,10 @@ export function LinesPanel() {
               <div className={styles.head}>
                 <b className={styles.name}>{p.name}</b>
                 {isDefault && <span className={styles.badge}>預設</span>}
+                {isSessionLine(p) && <span className={styles.badge}>Claude Code</span>}
                 <span className={styles.id}>{p.id}</span>
               </div>
-              <p className={styles.seats}>{p.seats.length ? p.seats.map(name).join(" → ") : "（沒有座位）"}</p>
+              <p className={styles.seats}>{isSessionLine(p) ? describeSession(p.session ?? SESSION_DEFAULTS) : p.seats.length ? p.seats.map(name).join(" → ") : "（沒有座位）"}</p>
               <p className={ui.hint}>
                 {isDefault ? "沒被其他線收走的任務都走這裡。" : rule ? `收：${rule}的任務。` : "沒有規則：只收指定這條線的任務。"}
               </p>
@@ -114,6 +123,8 @@ interface SaveRequest {
   name?: string;
   seats?: string[];
   route?: PipelineView["route"];
+  mode?: "seats" | "session";
+  session?: SessionSettings;
 }
 
 interface LineEditorProps {
@@ -121,16 +132,25 @@ interface LineEditorProps {
   isDefault: boolean;
   takenIds: string[];
   agents: AgentView[];
+  /** The task the line is busy with: its mode can not change now. */
+  taskId: string | null;
   busy: boolean;
   onCancel: () => void;
   onSave: (req: SaveRequest) => Promise<{ ok: boolean; message?: string; errors?: string[] }>;
 }
 
-function LineEditor({ line, isDefault, takenIds, agents, busy, onCancel, onSave }: LineEditorProps) {
+function LineEditor({ line, isDefault, takenIds, agents, taskId, busy, onCancel, onSave }: LineEditorProps) {
   const isNew = line === undefined;
   const [name, setName] = useState(line?.name ?? "");
   const [id, setId] = useState("");
-  const [seats, setSeats] = useState<string[]>(line ? [...(line.pending_seats ?? line.seats)] : []);
+  const [seats, setSeats] = useState<string[]>(line && !isSessionLine(line) ? [...(line.pending_seats ?? line.seats)] : []);
+  const was = isSessionLine(line) ? "session" : "seats";
+  const status = useSessionStatus();
+  // A new line is a session line wherever that is possible (plan S1), until the user picks.
+  const [picked, setPicked] = useState<"seats" | "session" | null>(isNew ? null : was);
+  const mode = picked ?? (status.reason === null ? "session" : "seats");
+  const [session, setSession] = useState<SessionForm>(() => sessionForm(line?.session ?? SESSION_DEFAULTS));
+  const [sessionErrors, setSessionErrors] = useState<SessionFormErrors>({});
   const [priorityIn, setPriorityIn] = useState<Priority[]>(line?.route?.priority_in ?? []);
   const [titleRegex, setTitleRegex] = useState(line?.route?.title_regex ?? "");
   const [adding, setAdding] = useState("");
@@ -155,27 +175,32 @@ function LineEditor({ line, isDefault, takenIds, agents, busy, onCancel, onSave 
   async function submit(e: FormEvent) {
     e.preventDefault();
     const found = validateLineForm({ id, name, priorityIn, titleRegex }, takenIds, isNew);
+    const wrong = mode === "session" ? validateSessionForm(session) : {};
     setErrors(found);
+    setSessionErrors(wrong);
     setServerErrors([]);
     setFormError(null);
     if (found.name || found.id) {
       nameRef.current?.focus();
       return;
     }
-    if (found.titleRegex) return;
-    if (seats.length === 0) {
+    if (found.titleRegex || Object.keys(wrong).length) return;
+    if (mode === "seats" && seats.length === 0) {
       setFormError("至少要有一個座位。");
       return;
     }
     const route = isDefault ? undefined : routeOf({ priorityIn, titleRegex });
     let req: SaveRequest;
     if (isNew) {
-      req = { ...(id ? { id } : {}), name: name.trim(), seats, route };
+      req = { ...(id ? { id } : {}), name: name.trim(), route, ...(mode === "session" ? { mode, session: sessionOf(session) } : { seats }) };
     } else {
       // Only what changed: an unchanged seat list must not wait for the line's task.
       req = {};
       if (name.trim() !== line.name) req.name = name.trim();
-      if (seats.join(",") !== (line.pending_seats ?? line.seats).join(",")) req.seats = seats;
+      if (mode !== was) req = { ...req, mode, ...(mode === "session" ? { session: sessionOf(session) } : { seats }) };
+      else if (mode === "session") {
+        if (!sameSession(sessionOf(session), line.session ?? SESSION_DEFAULTS)) req.session = sessionOf(session);
+      } else if (seats.join(",") !== (line.pending_seats ?? line.seats).join(",")) req.seats = seats;
       if (!isDefault && JSON.stringify(route) !== JSON.stringify(line.route ?? null)) req.route = route;
       if (Object.keys(req).length === 0) {
         onCancel();
@@ -214,7 +239,30 @@ function LineEditor({ line, isDefault, takenIds, agents, busy, onCancel, onSave 
           {fieldError("id")}
         </label>
       )}
-      <fieldset className={`${ui.fieldset} ${ui.wide}`}>
+      <fieldset className={`${ui.fieldset} ${ui.wide}`} aria-describedby={`${uid}-mode-hint`}>
+        <legend className={ui.legend}>這條線怎麼工作</legend>
+        <div className={ui.radios}>
+          <label>
+            <input type="radio" name={`${uid}-mode`} checked={mode === "session"} disabled={was !== "session" && (status.reason !== null || taskId !== null)} onChange={() => setPicked("session")} />
+            Claude Code session（lead 自己分工）
+          </label>
+          <label>
+            <input type="radio" name={`${uid}-mode`} checked={mode === "seats"} disabled={was !== "seats" && taskId !== null} onChange={() => setPicked("seats")} />
+            固定座位（依序傳紙條）
+          </label>
+        </div>
+        <p id={`${uid}-mode-hint`} className={ui.hint}>
+          {taskId !== null
+            ? `「${taskId}」還在這條線上，做完之後才能換工作方式；其他設定從下一張任務開始生效。`
+            : status.reason !== null && was !== "session"
+              ? status.loading ? "正在確認能不能用 Claude Code session…" : `現在不能用 Claude Code session：${status.reason}。`
+              : mode === "session"
+                ? "一張任務就是一個 Claude Code session：lead 看內容決定要不要找人、找幾個人，做完由你看過差異才寫回專案。"
+                : "每個座位做完就把紙條傳給下一位。"}
+        </p>
+      </fieldset>
+      {mode === "session" && <SessionFields value={session} errors={sessionErrors} onChange={(c) => setSession((s) => ({ ...s, ...c }))} />}
+      {mode === "seats" && <fieldset className={`${ui.fieldset} ${ui.wide}`}>
         <legend className={ui.legend}>座位（依序，最多 {LIMITS.seatsPerLine} 席）</legend>
         <ol className={styles.seatList}>
           {seats.map((s, i) => {
@@ -247,7 +295,7 @@ function LineEditor({ line, isDefault, takenIds, agents, busy, onCancel, onSave 
           </div>
         )}
         {!isNew && line.pending_seats && <p className={ui.hint}>這條線有座位調整在等目前的任務結束；這裡顯示的是調整後的座位。</p>}
-      </fieldset>
+      </fieldset>}
       {!isDefault && (
         <fieldset className={`${ui.fieldset} ${ui.wide}`}>
           <legend className={ui.legend}>規則（沒指定線的任務，符合就走這條；都不填 = 只收指定這條線的任務）</legend>

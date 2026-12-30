@@ -668,6 +668,8 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
         name: pipeline.name,
         seats: [...pipeline.seats],
         pending_seats: null,
+        // Only a session line sends its mode.
+        ...(pipeline.mode === "session" ? { mode: pipeline.mode, session: pipeline.session, running: prevView?.running ?? null } : {}),
       };
       if (view.is_default === undefined) delete view.is_default;
       const pipelines = prevView

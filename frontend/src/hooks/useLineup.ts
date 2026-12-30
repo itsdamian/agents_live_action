@@ -197,7 +197,7 @@ export function useLineup() {
   const createPipeline = (req: NewPipelineRequest): Promise<ActionResult> =>
     run(async () => {
       let result: ActionResult;
-      const problem = validateSeats(req.seats, state.agents);
+      const problem = req.seats ? validateSeats(req.seats, state.agents) : null;
       if (problem) {
         result = { ok: false, message: problem };
       } else if (env.mode === "replay") {
