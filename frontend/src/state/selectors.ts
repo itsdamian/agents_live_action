@@ -128,6 +128,16 @@ export function selectStats(state: FactoryState): Stats {
   };
 }
 
+/** Done and failed tasks of one line: each task counts on the line it ran on last. */
+export function selectLineCounts(state: FactoryState, pipelineId: string): { done: number; failed: number } {
+  const def = defaultLineId(state.pipelines);
+  const counts = { done: 0, failed: 0 };
+  for (const t of Object.values(state.tasks)) {
+    if ((t.status === "done" || t.status === "failed") && (state.taskLines[t.id] ?? def) === pipelineId) counts[t.status] += 1;
+  }
+  return counts;
+}
+
 /** A tray is named with its floor when the note knows it (each floor has its own trays). */
 export type NoteAnchor =
   | { kind: "inbox"; floor?: string }

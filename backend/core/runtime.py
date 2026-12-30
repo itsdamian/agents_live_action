@@ -49,7 +49,13 @@ from core.llm_client import LLMClient, get_llm_client
 from core.llm_selection import key_present, model_options, resolve_llm
 from core.import_service import ImportService
 from core.lineup_yaml import LineupImportError, export_yaml, import_from_agent_files, parse_import
-from core.pipeline import EVENT_AGENT_LEFT, EVENT_AGENT_PHASE, EVENT_PIPELINE_REMOVED, PipelineOrchestrator
+from core.pipeline import (
+    EVENT_AGENT_LEFT,
+    EVENT_AGENT_PHASE,
+    EVENT_PIPELINE_REMOVED,
+    EVENT_TASK_CREATED,
+    PipelineOrchestrator,
+)
 from core.project_pipelines import ProjectPipelines
 from core.project_scanner import (
     DEFAULT_PROJECTS_DIR,
@@ -328,6 +334,8 @@ class FactoryRuntime:
         self._init_failed: set[str] = set()  # projects whose DB-mode startup raised (idle until restart)
         self._project_locks: dict[str, _ProjectLock] = {}
         self._task_cache: dict[str, list[Task]] = {}
+        # DB mode: the line each task ran on last (project id -> task id -> line id).
+        self._task_lines: dict[str, dict[str, str]] = {}
         self.ws_manager = WSManager()
         # Every project event is published here; WebSocket clients get it as a subscriber.
         self.event_bus: EventBus = event_bus if event_bus is not None else InProcessEventBus()
@@ -887,6 +895,11 @@ class FactoryRuntime:
         for path in await asyncio.to_thread(watcher.existing_task_files):
             await importer.import_file(path)
         await self._recover_in_flight(project_id)
+        if self.run_repo is not None:
+            lines: dict[str, str] = {}
+            for run in await self.run_repo.list_project_runs(project_id):  # newest run first per task
+                lines.setdefault(run.task_id, run.pipeline_id or DEFAULT_PIPELINE_ID)
+            self._task_lines[project_id] = lines
         # Also starts the done / failed counters from the database (before the worker starts).
         await self._refresh_task_cache(project_id)
         for pipeline_id, seat_ids in (pending_seats or {}).items():
@@ -2220,6 +2233,8 @@ class FactoryRuntime:
             if self.history is not None:
                 # Before the bus publishes it, so the history already has it (never raises).
                 await self.history.handle(project_id, event, data, pipeline_id)
+            if event == EVENT_TASK_CREATED and pipeline_id is not None:
+                self._task_lines.setdefault(project_id, {})[data["task"]["id"]] = pipeline_id
             if event in _TASK_END_EVENTS:
                 self._forget_live(project_id, task_id=(data.get("task") or {}).get("id"))
             if self.task_store == "db" and event in _TASK_STATE_EVENTS:
@@ -2359,6 +2374,10 @@ class FactoryRuntime:
             "live": {station: dict(entry) for station, entry in self._live.get(project_id, {}).items()},
             "llm": {"project": settings["llm"], **{k: v for k, v in settings.items() if k != "llm"}},
             "runner": self.runner_status(),
+            # Which line each task ran on last, for the counts per line; a project with one line sends
+            # its snapshot exactly as before.
+            **({"task_lines": dict(self._task_lines.get(project_id, {}))}
+               if orchestrator is not None and len(orchestrator.lines) > 1 else {}),
         }
 
     def usage_summary(self, project_id: str) -> dict:

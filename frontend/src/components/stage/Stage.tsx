@@ -9,7 +9,7 @@ import { useReducedMotion } from "../../hooks/useReducedMotion";
 import { useViewportWidth } from "../../hooks/useViewport";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import { defaultLineId, seatOf } from "../../state/deskKey";
-import { selectBusyFloors, selectDeskKeys, selectDeskViews, selectNotes, selectStats } from "../../state/selectors";
+import { selectBusyFloors, selectDeskKeys, selectDeskViews, selectLineCounts, selectNotes, selectStats } from "../../state/selectors";
 import { SHEET_BREAKPOINT, Sheet } from "../panels/Sheet";
 import { RecentList, deskCardTitle } from "./DeskCard";
 import { Floor } from "./Floor";
@@ -83,6 +83,8 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
       )}
       {floors.map((p) => {
         const views = selectDeskViews(state, p.id);
+        // One line: the project's totals. Several: each line its own.
+        const { done, failed } = many ? selectLineCounts(state, p.id) : { done: stats.completed, failed: stats.failed };
         return (
           <Floor
             key={p.id}
@@ -92,8 +94,8 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
             views={views}
             metrics={deskMetrics(width, views.length)}
             queue={stats.queue}
-            done={stats.completed}
-            failed={stats.failed}
+            done={done}
+            failed={failed}
             onRemoveAgent={onRemoveAgent}
             onOpenInbox={onOpenInbox}
             onOpenOutbox={onOpenOutbox}

@@ -1,6 +1,7 @@
 .stage {
   position: relative; border-radius: var(--r-xl); padding: var(--sp-5) var(--sp-4) var(--sp-5);
-  display: flex; flex-direction: column; gap: 22px; border: 1px solid var(--line); overflow: clip;
+  display: flex; flex-direction: column; gap: 22px; border: 1px solid var(--line);
+  overflow-x: clip; /* not y: the last line's desk card hangs out below the stage */
   background-color: var(--floor);
   /* Floor tiles: a soft checker so the desks have something to stand on. */
   background-image:

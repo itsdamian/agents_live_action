@@ -1,5 +1,5 @@
 /* Selectors and values copied from the prototype's `.agent`, `.bubble`, `.tail`, `.plate`, `.status`. */
-.desk { width: var(--desk-w, 166px); flex: none; position: relative; isolation: isolate; display: flex; flex-direction: column; align-items: center; }
+.desk { width: var(--desk-w, 166px); flex: none; position: relative; display: flex; flex-direction: column; align-items: center; }
 .enter { animation: walkin .7s cubic-bezier(.2,1.4,.4,1); }
 .leave { animation: walkout .6s ease-in forwards; }
 @keyframes walkin { from { transform: translateY(40px) scale(.4); opacity: 0; } }
@@ -39,8 +39,9 @@
 .x:hover > span { background: var(--bad-soft); color: var(--bad); }
 .x > span { transition: background-color var(--t-fast), color var(--t-fast); }
 .x:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-/* The character doubles as the button that opens the desk card; it keeps the avatar's look. */
-.deskBtn { display: block; position: relative; padding: 0; margin: 0; border: 0; background: transparent; color: inherit; cursor: pointer; border-radius: 14px; transition: background-color var(--t-fast); }
+/* The character doubles as the button that opens the desk card; it keeps the avatar's look. `isolation`
+   holds the shadow and halo (z-index -1) here and not on .desk, where it would trap the card's z-index. */
+.deskBtn { display: block; position: relative; isolation: isolate; padding: 0; margin: 0; border: 0; background: transparent; color: inherit; cursor: pointer; border-radius: 14px; transition: background-color var(--t-fast); }
 /* A soft contact shadow under the desk. */
 .deskBtn::after { content: ""; position: absolute; left: 8%; right: 8%; bottom: -5px; height: 9px; border-radius: 50%; background: radial-gradient(ellipse at center, rgba(27, 32, 56, .28), transparent 70%); pointer-events: none; z-index: -1; }
 .deskBtn:hover { background: color-mix(in srgb, var(--surface) 35%, transparent); }

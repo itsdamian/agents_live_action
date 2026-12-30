@@ -206,6 +206,8 @@ export interface Snapshot {
   pipelines: PipelineView[];
   live: Record<string, LiveEntry>;
   history_counts: HistoryCounts;
+  /** Line each task ran on last, by task id; only sent by a project with several lines. */
+  task_lines?: Record<string, string>;
   /** Absent in recordings made before the execution station. */
   runner?: RunnerStatus;
 }

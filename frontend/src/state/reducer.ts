@@ -109,6 +109,8 @@ export interface FactoryState {
   pipelines: PipelineView[];
   pendingPipelines: Record<string, PendingPipeline>;
   tasks: Record<string, TaskSummary>;
+  /** Line each task ran on last, by task id; a task not in it belongs to the default line. */
+  taskLines: Record<string, string>;
   desks: Record<string, DeskState>;
   notes: Record<string, NoteState>;
   awaiting: Record<string, Gate>;
@@ -149,6 +151,7 @@ export function initialState(projectId: string | null = null): FactoryState {
     pipelines: [],
     pendingPipelines: {},
     tasks: {},
+    taskLines: {},
     desks: {},
     notes: {},
     awaiting: {},
@@ -336,6 +339,7 @@ function applySnapshot(prev: FactoryState, snap: Snapshot, now: number): Factory
       byTask: {},
     },
     historyCounts: snap.history_counts,
+    taskLines: { ...snap.task_lines },
     alertSeq: 0,
   };
 
@@ -498,6 +502,7 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       s = {
         ...s,
         notes,
+        taskLines: { ...s.taskLines, [task.id]: line },
         queueSize: queue_size,
         counters: { ...s.counters, created: s.counters.created + 1 },
       };

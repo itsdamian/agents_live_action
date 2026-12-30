@@ -243,6 +243,7 @@ const snapshot = obj({
   pipelines: arr(pipelineView),
   live: record(obj({ task_id: str, phase: livePhase, text: str })),
   history_counts: historyCounts,
+  task_lines: optional(record(str)),
   runner: optional(runnerStatus),
 });
 
