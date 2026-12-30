@@ -422,8 +422,8 @@ describe("TaskDetail 執行報告", () => {
 describe("the task of a session line", () => {
   const lead = { id: "lead", display_name: "Lead", look: "beret" as const, kind: "make" as const };
   const session = detail({ runs: detail().runs.map((r) => ({ ...r, seats: [lead] })) });
-  const person = (id: string, name: string, cost_usd: number, summary: string) =>
-    ({ id, name, role: id === "lead" ? "lead" : "general-purpose", model: null, status: "done", summary, input_tokens: 10, output_tokens: 5, cost_usd });
+  const person = (id: string, name: string, cost_usd: number, summary: string, commands: { turn: number; command: string }[] = []) =>
+    ({ commands, id, name, role: id === "lead" ? "lead" : "general-purpose", model: null, status: "done", summary, input_tokens: 10, output_tokens: 5, cost_usd });
 
   it("分工 lists everyone with a summary and the cost", async () => {
     const changes = vi.fn().mockResolvedValue({ agents: [person("lead", "Lead", 0.3, "都合併了"), person("a", "寫後端", 0.2, "<b>後端</b>")] });
@@ -433,6 +433,16 @@ describe("the task of a session line", () => {
     expect(panel).toHaveTextContent("共 2 人，合計 $0.50");
     expect(panel).toHaveTextContent("<b>後端</b>");
     expect(panel).toHaveTextContent("帶隊");
+  });
+
+  it("分工 lists the commands each one ran, as text and by turn", async () => {
+    const lead = person("lead", "Lead", 0.3, "", [{ turn: 1, command: "npm test" }, { turn: 2, command: "echo <b>x</b>" }]);
+    const changes = vi.fn().mockResolvedValue({ agents: [lead, person("a", "寫後端", 0.2, "")] });
+    renderWith(<TaskDetail taskId="task-004" />, ready(), { api: stubApi({ taskDetail: vi.fn().mockResolvedValue(session), changes }), projectId: "demo" });
+    await userEvent.click(await screen.findByRole("tab", { name: "分工" }));
+    await userEvent.click(screen.getByText("執行過的指令（2）")); // and none for who ran nothing
+    const items = within(screen.getByRole("list", { name: "Lead執行過的指令" })).getAllByRole("listitem");
+    expect(items.map((li) => li.textContent)).toEqual(["第 1 輪npm test", "第 2 輪echo <b>x</b>"]);
   });
 
   it("still opens when the session can not be read", async () => {

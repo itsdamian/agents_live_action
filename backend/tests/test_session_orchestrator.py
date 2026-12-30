@@ -363,7 +363,7 @@ def test_nothing_is_counted_twice_after_a_restart(tmp_path):
         space = Paid(line.task, record)
         space._costs[1] = 0.2  # 10 events, a dollar in all: 0.75 of it by Sonnet
         space.asked = 1
-        await _Watch(line.orch, line.task, record, space).usage()
+        await _Watch(line.orch, line.task, record, space, 1).usage()
 
     asyncio.run(go())
     assert line.tracker.task_usage("demo", "task-001").cost == pytest.approx(1.0)
@@ -889,3 +889,110 @@ def test_the_session_is_told_the_notes_of_its_start(tmp_path):
     line = Line(tmp_path, "[solo]", notes=book)
     line.run(("reject", "再改"), ("approve",))
     assert all("[1] API 一律回傳 JSON" in s.system and "別的專案" not in s.system for s in line.specs) and len(line.specs) == 2
+
+
+# -- what everyone ran ----------------------------------------------------------------------------------
+TEST_COMMAND = "（示範）執行專案測試"
+
+
+def ran(line, session):
+    return line.changes.commands("demo", session.id)
+
+
+def test_what_everyone_ran_is_kept_by_turn(tmp_path):
+    line = Line(tmp_path, "[fix]").run(("approve",))
+    assert ran(line, line.session) == {"lead": [{"turn": n, "command": TEST_COMMAND} for n in (1, 2)]}
+    (tmp_path / "team").mkdir()
+    team = Line(tmp_path / "team", "[team]").run(("approve",))
+    assert ran(team, team.session) == {
+        "lead": [{"turn": 1, "command": TEST_COMMAND}], "fake-3": [{"turn": 1, "command": "pytest -q tests"}]}
+
+
+def test_commands_are_not_kept_twice_after_a_restart(tmp_path):
+    old = Line(tmp_path, "[team]", pace=0.03)
+
+    async def go():
+        await killed(old, lambda: old.spaces and old.spaces[0]._costs.get(1, 0) > 0.17)  # the 9th event; pytest was the 8th
+        assert list(ran(old, await old.record())) == ["fake-3"]
+        new = reborn(tmp_path, old, space=old.spaces[0])
+        await new.orch.restore_interrupted(new.task)
+        return new, await finished(new)
+
+    new, after = asyncio.run(go())
+    assert {a: len(c) for a, c in ran(new, after).items()} == {"lead": 1, "fake-3": 1}
+
+
+def test_the_lead_is_named_from_the_start(tmp_path):
+    line = Line(tmp_path, "[solo]", pace=0.05)
+
+    async def go():
+        work = asyncio.create_task(line.orch.process_task(line.task))
+        await until(lambda: line.sessions._agents)
+        (lead,) = await line.sessions.list_agents((await line.record()).id)
+        await line.gate()
+        (after,) = await line.sessions.list_agents((await line.record()).id)
+        line.orch.approve(line.task.id)
+        await work
+        return lead, after
+
+    lead, after = asyncio.run(go())
+    assert (lead.id, lead.status, lead.ended_at) == ("lead", "working", None)
+    assert after.status == "done" and after.summary and after.ended_at and after.started_at == lead.started_at
+
+
+def test_commands_that_can_not_be_kept_do_not_fail_the_task(tmp_path, monkeypatch):
+    def full(*_):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(ChangeStore, "save_commands", full)
+    assert Line(tmp_path, "[solo]").run(("approve",)).session.status == "done"
+
+
+def test_nobody_is_at_work_when_the_runner_is_gone(tmp_path):
+    line = Line(tmp_path, "[team]", pace=0.03)
+    made = line.orch._space
+
+    def space(task, record):
+        found = made(task, record)
+        output = found.output
+
+        async def breaks(n, offset):
+            i = 0
+            async for chunk in output(n, offset):
+                yield chunk
+                i += 1
+                if i == 4:
+                    raise SpaceError("runner 沒有回應")
+
+        async def gone():
+            raise SpaceError("runner 沒有回應")
+
+        found.output, found.halt = breaks, gone
+        return found
+
+    line.orch._space = space
+    line.run()
+    rows = asyncio.run(line.sessions.list_agents(line.session.id))
+    assert line.session.status == "failed" and len(rows) > 1
+    assert all(r.status != "working" and r.ended_at for r in rows)
+
+
+def test_nobody_is_at_work_when_sessions_can_not_run_after_a_restart(tmp_path):
+    old = Line(tmp_path, "[team]", pace=0.03)
+
+    async def go():
+        await killed(old, lambda: any(e == "session:agent" for e, _ in old.live))
+        new = reborn(tmp_path, old)
+
+        def none(task, record):
+            raise SpaceError("需要 runner 和 gateway")
+
+        new.orch._space = none
+        await new.orch.restore_interrupted(new.task)
+        new.orch.start()
+        await until(lambda: "task:failed" in new.names)
+        await new.orch.stop()
+        return await new.sessions.list_agents((await new.record()).id)
+
+    rows = asyncio.run(go())
+    assert len(rows) > 1 and all(r.status != "working" and r.ended_at for r in rows)

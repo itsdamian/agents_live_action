@@ -139,3 +139,23 @@ it("turning a phone keeps what was typed, and the focus", async () => {
     expect(document.body.style.overflow).toBe(form === "full" ? "hidden" : "");
   }
 });
+
+it("the opener is gone when it closes: what held it gets the focus, never another button", async () => {
+  window.innerWidth = 1024;
+  function Desk() {
+    const [step, setStep] = useState<"ask" | "open" | "decided">("ask");
+    return (
+      <>
+        <div data-testid="desk">
+          {step !== "decided" && <div><button type="button" onClick={() => setStep("open")}>看差異</button></div>}
+          <button type="button">刪除</button>
+        </div>
+        {step === "open" && <Sheet title="差異" onClose={() => {}}><button type="button" onClick={() => setStep("decided")}>可以</button></Sheet>}
+      </>
+    );
+  }
+  render(<Desk />);
+  await userEvent.click(screen.getByRole("button", { name: "看差異" }));
+  await userEvent.click(screen.getByRole("button", { name: "可以" }));
+  expect(screen.getByTestId("desk")).toHaveFocus();
+});

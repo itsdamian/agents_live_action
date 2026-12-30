@@ -166,7 +166,7 @@ Status: CONFIRMED（2026-12-30 使用者確認，含 S14 專案筆記）
 | 路徑 | 用途 |
 |---|---|
 | `POST`／`PUT /pipelines…` | 多了選填的 `mode`、`session` |
-| `GET /tasks/{id}/changes` | 檔案清單、差異、測試結果、花費；還原時放不回原位、另存在旁邊的舊檔（`beside`，重啟後仍在，使用者移走後就不再列出） |
+| `GET /tasks/{id}/changes` | 檔案清單、差異、測試結果、花費；還原時放不回原位、另存在旁邊的舊檔（`beside`，重啟後仍在，使用者移走後就不再列出）；`agents[].commands`：每個人執行過的指令與輪次，每人留最後 200 個、每個 500 字、遮蔽疑似金鑰。存在 session 資料夾的 `commands.json`，不動資料表，差異清掉後仍保留 |
 | `POST /tasks/{id}/approve` | session 線：寫回；衝突時 409；多了選填的 `notes` |
 | `POST /tasks/{id}/reject` | 多了選填的 `budget_usd` |
 | `POST /tasks/{id}/abandon` | 放棄 |

@@ -648,9 +648,17 @@ class FactoryRuntime:
                 logger.exception("project %s: could not look for old files kept beside their place", project_id)
                 return []
 
+        def commands() -> dict[str, list[dict]]:
+            try:
+                return self.sessions.changes.commands(project_id, record.id)
+            except (OSError, ValueError):
+                logger.exception("session %s: its commands can not be read", record.id)
+                return {}
+
         files = await asyncio.to_thread(read)
         if path is not None and not files:
             return None
+        ran = await asyncio.to_thread(commands)
         return {
             "session_id": record.id, "status": record.status, "error": record.error, "state": summary["state"],
             "revision": summary.get("revision"),  # to send along with the approval
@@ -662,6 +670,7 @@ class FactoryRuntime:
             "agents": [{
                 "id": a.id, "name": a.name, "role": a.role, "model": a.model, "status": a.status, "summary": a.summary,
                 "input_tokens": a.input_tokens, "output_tokens": a.output_tokens, "cost_usd": a.cost_usd,
+                "commands": ran.get(a.id, []),
             } for a in sorted(await self.sessions.repo.list_agents(record.id), key=lambda a: (a.id != LEAD_ID, a.started_at))],
         }
 

@@ -153,6 +153,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             space = self._space(task, record)
         except SpaceError as e:
             await self._sessions.update(record.id, status="failed", error=str(e))
+            await end_agents(self._sessions, record.id)
             return await self._fail_task(task, str(e))
         self._changes.at_work.add(record.id)
         settled = True  # whether every turn was counted to its end
@@ -201,12 +202,13 @@ class SessionOrchestrator(PipelineOrchestrator):
         try:
             if not settled:
                 await space.halt()
-                watch = _Watch(self, task, record, space)
+                watch = _Watch(self, task, record, space, record.turn)
                 await watch.go_on(0)
                 await watch.finish(False)
         except Exception as e:  # noqa: BLE001 - what it cost is not known, so the account must stay
             logger.warning("session %s: left for the next sweep, its cost can not be read: %s", record.id, e)
             settled = None
+        await end_agents(self._sessions, record.id)
         if before is not None and before.status == "working":  # cut off: what is done so far, to look at
             try:
                 async with asyncio.timeout(KEEP_S):
@@ -510,7 +512,7 @@ class SessionOrchestrator(PipelineOrchestrator):
 
         there = before is not None and await space.has(n)
         if before is not None and not there and before.output_offset > 0:
-            gone = _Watch(self, task, record, space)  # it had begun; its container and its subagents are gone
+            gone = _Watch(self, task, record, space, n)  # it had begun; its container and its subagents are gone
             await gone.go_on(0)
             await gone.finish(False)
             return None, True, 0.0
@@ -519,7 +521,8 @@ class SessionOrchestrator(PipelineOrchestrator):
             await self._emit(EVENT_STATION_UPDATE, {
                 "station": LEAD_ID, "status": "working", "task": self._task_summary(task)})
         started = asyncio.get_running_loop().time()
-        watch = _Watch(self, task, record, space)
+        watch = _Watch(self, task, record, space, n)
+        await watch.lead("working")
         await watch.usage()  # before anything is spent: the project may have less left than the task may cost
         queued = 0.0
         if there:
@@ -540,6 +543,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             watch.over.set()  # not cancelled: a record that is being written must be counted
             if not ticker.cancelled():
                 await asyncio.gather(ticker, return_exceptions=True)
+            await watch.keep_commands()
         end = await space.end_of(n)
         cost = await watch.finish(end.exit_code == 0 and watch.ok)
         await self._persist_deliverable(task, LEAD_ID, "\n\n".join(watch.said) or None)
@@ -587,11 +591,13 @@ class _Watch:
     """Turns the output of one turn into events and rows. What an agent does goes out at most once per
     ``TICK_S``: only its latest action counts."""
 
-    def __init__(self, line: SessionOrchestrator, task: Task, record: SessionRecord, space: SessionSpace) -> None:
-        self._line, self._task, self._record, self._space = line, task, record, space
+    def __init__(self, line: SessionOrchestrator, task: Task, record: SessionRecord, space: SessionSpace, turn: int) -> None:
+        self._line, self._task, self._record, self._space, self._turn = line, task, record, space, turn
         self._reader = OutputReader()
         self._doing: dict[str | None, str] = {}
         self._open: dict[str, SessionAgentRecord] = {}
+        self._ran: dict[str, list[str]] = {}  # this turn, by agent
+        self._ran_new = False
         self._stored = self._known_until = 0
         self._cost = -1.0
         self.limit = record.budget_usd  # less when the project or the day has less left
@@ -615,6 +621,7 @@ class _Watch:
         old, chunk = chunk[:self._known_until], chunk[self._known_until:]
         self._known_until -= len(old)
         for event in self._reader.feed(old):
+            self._note(event)
             if event.kind == "text" and event.agent is None:
                 self.said.append(event.text)
             elif event.kind == "result":
@@ -622,7 +629,33 @@ class _Watch:
         for event in self._reader.feed(chunk):
             await self._handle(event)
 
+    def _note(self, e: SessionEvent) -> None:
+        if e.command:
+            self._ran.setdefault(e.agent or LEAD_ID, []).append(e.command)
+            self._ran_new = True
+
+    async def keep_commands(self) -> None:
+        if not self._ran_new:
+            return
+        self._ran_new = False
+        ran = {agent: list(commands) for agent, commands in self._ran.items()}
+        try:
+            await asyncio.to_thread(self._line._changes.save_commands, self._record.project_id, self._record.id, self._turn, ran)
+        except (OSError, ValueError):  # only the display
+            self._ran_new = True
+            logger.warning("session %s: its commands are not kept", self._record.id, exc_info=True)
+
+    async def lead(self, status: str, **changed) -> None:
+        """The lead has its row from the start, so the screens can name everyone."""
+
+        sessions = self._line._sessions
+        row = next((r for r in await sessions.list_agents(self._record.id) if r.id == LEAD_ID), None) or replace(
+            lead_row(self._record), started_at=self._began)
+        ended = None if status == "working" else datetime.now()
+        await sessions.save_agent(replace(row, status=status, ended_at=ended, **changed))
+
     async def _handle(self, e: SessionEvent) -> None:
+        self._note(e)
         if e.kind == "action":
             self._doing[e.agent] = e.text
         elif e.kind == "text" and e.agent is None:
@@ -703,12 +736,14 @@ class _Watch:
                 await self._flush()
                 if n % USAGE_EVERY == 1:  # at once: another line may have spent what was left
                     await self.usage()
+                    await self.keep_commands()
             except Exception:  # noqa: BLE001 - only the display; ``finish`` settles it
                 logger.warning("session %s: update failed", self._record.id, exc_info=True)
 
     async def finish(self, ok: bool) -> float:
         for agent in list(self._open):  # stopped along with the session
             await self._end(agent, "stopped")
+        await self.lead("done" if ok else "failed", **({"summary": self.result} if self.result else {}))
         await self._flush()
         clock = asyncio.get_running_loop().time
         until = clock() + SETTLE_S
@@ -717,21 +752,21 @@ class _Watch:
                 logger.warning("session %s: %d requests have not ended; their cost is missing", self._record.id, account.active)
                 break
             await asyncio.sleep(0.5)
-        await self._save_costs(account, ok)
+        await save_costs(self._line._sessions, self._record, account)
         return account.cost_usd
-
-    async def _save_costs(self, account: Account, ok: bool) -> None:
-        sessions, now = self._line._sessions, datetime.now()
-        lead = next((row for row in await sessions.list_agents(self._record.id) if row.id == LEAD_ID), None) or replace(
-            lead_row(self._record), started_at=self._began)
-        await sessions.save_agent(replace(lead, status="done" if ok else "failed", ended_at=now,
-                                          summary=self.result or lead.summary))
-        await save_costs(sessions, self._record, account)
 
 
 def lead_row(record: SessionRecord) -> SessionAgentRecord:
     return SessionAgentRecord(record.id, LEAD_ID, record.settings["lead_name"], "failed", record.created_at,
                               role=LEAD_ID, model=record.settings["model"], ended_at=record.updated_at)
+
+
+async def end_agents(sessions: SessionRepository, session_id: str) -> None:
+    """The session is over: nobody is at work any more, also when the runner could not be asked."""
+
+    for row in await sessions.list_agents(session_id):
+        if row.status == "working":
+            await sessions.save_agent(replace(row, status="stopped", ended_at=datetime.now()))
 
 
 async def save_costs(sessions: SessionRepository, record: SessionRecord, account: Account) -> None:

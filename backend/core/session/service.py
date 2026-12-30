@@ -6,8 +6,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -17,7 +15,7 @@ from core.execution.runner_client import Runner
 from core.execution.settings import ExecutionSettings
 from core.session.changes import ChangeStore
 from core.session.fake import FakeSession
-from core.session.orchestrator import count, save_costs
+from core.session.orchestrator import count, end_agents, save_costs
 from core.session.remote import RemoteSession, Service, read_account
 from core.session.space import SessionSpace, SpaceError
 from core.stores import RunRepository, SessionRecord, SessionRepository
@@ -87,9 +85,7 @@ class SessionService:
         for record in await self.repo.list_open(project_id):
             if record.id in taken_up:
                 continue
-            for row in await self.repo.list_agents(record.id):
-                if row.status == "working":
-                    await self.repo.save_agent(replace(row, status="stopped", ended_at=datetime.now()))
+            await end_agents(self.repo, record.id)
             # Written, and the task was done: only this last note was missing.
             written = record.status == "writing" and await asyncio.to_thread(
                 self.changes.state, project_id, record.id) == "applied"

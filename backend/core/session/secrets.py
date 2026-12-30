@@ -16,7 +16,7 @@ _TOKEN = re.compile(
 # NAME_KEY=value, password: value, Authorization: Bearer value. The name stays, the value goes. A value
 # that is only a reference ($VAR, ${VAR}, <placeholder>) says nothing secret.
 _ASSIGNED = re.compile(
-    r"""(?ix)((?:[\w-]*(?:api[_-]?key|secret|token|passwd|password|private[_-]?key)["']?\s*[=:]\s*|\bbearer\s+)["']?)
+    r"""(?ix)((?:(?<![\w-])[\w-]*(?:api[_-]?key|secret|token|passwd|password|private[_-]?key)["']?\s*[=:]\s*|\bbearer\s+)["']?)
     (?![$<{\s"'])([^\s"',;&|]{6,})"""
 )
 
@@ -26,9 +26,24 @@ _NAMED = re.compile(
 )
 
 
+# As commands spell them. A value in quotes may have spaces; one that starts with - is the next option.
+_VALUE = r"""(?!["']?[$<{]|["']{2}|-)('[^'\n]+'|"[^"\n]+"|(?:(?!["',;&|])[!-~])+)"""
+_NAME = r"(?:api[_-]?key|secret|token|passwd|password|private[_-]?key)"
+_COMMANDS = tuple(re.compile(p, re.IGNORECASE) for p in (
+    rf"((?<![\w-])[\w-]*{_NAME}\s*=\s*)(?=[\"'])" + _VALUE,  # KEY='a b c'
+    rf"((?<!\S)--[\w-]*{_NAME}\s+)" + _VALUE,
+    r"(\b\w*(?:secret_access_key|session_token)\s+)" + _VALUE,  # aws configure set
+    r"(\bauthorization:\s*(?!bearer\b)[\w-]+\s+)" + _VALUE,
+    r"""(://[^\s:/@"']*:)(?![$<{])([^\s/@"']+)(?=@)""",
+    r"""(\bcurl\b[^\n|;&]{0,300}?\s(?:-u|--user)[\s=]*["'][^\s:"'$]+:)(?![$<{])([^"'\n]+)""",
+    r"""(\bcurl\b[^\n|;&]{0,300}?\s(?:-u|--user)[\s=]*[^\s:"'$]+:)""" + _VALUE,
+    r"(\b(?:mysql|mariadb)\w*\b[^\n|;&]{0,300}?\s-p)" + _VALUE,
+))
+
+
 def hide(text: str) -> str:
     text = _TOKEN.sub(HIDDEN, text)
-    for named in (_ASSIGNED, _NAMED):
+    for named in (*_COMMANDS, _ASSIGNED, _NAMED):
         text = named.sub(lambda m: m[1] + HIDDEN, text)
     return text
 

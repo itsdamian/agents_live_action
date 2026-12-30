@@ -15,6 +15,8 @@ from core.session.secrets import hide
 ACTION_MAX = 120
 NAME_MAX = 60
 TEXT_MAX = 4000
+COMMAND_MAX = 500
+HIDE_MAX = 20_000  # characters looked at; what is shown is far shorter
 MAX_LINE = 8 * 1024 * 1024
 WORKDIR = "/work/src/"
 
@@ -27,7 +29,8 @@ class SessionEvent:
     """``kind``: ``started`` / ``ended`` (a subagent), ``action`` (a tool call), ``text``, ``result``.
 
     ``agent`` is the subagent's id, ``None`` for the lead. ``name`` and ``role`` belong to ``started``;
-    ``ok`` to ``ended`` and ``result``, whose ``name`` is the CLI's word for how it ended.
+    ``ok`` to ``ended`` and ``result``, whose ``name`` is the CLI's word for how it ended. ``command`` is what an
+    ``action`` runs in the shell, if it does.
     """
 
     kind: str
@@ -36,10 +39,11 @@ class SessionEvent:
     name: str = ""
     role: str = ""
     ok: bool = True
+    command: str = ""
 
 
 def _clean(value: object, limit: int, *, one_line: bool = True) -> str:
-    text = hide(value if isinstance(value, str) else "")
+    text = hide(value[:HIDE_MAX] if isinstance(value, str) else "")
     text = "".join(c for c in text if c.isprintable() or c in "\n\t")
     if one_line:
         text = " ".join(text.split())
@@ -50,6 +54,13 @@ def _action(tool: dict) -> str:
     given = tool.get("input") if isinstance(tool.get("input"), dict) else {}
     detail = next((given[k] for k in _ACTION_INPUTS if isinstance(given.get(k), str) and given[k].strip()), "")
     return _clean(f"{tool.get('name')} {detail.replace(WORKDIR, '')}".strip(), ACTION_MAX)
+
+
+def _command(tool: dict) -> str:
+    given = tool.get("input")
+    if tool.get("name") != "Bash" or not isinstance(given, dict):
+        return ""
+    return _clean(given.get("command"), COMMAND_MAX, one_line=False).strip()
 
 
 def parse(line: bytes | str) -> list[SessionEvent]:
@@ -71,7 +82,7 @@ def parse(line: bytes | str) -> list[SessionEvent]:
             if block.get("type") == "text" and (text := _clean(block.get("text"), TEXT_MAX, one_line=False).strip()):
                 found.append(SessionEvent("text", agent, text))
             elif block.get("type") == "tool_use" and isinstance(block.get("name"), str):
-                found.append(SessionEvent("action", agent, _action(block)))
+                found.append(SessionEvent("action", agent, _action(block), command=_command(block)))
         return found
     if kind == "result":
         return [SessionEvent("result", name=_clean(event.get("subtype"), NAME_MAX), text=_clean(event.get("result"), TEXT_MAX, one_line=False), ok=event.get("is_error") is False)]

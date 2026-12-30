@@ -90,7 +90,8 @@ class FakeSession:
         for i, (part, _) in enumerate(parts, 1):
             found.append({"type": "system", "subtype": "task_started", "task_id": f"fake-{i}", "task_type": "local_agent",
                           "subagent_type": "general-purpose", "description": f"寫{part}"})
-        found += [_tool("Read", f"fake-{i}", file_path="/work/src/README.md") for i in range(1, len(parts) + 1)]
+        found += [_tool("Bash", f"fake-{i}", command="pytest -q tests") if part == "測試" else
+                  _tool("Read", f"fake-{i}", file_path="/work/src/README.md") for i, (part, _) in enumerate(parts, 1)]
         found += [_tool("Write", f"fake-{i}", file_path=f"/work/src/{path}") for i, (_, path) in enumerate(parts, 1)]
         for i, (part, _) in enumerate(parts, 1):
             found.append({"type": "system", "subtype": "task_notification", "task_id": f"fake-{i}", "status": "completed",

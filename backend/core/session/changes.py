@@ -6,6 +6,7 @@
                                proposal.tar  old/<path> and new/<path> of each changed file, skipped.json
                                state.json    proposed -> applied -> undone; ``doing`` while files are replaced
                                beside.json   where old files are kept that could not go back to their place
+                               commands.json what each agent ran in the shell, by agent
 
 Before the first file is touched ``doing`` is on the disk, with the old contents beside it. So whatever
 happens, the project can be put back: at once after an error, by :meth:`ChangeStore.recover` after a crash.
@@ -43,7 +44,9 @@ MAX_TOTAL = 5 * 1024 * 1024
 PUT_BACK_TRIES = 3
 READY = "ready"
 KEEP = 20  # per project: sessions that were written back, and as many that were not
+COMMANDS = 200  # per agent: the last ones
 DIFF_LINES = 1500  # per file, unless one file is asked for
+STAYS = ("beside.json", "commands.json")
 MAX_COMPARED = 1_000_000  # old lines x new lines; beyond it a file is shown as replaced
 
 
@@ -560,6 +563,24 @@ class ChangeStore:
         except FileNotFoundError:
             return []
 
+    # -- what was run
+    def commands(self, project_id: str, session_id: str) -> dict[str, list[dict]]:
+        """By agent: ``turn`` and ``command`` of each, oldest first."""
+
+        try:
+            return json.loads((self._dir(project_id, session_id) / "commands.json").read_bytes())
+        except FileNotFoundError:
+            return {}
+
+    def save_commands(self, project_id: str, session_id: str, turn: int, ran: dict[str, list[str]]) -> None:
+        """All that ``ran`` in this turn so far, in place of what is kept of the turn: it may be read twice."""
+
+        kept = self.commands(project_id, session_id)
+        for agent, commands in ran.items():
+            before = [c for c in kept.get(agent, []) if c["turn"] != turn]
+            kept[agent] = [*before, *({"turn": turn, "command": c} for c in commands)][-COMMANDS:]
+        _save(self._dir(project_id, session_id) / "commands.json", json.dumps(kept, ensure_ascii=False).encode())
+
     def _read_state(self, project_id: str, session_id: str) -> dict:
         try:
             return json.loads((self._dir(project_id, session_id) / "state.json").read_bytes())
@@ -710,7 +731,7 @@ class ChangeStore:
     # -- the end
     def tidy(self, project_id: str, open_sessions: Iterable[str]) -> None:
         """Sessions that are over need no base, and only the last ones keep their changes. The names of old files
-        kept beside their place stay."""
+        kept beside their place stay, and so do the commands."""
 
         kept: dict[bool, int] = defaultdict(int)
         busy = {*open_sessions, *self.at_work}
@@ -724,9 +745,9 @@ class ChangeStore:
             kept[applied] += 1
             if state and kept[applied] <= KEEP:
                 continue
-            if not (path / "beside.json").exists():
+            if not any((path / name).exists() for name in STAYS):
                 shutil.rmtree(path, ignore_errors=True)
                 continue
             for other in path.iterdir():  # the user can still find the old files by their names
-                if other.name not in ("beside.json", "state.json"):
+                if other.name not in (*STAYS, "state.json"):
                     shutil.rmtree(other) if other.is_dir() else other.unlink()

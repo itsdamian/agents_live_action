@@ -676,3 +676,16 @@ def test_two_edits_of_one_file_are_both_kept(tmp_path, monkeypatch):
         w.apply()
     (name,) = w.store.beside("p", ID, w.root)
     assert w.files() == {"a": b"typed just now", "z": b"1", name: b"through an open handle"}
+
+
+def test_only_the_last_commands_are_kept_and_they_outlive_the_changes(tmp_path):
+    store = ChangeStore(tmp_path / "data")
+    for i in range(mod.KEEP + 2):
+        store.propose("p", f"{i:032d}", [], {})
+        store.save_commands("p", f"{i:032d}", 1, {"lead": [str(n) for n in range(mod.COMMANDS + 5)]})
+    store.tidy("p", [])
+    for i in range(mod.KEEP + 2):
+        kept = store.commands("p", f"{i:032d}")["lead"]
+        assert len(kept) == mod.COMMANDS and kept[-1] == {"turn": 1, "command": str(mod.COMMANDS + 4)}
+    assert sum(store.proposal("p", f"{i:032d}") is None for i in range(mod.KEEP + 2)) == 2
+    assert store.commands("p", "f" * 32) == {}

@@ -228,6 +228,7 @@ function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, 
 
 const isSessionTask = (detail: TaskDetailResponse) => detail.runs.some((r) => r.seats.some((s) => s.id === LEAD_ID));
 
+const COMMANDS_KEPT = 200; // backend/core/session/changes.py
 const PERSON_STATUS: Record<string, string> = { working: "工作中", done: "完成", failed: "失敗", stopped: "已停止" };
 
 /** Who did what in the newest session, and what each of them cost. */
@@ -248,10 +249,26 @@ function Team({ people }: { people: SessionPerson[] }) {
               <span>{p.input_tokens + p.output_tokens} tokens</span>
             </div>
             {p.summary !== "" && <p className={styles.summary}>{p.summary}</p>}
+            {p.commands.length > 0 && <Commands of={p} />}
           </li>
         ))}
       </ul>
     </>
+  );
+}
+
+function Commands({ of: { name, commands } }: { of: SessionPerson }) {
+  const turns = new Set(commands.map((c) => c.turn)).size > 1;
+  return (
+    <details className={styles.commands}>
+      <summary>執行過的指令（{commands.length}）</summary>
+      {commands.length >= COMMANDS_KEPT && <p className={ui.hint}>最多保留最後 {COMMANDS_KEPT} 個。</p>}
+      <ol aria-label={`${name}執行過的指令`} tabIndex={0}>
+        {commands.map((c, i) => (
+          <li key={i}>{turns && <span>第 {c.turn} 輪</span>}<code>{c.command}</code></li>
+        ))}
+      </ol>
+    </details>
   );
 }
 

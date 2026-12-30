@@ -113,6 +113,9 @@ test("[team]: a desk for each subagent; approved from the desk, the proposed not
   await page.locator(`button[data-task="${id}"]`).click();
   await page.getByRole("tab", { name: "分工" }).click();
   await expect(page.locator("[data-person]")).toHaveCount(4);
+  await page.locator('[data-person="lead"] summary').click();
+  await expect(page.getByRole("list", { name: "Lead執行過的指令" })).toContainText("執行專案測試");
+  await expect(page.locator('[data-person="fake-3"]')).toContainText("執行過的指令（1）");
 });
 
 test("[fix]: the system's own test fails once, the session repairs it, then it is your turn", async ({ page, request }) => {

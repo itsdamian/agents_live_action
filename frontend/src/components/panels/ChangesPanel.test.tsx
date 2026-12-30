@@ -141,3 +141,9 @@ it("a refusal carries the files in the way", async () => {
   const api = createApi(async () => new Response(JSON.stringify({ detail: "x", conflicts: ["a"] }), { status: 409, headers: { "Content-Type": "application/json" } }));
   await expect(api.approve("p", "t", { revision: "r" })).rejects.toMatchObject({ status: 409, conflicts: ["a"] });
 });
+
+it("offers no 復原 for a task whose old files are no longer kept", async () => {
+  open(over(), { status: "done", state: "applied", kept: false });
+  expect(await screen.findByText("也不能再從這裡復原", { exact: false })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "復原這些修改" })).toBeNull();
+});

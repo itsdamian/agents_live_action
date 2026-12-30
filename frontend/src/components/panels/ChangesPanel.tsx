@@ -151,7 +151,7 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
           ))}
         </ul>
       )}
-      {!changes.kept && files.length > 0 && <p className={ui.hint}>這張任務比較舊，只留下檔案清單，逐行差異已經清掉。</p>}
+      {!changes.kept && files.length > 0 && <p className={ui.hint}>這張任務比較舊，只留下檔案清單，逐行差異已經清掉{where === "applied" && "，也不能再從這裡復原"}。</p>}
       {skipped.length > 0 && (
         <section className={styles.skipped} aria-label="沒有列入的檔案">
           <p>這些檔案不會寫入專案：</p>
@@ -197,7 +197,7 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
         <RedoForm budget={changes.budget_usd} busy={busy} onCancel={() => setRedo(false)}
           onSend={(note, budget) => void decide(() => env.api.reject(project, taskId, note, budget))} />
       )}
-      {over && where === "applied" && (
+      {over && where === "applied" && changes.kept && (
         <div className={`${ui.actions} ${styles.decide}`}>
           <button type="button" className={ui.btn} disabled={busy} onClick={() => setAsking("undo")}>復原這些修改</button>
         </div>

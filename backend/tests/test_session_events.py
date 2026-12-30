@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
 
-from core.session.events import ACTION_MAX, MAX_LINE, OutputReader, parse
+from core.session.events import ACTION_MAX, COMMAND_MAX, MAX_LINE, OutputReader, parse
 from core.session.secrets import HIDDEN, has_secret, hide
 
 FIXTURES = Path(__file__).parent / "fixtures" / "session"
@@ -104,3 +105,45 @@ def test_secrets_are_seen(text):
 ])
 def test_ordinary_text_stays(text):
     assert hide(text) == text
+
+
+def test_the_whole_command_is_told_beside_the_short_action():
+    reader = OutputReader()
+    long = "pytest -q " + "a" * 200 + "\n# API_KEY=abcdef123456"
+    (event,) = reader.feed(tool("Bash", "a1", command=long, description="Run the tests"))
+    assert event.command.startswith("pytest -q " + "a" * 200 + "\n") and "abcdef" not in event.command
+    (event,) = reader.feed(tool("Bash", command="y" * 9000))
+    assert len(event.command) == COMMAND_MAX
+    others = reader.feed(tool("Read", file_path="a") + tool("Bash") + tool("Bash", command=5))
+    assert [e.command for e in others] == ["", "", ""]
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("curl -u admin:hunter2secret https://x", "hunter2secret"), ("curl --user 'admin:hunter2 x' https://x", "hunter2"),
+    ("psql postgres://bob:pw@db/app", "pw@"), ("redis-cli -u redis://:s3cr@cache", "s3cr"),
+    ("mysql -u root -pS3cret app", "S3cret"), ("mysqldump -h db -p'S3 cret' app", "S3 cret"),
+    ("curl -H 'Authorization: Basic YWRtaW46aHVudGVy'", "YWRt"), ("curl -H 'Authorization: token abcdef99'", "abcdef99"),
+    ("deploy --token abcdef99 --yes", "abcdef99"), ("login --db-password 'abc def' now", "abc def"), ("x --api-key abcdef99", "abcdef99"),
+    ("API_KEY='abc def ghi123' run", "ghi123"), ('PASSWORD="correct horse battery" run', "horse"),
+    ("aws configure set aws_secret_access_key wJalrXUtnFEMI", "wJalr"),
+])
+def test_passwords_in_commands_are_hidden(text, secret):
+    assert has_secret(text) and secret not in hide(text) and HIDDEN in hide(text)
+
+
+@pytest.mark.parametrize("text", [
+    "docker run -u 1000:1000 app", "git push -u origin:main".replace("origin:main", "origin main"), "curl http://localhost:8080/a@b",
+    "psql postgres://$USER:$PASS@db", "curl -u $USER:$PASS x", "deploy --token $TOKEN", "deploy --token <token>", "tool --password --yes",
+    "mkdir -p src/app", "mysql -p app", "python -m pytest -k token tests", "用 --token 參數傳入", "API_KEY='' run", 'PASSWORD="$PW" run',
+    "git clone git@github.com:me/app.git", "Authorization: Bearer $TOKEN",
+])
+def test_ordinary_commands_are_left_alone(text):
+    assert hide(text) == text
+
+
+@pytest.mark.parametrize("part", ["token", "a-", "_", "curl -u ", "mysql ", "--token ", "://", "password=", "curl -u a", "bearer ", "authorization: ", "密碼", "'"])
+def test_a_long_text_does_not_hold_up_the_backend(part):
+    reader = OutputReader()
+    before = time.perf_counter()
+    reader.feed(tool("Bash", command=part * 500_000))
+    assert time.perf_counter() - before < 1

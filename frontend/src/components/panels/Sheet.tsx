@@ -31,9 +31,15 @@ export function Sheet({ title, onClose, children }: SheetProps) {
     const el = ref.current;
     if (!el) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const around: HTMLElement[] = []; // what holds the opener, inside out: it may be gone by then
+    for (let up = previous?.parentElement; up && up !== document.body; up = up.parentElement) around.push(up);
     (openedFull.current ? (focusableIn(el)[0] ?? el) : el).focus();
     return () => {
-      if (previous && document.contains(previous)) previous.focus();
+      if (previous?.isConnected) return previous.focus();
+      const holder = around.find((up) => up.isConnected);
+      if (!holder) return;
+      if (!holder.hasAttribute("tabindex")) holder.tabIndex = -1; // never another control: a second Enter would press it
+      holder.focus({ preventScroll: true });
     };
   }, []);
 

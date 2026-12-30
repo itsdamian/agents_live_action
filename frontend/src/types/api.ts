@@ -185,6 +185,8 @@ export interface SessionPerson {
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
+  /** What it ran in the shell, oldest first; the last 200. */
+  commands: { turn: number; command: string }[];
 }
 
 export interface ProjectNote {
