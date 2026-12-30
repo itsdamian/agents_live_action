@@ -21,6 +21,9 @@ test.beforeEach(async ({ page }) => {
 });
 
 const desk = (page: Page, name: string) => page.getByRole("group", { name: new RegExp(`^${name}：`) });
+// A command's text stays for MOCK_STEP_DELAY_MS (0.4 s), and toContainText looks only once a second.
+const says = (page: Page, name: string, text: string) =>
+  expect.poll(() => desk(page, name).textContent(), { intervals: [50] }).toContain(text);
 const stat = async (page: Page, id: string) => Number(await page.getByTestId(`stat-${id}`).textContent());
 
 async function open(page: Page) {
@@ -82,10 +85,9 @@ test("dispatch: per-command progress, one failed pass reworked, then done", asyn
   await expect(page.getByText(`任務「${TITLE}」已派出。`)).toBeVisible();
 
   // The commands go by one at a time (each waits MOCK_STEP_DELAY_MS), with the status line saying so.
-  const runner = desk(page, "執行");
-  await expect(runner).toContainText("執行 `go build ./...`（2/4）");
-  await expect(runner).toContainText("沙盒執行中");
-  await expect(runner).toContainText("執行 `go test ./...`（4/4）");
+  await says(page, "執行", "執行 `go build ./...`（2/4）");
+  await says(page, "執行", "沙盒執行中");
+  await says(page, "執行", "執行 `go test ./...`（4/4）");
 
   // The first pass fails: SWE is sent back, the second pass passes, QA finishes.
   await expect.poll(() => stat(page, "reworks")).toBeGreaterThanOrEqual(1);
@@ -166,8 +168,8 @@ test("dispatch with two run seats: Go then Java, each its own commands", async (
   await page.getByLabel("標題").fill(JAVA_TITLE);
   await page.getByRole("radio", { name: "不用" }).check();
   await page.getByRole("button", { name: "派出任務" }).click();
-  await expect(desk(page, "執行")).toContainText("go test ./...");
-  await expect(desk(page, "Java 執行")).toContainText("mvn");
+  await says(page, "執行", "go test ./...");
+  await says(page, "Java 執行", "mvn");
   await expect.poll(() => stat(page, "completed"), { timeout: 90_000 }).toBe(done + 1);
 });
 
