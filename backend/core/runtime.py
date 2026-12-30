@@ -57,6 +57,9 @@ from core.pipeline import (
     PipelineOrchestrator,
 )
 from core.project_pipelines import ProjectPipelines
+from core.session.orchestrator import SessionOrchestrator
+from core.session.prompts import roles
+from core.session.service import MOCK_MODEL, SessionService
 from core.project_scanner import (
     DEFAULT_PROJECTS_DIR,
     detect_structure,
@@ -71,6 +74,7 @@ from core.stores import (
     ProjectRepository,
     ProposalRepository,
     RunRepository,
+    SessionRepository,
     TaskRepository,
     UsageRepository,
 )
@@ -105,6 +109,7 @@ from models.lineup import (
     validate_route,
 )
 from models.project import Project
+from models.session_line import LEAD_ID, session_lineup, session_settings, validate_mode, validate_session
 from models.task import Approval, Priority, Status, Task
 
 logger = logging.getLogger(__name__)
@@ -173,20 +178,29 @@ class LineupRequestError(Exception):
 _CREATE_FIELDS = frozenset({"display_name", "duty", "prompt", "kind", "look", "llm", "id", "after", "pipeline_id"})
 _UPDATE_FIELDS = frozenset({"display_name", "duty", "prompt", "kind", "look", "llm"})
 _BUILTIN_UPDATE_FIELDS = frozenset({"prompt", "llm"})
-_PIPELINE_CREATE_FIELDS = frozenset({"id", "name", "seats", "route"})
-_PIPELINE_UPDATE_FIELDS = frozenset({"name", "seats", "route"})
+_PIPELINE_CREATE_FIELDS = frozenset({"id", "name", "seats", "route", "mode", "session"})
+_PIPELINE_UPDATE_FIELDS = frozenset({"name", "seats", "route", "mode", "session"})
+SWEEP_EVERY_S = 600  # what sessions left at the runner and the gateway
 PIPELINE_NAME_MAX = 40
 
 
-def _pipeline_field_errors(payload: dict, *, need_all: bool) -> list[dict]:
-    """Shape errors of a line's ``name`` / ``seats`` (each checked when present or required)."""
+def _pipeline_field_errors(payload: dict, *, need_all: bool, was: str = "seats") -> list[dict]:
+    """Shape errors of a line's ``name`` / ``seats`` (each checked when present or required) and of its mode
+    (``was``: the one it has now)."""
 
-    errors = []
+    mode = payload.get("mode", was)
+    errors = validate_mode(mode)
+    if mode == "session":
+        errors += validate_session(payload.get("session"))
+        if "seats" in payload:
+            errors.append({"field": "seats", "message": "session 線由 lead 分工，沒有座位可以設定"})
+    elif payload.get("session") is not None:
+        errors.append({"field": "session", "message": "只有 mode 是 session 的線才有 session 設定"})
     if need_all or "name" in payload:
         name = payload.get("name")
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > PIPELINE_NAME_MAX:
             errors.append({"field": "name", "message": f"線的名稱要 1–{PIPELINE_NAME_MAX} 個字"})
-    if need_all or "seats" in payload:
+    if mode != "session" and (need_all or was != mode or "seats" in payload):
         seats = payload.get("seats")
         if not isinstance(seats, list) or not all(isinstance(x, str) for x in seats):
             errors.append({"field": "seats", "message": "seats 必須是 agent id 的清單"})
@@ -250,6 +264,7 @@ class FactoryRuntime:
         runner: Runner | None = None,
         import_repo: ImportRepository | None = None,
         proposal_repo: ProposalRepository | None = None,
+        session_repo: SessionRepository | None = None,
     ) -> None:
         """Args beyond ``projects_dir`` are for DB mode (``TASK_STORE=db``).
 
@@ -291,6 +306,9 @@ class FactoryRuntime:
         # Staffing proposals (plan section 8, D19); the service is built when it is first used.
         self.proposal_repo = proposal_repo
         self._staffing = None
+        # Session lines (specs/claude-session-lines); None in file mode.
+        self.sessions = None if session_repo is None else SessionService(session_repo)
+        self._session_task: asyncio.Task | None = None
         # DB mode with a lineup repository: the roster as stored, every agent instance by id and
         # the default pipeline's name, per project (kept current by every roster change).
         self._rosters: dict[str, list[AgentRecord]] = {}
@@ -402,6 +420,8 @@ class FactoryRuntime:
             self._schedule_init(project_id)
         self._deferred_init.clear()
         await self.wait_ready()  # DB mode: import, recover and enqueue before serving
+        if self.sessions is not None:
+            self._session_task = asyncio.create_task(self._watch_sessions(self.sessions), name="session-monitor")
 
         self.devops_agent = DevOpsAgent(
             on_alert=self._on_devops_alert,
@@ -443,6 +463,11 @@ class FactoryRuntime:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._runner_task
             self._runner_task = None
+        if self._session_task is not None:
+            self._session_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._session_task
+            self._session_task = None
 
         for future in self._init_futures.values():
             future.cancel()
@@ -451,6 +476,8 @@ class FactoryRuntime:
         for orchestrator in self.orchestrators.values():
             await orchestrator.stop()
         self.orchestrators.clear()
+        if self.sessions is not None:
+            await self.sessions.close()
         if self.usage_tracker.unsaved_count:  # usage a failed write kept: one more try (plan D20)
             await self.usage_tracker.aflush()
         if self._checkpointer_stack is not None:  # after the workers: no graph uses it any more
@@ -503,6 +530,69 @@ class FactoryRuntime:
                 self._runner_ok = await asyncio.to_thread(self._probe_runner)
 
         self._runner_task = asyncio.create_task(loop(), name="runner-monitor")
+
+    # -- session lines (specs/claude-session-lines) ---------------------------------------------------
+
+    def session_status(self) -> dict:
+        """Whether a line can run as sessions here, for ``/api/health``: ``{"mode", "ok", "reason"}``."""
+
+        if self.sessions is None or not self._lineup_in_db():
+            return {"mode": "off", "ok": False, "reason": "需要 TASK_STORE=db"}
+        return self.sessions.status()
+
+    async def _watch_sessions(self, service: SessionService) -> None:
+        """What is left of old sessions goes at once and then every ``SWEEP_EVERY_S``; the state every 10 s."""
+
+        async def projects() -> list[str]:
+            return list(self.orchestrators)
+
+        n = 0
+        while True:
+            try:
+                await service.probe()
+                if n % (SWEEP_EVERY_S // 10) == 0:
+                    await service.sweep(projects)
+            except Exception as e:  # noqa: BLE001 - tried again
+                logger.warning("Looking after the sessions failed: %s", e)
+            n += 1
+            await asyncio.sleep(10)
+
+    def _session_orchestrator(self, project_id: str, pipeline_id: str, settings: dict | None) -> SessionOrchestrator:
+        service, path = self.sessions, self.project_path(project_id)
+
+        def model() -> str:
+            llm = self.project_llm(project_id)
+            return llm["model"] if isinstance(llm, dict) and llm.get("provider") == "anthropic" else MOCK_MODEL
+
+        async def run_id(task_id: str) -> int | None:
+            run = await self.run_repo.find_open_run(project_id, task_id) if self.run_repo is not None else None
+            return None if run is None else run.id
+
+        async def own_agents() -> dict[str, dict]:
+            leaving = self._leaving.get(project_id, set())
+            return roles(r for r in self._rosters.get(project_id, []) if r.id not in leaving)
+
+        return SessionOrchestrator(
+            project_id, path, pipeline_id=pipeline_id, settings=settings, sessions=service.repo,
+            space=lambda task, record: service.space(task, record, path, self.execution_settings(project_id), self.runner),
+            default_model=model, roles=own_agents, run_id=run_id, usage_tracker=self.usage_tracker,
+            on_event=self._make_event_forwarder(project_id, pipeline_id), task_repo=self.task_repo,
+            on_live_event=self._make_live_forwarder(project_id, pipeline_id))
+
+    def _session_line_problem(self, project_id: str) -> str | None:
+        """Why the project can not have a session line now."""
+
+        if any(r.id == LEAD_ID for r in self._rosters.get(project_id, [])):
+            return f"這個專案已經有 id 是「{LEAD_ID}」的 agent，請先刪除或換一個 id"
+        status = self.session_status()
+        return None if status["ok"] else f"現在不能使用 session 線：{status['reason']}"
+
+    async def stop_task(self, project_id: str, task_id: str) -> None:
+        """``POST /tasks/{id}/stop``: ``ValueError`` when no session is working on the task."""
+
+        await self.wait_ready(project_id)
+        if not await self.orchestrators[project_id].stop_task(task_id):
+            raise ValueError(f"No session is working on task {task_id}")
 
     def execution_settings(self, project_id: str) -> ExecutionSettings:
         """The project's execution settings (disabled defaults when it has none)."""
@@ -684,6 +774,7 @@ class FactoryRuntime:
             )
 
         orchestrator = ProjectPipelines(project_id, line_orchestrator, default_pipeline_id=DEFAULT_PIPELINE_ID)
+        orchestrator.session_factory = lambda pid, settings: self._session_orchestrator(project_id, pid, settings)
         orchestrator.agents_for = lambda pid, given: self._agents_for_line(project_id, pid, given)
         self.orchestrators[project_id] = orchestrator
         if self._lineup_in_db():
@@ -743,6 +834,7 @@ class FactoryRuntime:
             PgProjectRepository,
             PgProposalRepository,
             PgRunRepository,
+            PgSessionRepository,
             PgTaskRepository,
             PgUsageRepository,
         )
@@ -764,6 +856,8 @@ class FactoryRuntime:
             self.import_repo = PgImportRepository(sessions)
         if self.proposal_repo is None:
             self.proposal_repo = PgProposalRepository(sessions)
+        if self.sessions is None:
+            self.sessions = SessionService(PgSessionRepository(sessions))
         if self._usage_store is None:
             # Creating an engine does not connect; the first query does (in _ensure_usage_loaded).
             self._sync_engine = create_sync_engine_for(config.get_database_url())
@@ -895,6 +989,8 @@ class FactoryRuntime:
         for path in await asyncio.to_thread(watcher.existing_task_files):
             await importer.import_file(path)
         await self._recover_in_flight(project_id)
+        if self.sessions is not None:
+            await self.sessions.close_lost(project_id, orchestrator.sessions_taken_up)
         if self.run_repo is not None:
             lines: dict[str, str] = {}
             for run in await self.run_repo.list_project_runs(project_id):  # newest run first per task
@@ -943,7 +1039,11 @@ class FactoryRuntime:
             await self.lineup_repo.save_pipeline(project_id, record)
             records = [record, *[r for r in records if r.id != DEFAULT_PIPELINE_ID]]
         lineups: list[Lineup] = []
+        sessions = {r.id: r.session for r in records if r.mode == "session"} if self.sessions is not None else {}
         for record in records:
+            if record.id in sessions:
+                lineups.append(session_lineup(record.id, session_settings(record.session)))
+                continue
             try:
                 lineup = self._lineup_of(project_id, record.seats, record.id, leaving_ok=True)
                 if errors := lineup_errors(lineup):
@@ -960,7 +1060,7 @@ class FactoryRuntime:
         kept = {lineup.pipeline_id for lineup in lineups}
         self._pipeline_names[project_id] = {r.id: r.name for r in records if r.id in kept}
         orchestrator.adopt_lines(lineups, self._agent_instances[project_id],
-                                 routes={r.id: r.route for r in records})
+                                 routes={r.id: r.route for r in records}, sessions=sessions)
         return {r.id: r.pending_seats for r in records if r.id in kept and r.pending_seats is not None}
 
     async def _apply_stored_pending(self, project_id: str, orchestrator, seat_ids,
@@ -1260,9 +1360,9 @@ class FactoryRuntime:
             if stored is None or not self._has_line(orchestrator, pipeline_id):
                 raise KeyError(pipeline_id)
             errors = _field_errors(payload, _PIPELINE_UPDATE_FIELDS)
-            errors += _pipeline_field_errors(payload, need_all=False)
+            errors += _pipeline_field_errors(payload, need_all=False, was=stored.mode)
             if not errors and not set(payload) & _PIPELINE_UPDATE_FIELDS:
-                errors.append({"field": "seats", "message": "至少要改 seats、name、route 其中一項"})
+                errors.append({"field": "seats", "message": "至少要改 seats、name、route、mode、session 其中一項"})
             if "route" in payload:
                 errors += validate_route(payload["route"], is_default=stored.is_default)
             if errors:
@@ -1275,6 +1375,19 @@ class FactoryRuntime:
             name = payload["name"].strip() if "name" in payload else stored.name
             route = payload["route"] if "route" in payload else stored.route
             effective = "now"
+            mode = payload.get("mode", stored.mode)
+            if mode != stored.mode:
+                session = payload.get("session")
+                await self._change_mode(project_id, orchestrator, stored, lineup, replace(
+                    stored, name=name, route=route, mode=mode, session=session, pending_seats=None,
+                    seats=(LEAD_ID,) if lineup is None else lineup.ids))
+                return self._pipeline_view(project_id, pipeline_id), effective
+            if "session" in payload and mode == "session":
+                stored = replace(stored, session=payload["session"])
+                await self.lineup_repo.save_pipeline(project_id, stored)
+                orchestrator.session_line(pipeline_id).configure(stored.session)
+                if orchestrator.busy_task_id(pipeline_id) is not None:
+                    effective = "next_task"
             if "name" in payload or "route" in payload:
                 await self.lineup_repo.save_pipeline(project_id, replace(stored, name=name, route=route))
                 self._pipeline_names.setdefault(project_id, {})[pipeline_id] = name
@@ -1285,6 +1398,31 @@ class FactoryRuntime:
             else:
                 await orchestrator.announce_line(pipeline_id, name, self.roster_views(project_id))
         return self._pipeline_view(project_id, pipeline_id), effective
+
+    async def _change_mode(self, project_id: str, orchestrator, old: PipelineRecord, lineup: Lineup | None,
+                           new: PipelineRecord) -> None:
+        """A line of seats becomes a session line or back; only while it is idle (plan S1)."""
+
+        if new.mode == "session":
+            if problem := self._session_line_problem(project_id):
+                raise LineupRequestError(409, problem)
+            lineup = session_lineup(new.id, session_settings(new.session))
+        if busy := orchestrator.busy_task_id(new.id):
+            raise LineupRequestError(409, f"任務 {busy} 正在這條線上，做完之後再切換模式")
+        await self.lineup_repo.save_pipeline(project_id, new)
+        self._pipeline_names.setdefault(project_id, {})[new.id] = new.name
+        orchestrator.set_route(new.id, new.route)
+        try:
+            await orchestrator.replace_line(
+                lineup, self._agent_instances[project_id], name=new.name, mode=new.mode, session=new.session,
+                roster=self.roster_views(project_id))
+        except ValueError:  # a task began while the row was written
+            await self.lineup_repo.save_pipeline(project_id, old)
+            self._pipeline_names[project_id][new.id] = old.name
+            orchestrator.set_route(new.id, old.route)
+            raise LineupRequestError(409, "這條線有任務正在開始，做完之後再切換模式") from None
+        await self._finish_leaving(project_id)  # an agent leaving that only sat here goes now
+        logger.info("Project %s: line %s is now of mode %s", project_id, new.id, new.mode)
 
     async def add_pipeline(self, project_id: str, payload) -> dict:
         """``POST /pipelines``: a new line (never the default), usable at once: its PipelineView.
@@ -1314,15 +1452,21 @@ class FactoryRuntime:
                 raise LineupRequestError(409, f"線的 id「{pipeline_id}」已經有了")
             if len(orchestrator.lines) >= MAX_PIPELINES:
                 raise LineupRequestError(409, f"一個專案最多 {MAX_PIPELINES} 條線，請先刪掉一條")
-            lineup = self._lineup_of(project_id, payload["seats"], pipeline_id)
-            if seat_errors := lineup_errors(lineup):
-                raise InvalidLineup(seat_errors)
+            mode, session = payload.get("mode", "seats"), payload.get("session")
+            if mode == "session":
+                if problem := self._session_line_problem(project_id):
+                    raise LineupRequestError(409, problem)
+                lineup = session_lineup(pipeline_id, session_settings(session))
+            else:
+                lineup = self._lineup_of(project_id, payload["seats"], pipeline_id)
+                if seat_errors := lineup_errors(lineup):
+                    raise InvalidLineup(seat_errors)
             name, route = payload["name"].strip(), payload.get("route")
             await self.lineup_repo.save_pipeline(
-                project_id, PipelineRecord(pipeline_id, name, False, lineup.ids, route=route))
+                project_id, PipelineRecord(pipeline_id, name, False, lineup.ids, route=route, mode=mode, session=session))
             try:
                 await orchestrator.add_line(lineup, self._agent_instances[project_id], name=name, route=route,
-                                            roster=self.roster_views(project_id))
+                                            roster=self.roster_views(project_id), mode=mode, session=session)
             except BaseException:
                 await self.lineup_repo.delete_pipeline(project_id, pipeline_id)
                 raise
@@ -1440,6 +1584,10 @@ class FactoryRuntime:
 
     async def _request_lineup(self, project_id: str, orchestrator, seat_ids,
                               pipeline_id: str = DEFAULT_PIPELINE_ID) -> str:
+        if orchestrator.session_line(pipeline_id) is not None:  # no seats, but its lead may use the agents
+            await orchestrator.announce_line(
+                pipeline_id, self._pipeline_names[project_id][pipeline_id], self.roster_views(project_id))
+            return "now"
         lineup = self._lineup_of(project_id, seat_ids, pipeline_id)
         return await orchestrator.request_lineup(
             lineup, self._agent_instances[project_id], roster=self.roster_views(project_id)
@@ -1543,7 +1691,8 @@ class FactoryRuntime:
                 seats.insert(0 if after is None else seats.index(after) + 1, agent_id)
             record = AgentRecord(agent_id, False, payload["kind"], payload["display_name"], payload["duty"],
                                  payload["look"], payload.get("prompt") or "", llm=payload.get("llm"))
-            seat_errors = self._seat_errors(project_id, seats, extra=record)
+            on_seats = orchestrator.session_line(pipeline_id) is None  # else the agent is only there for the lead
+            seat_errors = self._seat_errors(project_id, seats, extra=record) if on_seats else []
             if seat_errors:
                 raise LineupRequestError(422, "這個座位排不進去", seat_errors)
             if not await self.lineup_repo.insert_agent(project_id, record):
@@ -1680,13 +1829,20 @@ class FactoryRuntime:
             if busy_removed := [pid for pid in removed if pid in busy]:
                 raise LineupRequestError(409, f"任務 {busy[busy_removed[0]]} 正在線「{busy_removed[0]}」上，"
                                               "這份 YAML 會刪掉這條線，請等任務做完")
+            changed = {p.id for p in plan.pipelines if p.id in current
+                       and (p.mode == "session") != (orchestrator.session_line(p.id) is not None)}
+            if busy_changed := sorted(changed & set(busy)):
+                raise LineupRequestError(409, f"任務 {busy[busy_changed[0]]} 正在線「{busy_changed[0]}」上，"
+                                              "這份 YAML 會切換它的模式，請等任務做完")
+            if any(p.mode == "session" for p in plan.pipelines) and not self.session_status()["ok"]:
+                raise LineupRequestError(409, f"現在不能使用 session 線：{self.session_status()['reason']}")
             problem = self._kind_change_problem(
                 project_id, orchestrator, {r.id: r.kind for r in plan.agents if not r.builtin})
             if problem is not None:
                 raise LineupRequestError(409, problem)
             # The table keeps the seats that run now on an existing line; request_lineup records the
             # new ones. A new line is stored as it comes and added once the roster is rebuilt.
-            stored = [replace(p, seats=current[p.id].ids, pending_seats=None) if p.id in current else p
+            stored = [replace(p, seats=current[p.id].ids, pending_seats=None) if p.id in current.keys() - changed else p
                       for p in plan.pipelines]
             # Custom agents the running seats still need but the import drops stay (leaving)
             # until the new seats are applied, like a DELETE.
@@ -1704,14 +1860,21 @@ class FactoryRuntime:
             await self._refresh_roster(project_id)
             effective = "now"
             for p in plan.pipelines:
-                if p.id in current:
+                lineup = (session_lineup(p.id, session_settings(p.session)) if p.mode == "session"
+                          else self._lineup_of(project_id, p.seats, p.id))
+                if p.id in changed:
+                    orchestrator.set_route(p.id, p.route)
+                    await orchestrator.replace_line(lineup, self._agent_instances[project_id], name=p.name, mode=p.mode,
+                                                    session=p.session, roster=self.roster_views(project_id))
+                elif p.id in current:
+                    if p.mode == "session":
+                        orchestrator.session_line(p.id).configure(p.session)
                     if await self._request_lineup(project_id, orchestrator, p.seats, p.id) == "next_task":
                         effective = "next_task"
                     orchestrator.set_route(p.id, p.route)
                 else:
-                    await orchestrator.add_line(self._lineup_of(project_id, p.seats, p.id),
-                                                self._agent_instances[project_id], name=p.name, route=p.route,
-                                                roster=self.roster_views(project_id))
+                    await orchestrator.add_line(lineup, self._agent_instances[project_id], name=p.name, route=p.route,
+                                                roster=self.roster_views(project_id), mode=p.mode, session=p.session)
             await self._finish_leaving(project_id)
             return {"agents": self.roster_views(project_id), "pipelines": self.pipeline_views(project_id)}, effective
 
@@ -1720,7 +1883,9 @@ class FactoryRuntime:
     async def staffing_service(self, project_id: str):
         """The staffing service, once the project is ready for roster changes (else 409)."""
 
-        await self._writable(project_id)
+        orchestrator = await self._writable(project_id)
+        if orchestrator.session_line(orchestrator.default_pipeline_id) is not None:
+            raise LineupRequestError(409, "預設線是 session 線，由 lead 自己決定分工，不需要評估編制")
         if self.proposal_repo is None:
             raise LineupRequestError(409, "沒有提案資料表，不能評估編制")
         if self._staffing is None:
@@ -1775,6 +1940,8 @@ class FactoryRuntime:
 
         orchestrator = await self._writable(project_id)
         line = orchestrator.default_pipeline_id
+        if orchestrator.session_line(line) is not None:
+            raise LineupRequestError(409, "預設線現在是 session 線，不能套用編制提案")
         seat_ids = [s["id"] for s in seats]
         async with self._lock_for(project_id):
             before = self._rosters[project_id]
@@ -1879,6 +2046,8 @@ class FactoryRuntime:
                 # Several lines (plan 10.1; Task 43).
                 "is_default": orchestrator is None or lineup.pipeline_id == orchestrator.default_pipeline_id,
                 "route": None if orchestrator is None else orchestrator.route_of(lineup.pipeline_id),
+                **(line.view() | {"running": line.now()} if orchestrator is not None and (
+                    line := orchestrator.session_line(lineup.pipeline_id)) else {}),
             })
         return views
 

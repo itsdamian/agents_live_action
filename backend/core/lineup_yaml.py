@@ -25,6 +25,7 @@ from core.agent_config import AGENTS_DIRNAME, DEFAULT_AGENT_CONFIGS
 from core.llm_client import ANTHROPIC_MODELS
 from core.stores import AgentRecord, LineupRepository, PipelineRecord, ProjectRepository
 from models.agent import AgentConfig
+from models.session_line import LEAD_ID, validate_mode, validate_session
 from models.lineup import (
     AGENT_ID_RE,
     BUILTIN_SEATS,
@@ -195,6 +196,7 @@ def export_yaml(agents: Sequence[AgentRecord], pipelines: Sequence[PipelineRecor
         "agents": entries,
         "settings": {"llm": project_llm},
         "pipelines": [{"id": p.id, "name": p.name, "default": p.is_default, "seats": list(p.seats),
+                       **({"mode": p.mode, "session": p.session} if p.mode != "seats" else {}),
                        **({"route": p.route} if p.route else {})}
                       for p in pipelines],
     }
@@ -330,7 +332,14 @@ def _parse_pipelines(entries, agents: list[AgentRecord], errors: list[dict]) -> 
             problems.append(_err(f"{where}.id", f"線的 id「{pid}」重複"))
         if not isinstance(name, str) or not name.strip():
             problems.append(_err(f"{where}.name", "線的名稱不能是空的"))
-        if not isinstance(seats, list) or not all(isinstance(s, str) for s in seats):
+        mode, session = entry.get("mode", "seats"), entry.get("session")
+        problems += _prefixed(where, validate_mode(mode))
+        if mode == "session":  # its one seat is fixed
+            seats = [LEAD_ID]
+            problems += _prefixed(where, validate_session(session))
+        elif session is not None:
+            problems.append(_err(f"{where}.session", "只有 mode 是 session 的線才有 session 設定"))
+        elif not isinstance(seats, list) or not all(isinstance(s, str) for s in seats):
             problems.append(_err(f"{where}.seats", "seats 必須是 agent id 的清單"))
         else:
             problems += _prefixed(where, validate_lineup(seats, roster))
@@ -340,7 +349,8 @@ def _parse_pipelines(entries, agents: list[AgentRecord], errors: list[dict]) -> 
             errors += problems
             continue
         seen.add(pid)
-        pipelines.append(PipelineRecord(pid, name, entry.get("default") is True, tuple(seats), route=route))
+        pipelines.append(PipelineRecord(pid, name, entry.get("default") is True, tuple(seats), route=route,
+                                        mode=mode, session=session))
     if pipelines and sum(p.is_default for p in pipelines) != 1:
         errors.append(_err("pipelines", "必須剛好有一條預設線（default: true）"))
     return pipelines

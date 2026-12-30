@@ -187,7 +187,7 @@ async def put_pipeline(project_id: str, pipeline_id: str, request: Request):
             raise LineupRequestError(409, problem)
         body = await _json_body(request)
         seats = body.get("seats") if isinstance(body, dict) else None
-        if not isinstance(body, dict) or ("seats" in body or not {"name", "route"} & set(body)) and (
+        if not isinstance(body, dict) or ("seats" in body or not {"name", "route", "mode", "session"} & set(body)) and (
                 not isinstance(seats, list) or not all(isinstance(s, str) for s in seats)):
             raise LineupRequestError(422, "seats 必須是 agent id 的清單",
                                      [{"field": "seats", "message": "seats 必須是 agent id 的清單"}])

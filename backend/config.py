@@ -145,6 +145,16 @@ def get_runner_token_file() -> str:
     return (os.environ.get("RUNNER_TOKEN_FILE") or "").strip() or DEFAULT_RUNNER_TOKEN_FILE
 
 
+def get_gateway_url() -> str:
+    """``GATEWAY_URL``: the admin side of the gateway that holds the API key of session lines."""
+
+    return (os.environ.get("GATEWAY_URL") or "").strip().rstrip("/")
+
+
+def get_gateway_secret_file() -> str:
+    return (os.environ.get("GATEWAY_SECRET_FILE") or "").strip() or "/run/gateway-secret/token"
+
+
 DEFAULT_RUNNER_TTL_MARGIN_S = 120
 MIN_RUNNER_TTL_MARGIN_S = 4  # the runner refuses a sandbox TTL under 5 s (settings total timeout is at least 1 s)
 

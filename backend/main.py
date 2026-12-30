@@ -88,6 +88,7 @@ def create_app(projects_dir: str | None = None) -> FastAPI:
             "force_mock": config.is_force_mock(),
             "providers": [p.name for p in config.get_configured_providers()],
             "runner": app.state.runtime.runner_status(),
+            "sessions": app.state.runtime.session_status(),
         }
 
     return app

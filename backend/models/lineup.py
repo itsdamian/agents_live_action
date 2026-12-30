@@ -33,6 +33,7 @@ AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,23}\Z")
 RESERVED_IDS = frozenset({
     "pm", "swe", "qa", "devops",
     "intake", "gate_enter", "gate_wait", "gate_exit", "rework", "done", "fail",
+    "lead",  # the one seat of a session line
     "start", "end", "main", "agents", "pipelines", "history", "new", "export", "import",
 })
 

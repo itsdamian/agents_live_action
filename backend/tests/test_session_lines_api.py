@@ -1,0 +1,342 @@
+"""Session lines in the whole backend: REST, snapshot, restart and what is left behind (specs/claude-session-lines,
+Task 17). In-memory repositories and Mock sessions; the runner and the gateway are a stub transport."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime
+
+import httpx
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+import config
+from core.execution.runner_client import FakeRunner
+from core.runtime import FactoryRuntime
+from core.session.fake import FakeSession
+from core.session.service import NOT_TAKEN_UP, SessionService
+from core.stores import AgentRecord, SessionRecord
+from core.stores.memory import InMemorySessionRepository
+from main import create_app
+from tests.test_execution_api import (  # noqa: F401  (the env fixture comes with the module)
+    PROJECT,
+    World,
+    _env,
+    _project,
+    _url,
+    go_settings,
+    wait_status,
+)
+
+pytestmark = pytest.mark.skipif(
+    config.get_pipeline_engine() != "langgraph", reason="lines are written only with the graph engine")
+
+AI = {"id": "ai", "name": "AI 線", "mode": "session"}
+DESIGNER = {"id": "designer", "display_name": "設計師", "duty": "畫介面", "kind": "make", "look": "beret", "prompt": "你是設計師。"}
+
+
+class SessionWorld(World):
+    def __init__(self):
+        super().__init__(FakeRunner(step_delay_ms=0))
+        self.sessions = InMemorySessionRepository()
+
+    def app(self, root):
+        app = create_app(projects_dir=str(root))
+        app.state.runtime = FactoryRuntime(
+            projects_dir=root, task_store="db", task_repo=self.tasks, run_repo=self.runs, project_repo=self.projects,
+            lineup_repo=self.lineups, checkpointer=self.saver, runner=self.runner, session_repo=self.sessions)
+        return app
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setenv("FORCE_MOCK", "true")
+    monkeypatch.setattr("core.session.service.FakeSession", _quick)
+    _project(tmp_path)
+    return SessionWorld()
+
+
+def _quick(task, record):
+    return FakeSession(task, record, pace=0.3 if "[slow]" in task.title else 0.01)
+
+
+def _lines(client):
+    return {p["id"]: p for p in client.get(_url("/pipelines")).json()["pipelines"]}
+
+
+def _snapshot(client):
+    return client.app.state.runtime.snapshot(PROJECT)
+
+
+def _task(client, title, line=None):
+    r = client.post(_url("/tasks"), json={"title": title, **({"pipeline": line} if line else {})})
+    assert r.status_code in (200, 201), r.text
+    return r.json()["task"]["id"]
+
+
+def _until(true):
+    end = time.monotonic() + 10
+    while not (found := true()):
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.01)
+    return found
+
+
+def _post(client, path, body=None):
+    return client.post(_url(path), json=body or {})
+
+
+def test_a_session_line_beside_a_line_of_seats(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        before = _snapshot(client)["pipelines"]
+        assert set(before[0]) == {"id", "name", "seats", "pending_seats", "is_default", "route", "stations"}
+        r = _post(client, "/pipelines", {**AI, "session": {"max_total": 3}})
+        assert r.status_code == 201, r.text
+        line = r.json()["pipeline"]
+        assert (line["mode"], line["seats"], line["running"]) == ("session", ["lead"], None)
+        assert line["session"]["max_total"] == 3 and line["session"]["budget_usd"] == 2.0  # the defaults with it
+        assert _snapshot(client)["pipelines"][0] == before[0]  # nothing new on the other line
+
+        id = _task(client, "加上登入 [team] [slow]", "ai")
+        running = _until(lambda: (now := _lines(client)["ai"]["running"]) and len(now["agents"]) > 1 and now)
+        assert running["task_id"] == id and {a["status"] for a in running["agents"]} == {"working"}
+        wait_status(client, id, "awaiting_approval")
+        running = _lines(client)["ai"]["running"]
+        assert running["cost_usd"] > 0 and running["agents"] == []
+        assert _post(client, f"/tasks/{id}/approve").status_code == 200
+        wait_status(client, id, "done")
+        _until(lambda: _lines(client)["ai"]["running"] is None)
+        run = client.get(_url(f"/tasks/{id}")).json()["runs"][0]
+        assert run["pipeline_id"] == "ai" and [s["id"] for s in run["seats"]] == ["lead"]
+
+
+def test_two_session_lines_and_the_seats_at_once(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        for id in ("ai", "ai-2"):
+            assert _post(client, "/pipelines", {**AI, "id": id}).status_code == 201
+        tasks = {line: _task(client, "[team]", line) for line in ("ai", "ai-2", "main")}
+        for line in ("ai", "ai-2"):
+            wait_status(client, tasks[line], "awaiting_approval")
+        wait_status(client, tasks["main"], "done")
+        for line in ("ai", "ai-2"):
+            assert _lines(client)[line]["running"]["task_id"] == tasks[line]
+            _post(client, f"/tasks/{tasks[line]}/approve")
+            wait_status(client, tasks[line], "done")
+    records = [asyncio.run(world.sessions.latest(PROJECT, tasks[line])) for line in ("ai", "ai-2")]
+    assert [r.pipeline_id for r in records] == ["ai", "ai-2"] and records[0].id != records[1].id
+
+
+def test_stop(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        _post(client, "/pipelines", AI)
+        id = _task(client, "[team] [slow]", "ai")
+        _until(lambda: _lines(client)["ai"]["running"])
+        assert _post(client, f"/tasks/{id}/stop").json() == {"stopped": id}
+        wait_status(client, id, "failed")
+        assert _post(client, f"/tasks/{id}/stop").status_code == 409
+    assert asyncio.run(world.sessions.latest(PROJECT, id)).status == "stopped"
+
+
+@pytest.mark.parametrize("body, field", [
+    ({"mode": "other"}, "mode"), ({"session": {"budget_usd": 99}}, "session.budget_usd"), ({"seats": ["pm"]}, "seats"),
+    ({"mode": "seats", "session": {}, "seats": ["pm", "swe"]}, "session"), ({"mode": "seats"}, "seats"),
+])
+def test_what_is_refused(world, tmp_path, body, field):
+    with TestClient(world.app(tmp_path)) as client:
+        r = _post(client, "/pipelines", {**AI, **body})
+        assert r.status_code == 422 and field in [e["field"] for e in r.json()["errors"]], r.text
+        assert list(_lines(client)) == ["main"]
+
+
+def test_the_mode_changes_only_while_the_line_is_idle(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        _post(client, "/pipelines", AI)
+        first = _task(client, "[solo]", "ai")
+        wait_status(client, first, "awaiting_approval")
+        r = client.put(_url("/pipelines/ai"), json={"mode": "seats", "seats": ["pm", "swe"]})
+        assert r.status_code == 409 and first in r.json()["detail"]
+        # Settings may change: the running task keeps those it began with.
+        r = client.put(_url("/pipelines/ai"), json={"session": {"lead_name": "隊長", "max_total": 0}})
+        assert (r.status_code, r.json()["effective"]) == (202, "next_task")
+        assert r.json()["pipeline"]["session"]["lead_name"] == "隊長"
+        _post(client, f"/tasks/{first}/approve")
+        wait_status(client, first, "done")
+        _until(lambda: _lines(client)["ai"]["running"] is None)
+        r = client.put(_url("/pipelines/ai"), json={"mode": "seats"})
+        assert r.status_code == 422  # which seats?
+        r = _until(lambda: (r := client.put(_url("/pipelines/ai"), json={"mode": "seats", "seats": ["pm", "swe"]})
+                            ).status_code == 200 and r)
+        assert "mode" not in r.json()["pipeline"] and r.json()["pipeline"]["seats"] == ["pm", "swe"]
+        second = _task(client, "seats", "ai")
+        wait_status(client, second, "done")
+        done = _snapshot(client)["pipeline"]["done_count"]
+        assert done == 2
+    stored = asyncio.run(world.lineups.get_pipeline(PROJECT, "ai"))
+    assert (stored.mode, stored.session, stored.seats) == ("seats", None, ("pm", "swe"))
+
+
+def test_a_task_that_waits_goes_along_when_the_mode_changes(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        _post(client, "/pipelines", AI)
+        runtime = client.app.state.runtime
+
+        async def go():
+            task = await world.tasks.create(PROJECT, "seats", pipeline_id="ai")
+            runtime.orchestrators[PROJECT].enqueue(task)  # and before the line can take it:
+            await runtime.update_pipeline(PROJECT, "ai", {"mode": "seats", "seats": ["pm", "swe"]})
+            return task.id
+
+        wait_status(client, runtime.run_on_loop(go()), "done")
+
+
+def test_a_session_line_as_the_default(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        assert client.put(_url("/pipelines/main"), json={"mode": "session"}).status_code == 200
+        # Agents have no seat there, but the lead may use them.
+        r = _post(client, "/agents", DESIGNER)
+        assert r.status_code == 201, r.text
+        assert _lines(client)["main"]["seats"] == ["lead"]
+        assert client.put(_url("/agents/designer"), json={"duty": "畫圖"}).status_code == 200
+        assert client.put(_url("/execution"), json=go_settings()).status_code == 200
+        assert _post(client, "/pipelines", {"id": "fast", "name": "快線", "seats": ["pm", "swe"]}).status_code == 201
+        id = _task(client, "[solo]")
+        wait_status(client, id, "awaiting_approval")
+        assert client.delete(_url("/agents/designer")).status_code == 200
+        assert _snapshot(client)["engine"] == "langgraph"
+    # A restart at the gate: the same session, and the line is still one.
+    with TestClient(world.app(tmp_path)) as client:
+        assert _lines(client)["main"]["mode"] == "session" and list(_lines(client)) == ["main", "fast"]
+        assert _until(lambda: _lines(client)["main"]["running"])["cost_usd"] > 0
+        assert _post(client, f"/tasks/{id}/approve").status_code == 200
+        wait_status(client, id, "done")
+
+
+def test_a_task_of_the_seats_waits_at_its_gate_over_a_restart_beside_a_session_default(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        client.put(_url("/pipelines/main"), json={"mode": "session"})
+        _post(client, "/pipelines", {"id": "fast", "name": "快線", "seats": ["pm", "swe"]})
+        r = _post(client, "/tasks", {"title": "x", "pipeline": "fast", "approval": "after_swe"})
+        id = r.json()["task"]["id"]
+        wait_status(client, id, "awaiting_approval")
+    with TestClient(world.app(tmp_path)) as client:
+        assert _post(client, f"/tasks/{id}/approve").status_code == 200
+        wait_status(client, id, "done")
+
+
+def test_lead_is_the_name_of_nobody_else(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        assert _post(client, "/agents", {**DESIGNER, "id": "lead"}).status_code == 422
+    # From before the word was reserved.
+    asyncio.run(world.lineups.insert_agent(PROJECT, AgentRecord("lead", False, "make", "舊人", "做事", "cap", "x")))
+    with TestClient(world.app(tmp_path)) as client:
+        r = _post(client, "/pipelines", AI)
+        assert r.status_code == 409 and "lead" in r.json()["detail"]
+        assert client.put(_url("/pipelines/main"), json={"mode": "session"}).status_code == 409
+
+
+def test_the_yaml_file_carries_session_lines(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        _post(client, "/pipelines", {**AI, "session": {"max_total": 3}})
+        text = client.get(_url("/agents/export")).text
+        assert yaml.safe_load(text)["pipelines"][1]["mode"] == "session"
+        assert "mode" not in yaml.safe_load(text)["pipelines"][0]
+
+        def put(text):
+            r = client.post(_url("/agents/import"), content=text.encode(), headers={"content-type": "application/yaml"})
+            assert r.status_code == 200, r.text
+
+        client.delete(_url("/pipelines/ai"))
+        put(text)
+        assert _lines(client)["ai"]["session"]["max_total"] == 3
+        client.put(_url("/pipelines/ai"), json={"mode": "seats", "seats": ["pm", "swe"]})
+        put(text)  # switched back
+        assert _lines(client)["ai"]["mode"] == "session"
+        put(text.replace("max_total: 3", "max_total: 5"))
+        assert _lines(client)["ai"]["session"]["max_total"] == 5
+
+
+def test_without_the_services_there_is_a_reason(world, tmp_path, monkeypatch):
+    with TestClient(world.app(tmp_path)) as client:
+        assert client.get("/api/health").json()["sessions"] == {"mode": "fake", "ok": True, "reason": None}
+        monkeypatch.setenv("FORCE_MOCK", "false")
+        assert client.get("/api/health").json()["sessions"]["mode"] == "off"
+        r = _post(client, "/pipelines", AI)
+        assert r.status_code == 409 and "compose.runner.yml" in r.json()["detail"]
+
+
+# -- the runner and the gateway -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def remote(tmp_path, monkeypatch):
+    secret = tmp_path / "secret"
+    secret.write_text("s")
+    for name, value in {"FORCE_MOCK": "false", "RUNNER_MODE": "remote", "RUNNER_URL": "http://runner",
+                        "GATEWAY_URL": "http://gateway", "RUNNER_TOKEN_FILE": str(secret),
+                        "GATEWAY_SECRET_FILE": str(secret)}.items():
+        monkeypatch.setenv(name, value)
+    there = {"runner": ["old", "live"], "gateway": ["live", "older"], "has_key": True, "asked": []}
+
+    def answer(request):
+        if request.method == "DELETE":
+            there["asked"].append(f"{request.url.host} {request.url.path}")
+            return httpx.Response(204)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"has_key": there["has_key"]})
+        return httpx.Response(200, json=there[request.url.host])
+
+    there["service"] = SessionService(InMemorySessionRepository(), transport=httpx.MockTransport(answer))
+    return there
+
+
+def _record(id, **more):
+    return SessionRecord(id, "p", f"task-{id}", "ai", "working", 2.0, created_at=datetime.now(), **more)
+
+
+def test_what_no_session_needs_any_more_is_removed(remote):
+    service = remote["service"]
+
+    async def projects():
+        return ["p"]
+
+    async def go():
+        await service.repo.create(_record("live"))
+        return await service.sweep(projects)
+
+    assert asyncio.run(go()) == ["old", "older"]
+    assert remote["asked"][:3] == ["gateway /sessions/old/token", "runner /v1/sessions/old", "gateway /sessions/old"]
+    assert not any("live" in asked for asked in remote["asked"])
+
+
+def test_a_database_that_does_not_answer_removes_nothing(remote):
+    async def projects():
+        raise OSError("no database")
+
+    with pytest.raises(OSError):
+        asyncio.run(remote["service"].sweep(projects))
+    assert remote["asked"] == []
+
+
+def test_a_session_nobody_takes_up_is_over(remote):
+    service = remote["service"]
+
+    async def go():
+        for id in ("a", "b"):
+            await service.repo.create(_record(id))
+        await service.close_lost("p", {"a"})
+        return [await service.repo.get(id) for id in ("a", "b")]
+
+    a, b = asyncio.run(go())
+    assert a.status == "working" and (b.status, b.error) == ("failed", NOT_TAKEN_UP)
+
+
+def test_the_gateway_needs_a_key(remote):
+    service = remote["service"]
+    assert service.status()["ok"] is False  # not looked at yet
+    asyncio.run(service.probe())
+    assert service.status() == {"mode": "remote", "ok": True, "reason": None}
+    remote["has_key"] = False
+    asyncio.run(service.probe())
+    assert "金鑰" in service.status()["reason"]

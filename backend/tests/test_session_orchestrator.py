@@ -49,7 +49,7 @@ class Line:
 
         self.orch = SessionOrchestrator(
             "demo", self.project, pipeline_id="main", settings=settings, sessions=self.sessions, space=space,
-            default_model="claude-sonnet-5-6", run_id=run_id, usage_tracker=self.tracker, on_event=on_event,
+            default_model=lambda: "claude-sonnet-5-6", run_id=run_id, usage_tracker=self.tracker, on_event=on_event,
             on_live_event=lambda e, d: self.live.append((e, d)))
 
     async def gate(self):

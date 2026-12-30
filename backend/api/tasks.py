@@ -40,6 +40,7 @@ from core.deliverables import (
     resolve_deliverable,
 )
 from core.runtime import ProjectInitFailedError
+from core.session.space import SpaceError
 from core.task_logs import list_task_logs, resolve_task_log
 from core.task_watcher import append_task
 from models.lineup import DEFAULT_PIPELINE_ID
@@ -236,6 +237,23 @@ async def cancel_task(project_id: str, task_id: str, request: Request) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=409, detail="這張任務已經開始或結束了，不能取消") from exc
     return {"task": None if task is None else task.model_dump(mode="json")}
+
+
+@router.post("/projects/{project_id}/tasks/{task_id}/stop")
+async def stop_task(project_id: str, task_id: str, request: Request) -> dict:
+    """End the Claude Code session that works on the task; the task fails as stopped and nothing more is
+    spent. ``409`` when no session works on it (also while it waits for approval)."""
+
+    runtime = get_runtime(request)
+    if await asyncio.to_thread(runtime.ensure_project, project_id) is None:
+        raise HTTPException(status_code=404, detail=f"找不到專案：{project_id}")
+    try:
+        await runtime.stop_task(project_id, task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="沒有 session 正在做這張任務，不能中止") from exc
+    except SpaceError as exc:
+        raise HTTPException(status_code=502, detail=f"中止沒有完成，請再試一次：{exc}") from exc
+    return {"stopped": task_id}
 
 
 @router.post("/projects/{project_id}/tasks/{task_id}/approve")

@@ -47,7 +47,7 @@ class SessionOrchestrator(PipelineOrchestrator):
     settings: the line's session settings as stored (``None``: all defaults).
     sessions: where the sessions are kept.
     space: makes the place a session runs in.
-    default_model: the model of a line that names none.
+    default_model: the model of a line that names none, asked when a task starts.
     roles: the project's own agents, for ``--agents``.
     run_id: the id of the task's open run in the history.
     """
@@ -61,7 +61,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         settings: dict | None,
         sessions: SessionRepository,
         space: SpaceFactory,
-        default_model: str,
+        default_model: Callable[[], str],
         roles: Callable[[], Awaitable[dict[str, dict]]] | None = None,
         run_id: Callable[[str], Awaitable[int | None]] | None = None,
         **kwargs,
@@ -75,11 +75,43 @@ class SessionOrchestrator(PipelineOrchestrator):
         self._restored: dict[str, SessionRecord] = {}  # by task: sessions from before the restart
         self._spaces: dict[str, SessionSpace] = {}
         self._stopped: set[str] = set()
+        # The session of the task on the line: what a screen that connects now has missed.
+        self.running: dict | None = None
         super().__init__(
             project_id, project_path, None, None, None, engine="legacy",  # no graph is built
             lineup=session_lineup(pipeline_id, self.settings),
             extra_agents={LEAD_ID: SimpleNamespace(name=LEAD_ID)}, **kwargs)
         self.engine = "session"
+
+    def configure(self, settings: dict | None) -> None:
+        """New settings; a task that has begun keeps those it started with."""
+
+        self.settings = session_settings(settings)
+        self._lines[self.default_pipeline_id] = session_lineup(self.default_pipeline_id, self.settings)
+
+    def view(self) -> dict:
+        """What a session line has beyond a line of seats, in the snapshot and in ``pipeline:updated``."""
+
+        return {"mode": "session", "session": dict(self.settings)}
+
+    def now(self) -> dict | None:
+        """The session at work or waiting for the user, with the subagents that are at work."""
+
+        return None if self.running is None else {**self.running, "agents": list(self.running["agents"].values())}
+
+    def _pipeline_payload(self, pipeline_id: str, name: str, seats) -> dict:
+        return super()._pipeline_payload(pipeline_id, name, seats) | self.view()
+
+    async def _emit_live(self, event: str, data: dict) -> None:
+        if self.running is not None and data.get("session_id") == self.running["session_id"]:
+            if event == EVENT_SESSION_USAGE:
+                self.running["cost_usd"] = data["cost_usd"]
+            elif data["status"] == "working":
+                self.running["agents"][data["agent_id"]] = {
+                    k: data[k] for k in ("agent_id", "name", "role", "status", "action")}
+            else:
+                self.running["agents"].pop(data["agent_id"], None)
+        await super()._emit_live(event, data)
 
     def _accepted(self, lineup: Lineup) -> Lineup:
         return lineup
@@ -95,14 +127,22 @@ class SessionOrchestrator(PipelineOrchestrator):
         record = self._restored.pop(task.id, None)
         if record is None:
             await self._start_task(task)
-            settings = {**self.settings, "model": self.settings["model"] or self._default_model}
+            settings = {**self.settings, "model": self.settings["model"] or self._default_model()}
             record = SessionRecord(
                 id=uuid.uuid4().hex, project_id=self.project_id, task_id=task.id, pipeline_id=pid, status="working",
                 budget_usd=settings["budget_usd"], settings=settings, prompt=prompts.task_prompt(task),
                 run_id=await self._run_id(task.id) if self._run_id else None, created_at=datetime.now())
             await self._sessions.create(record)
-        space = self._space(task, record)
+        try:
+            space = self._space(task, record)
+        except SpaceError as e:
+            await self._sessions.update(record.id, status="failed", error=str(e))
+            return await self._fail_task(task, str(e))
         self._spaces[task.id] = space
+        self.running = {
+            "task_id": task.id, "session_id": record.id, "cost_usd": record.cost_usd, "budget_usd": record.budget_usd,
+            "agents": {a.id: {"agent_id": a.id, "name": a.name, "role": a.role, "status": a.status, "action": ""}
+                       for a in await self._sessions.list_agents(record.id) if a.status == "working" and a.id != LEAD_ID}}
         try:
             if record.turn == 0:
                 await space.open()
@@ -115,6 +155,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         finally:
             # Cancelled (the backend stops): the session is found again after the restart.
             self._spaces.pop(task.id, None)
+            self.running = None
             stopped = task.id in self._stopped
             self._stopped.discard(task.id)
         if stopped:
@@ -223,6 +264,12 @@ class SessionOrchestrator(PipelineOrchestrator):
         self._resuming.add(task.id)
         self._take_up(task, record)
         return LEAD_ID, False
+
+    @property
+    def taken_up(self) -> set[str]:
+        """The sessions from before the restart that the line will go on with."""
+
+        return {record.id for record in self._restored.values()}
 
     def _take_up(self, task: Task, record: SessionRecord) -> None:
         self._restored[task.id] = record

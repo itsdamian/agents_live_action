@@ -24,6 +24,7 @@ from datetime import datetime
 from agents.base_agent import BaseAgent
 from core.budget_guard import ProjectBudgetGuard
 from core.pipeline import EVENT_PIPELINE_REMOVED, PipelineOrchestrator
+from core.session.orchestrator import SessionOrchestrator
 from core.stores import PipelineRecord
 from models.lineup import Lineup, select_pipeline
 from models.task import Task
@@ -39,6 +40,8 @@ class ProjectPipelines:
                  default_pipeline_id: str = "main", serial: bool = False) -> None:
         self.project_id = project_id
         self._factory = factory
+        # session_factory(pipeline_id, settings) -> the orchestrator of a session line.
+        self.session_factory: Callable[[str, dict | None], SessionOrchestrator] | None = None
         self._run_lock = asyncio.Lock() if serial else None
         # One budget for the project: every line shares the pause and only one alert goes out (Task 46).
         self.budget_guard = ProjectBudgetGuard()
@@ -50,9 +53,10 @@ class ProjectPipelines:
         # agents_for(pipeline_id, agents) -> the instances that line runs on (default: as given).
         self.agents_for: Callable[[str, Mapping[str, BaseAgent]], Mapping[str, BaseAgent]] = lambda pid, agents: agents
         self._orchs: dict[str, PipelineOrchestrator] = {default_pipeline_id: self._make(default_pipeline_id)}
+        self.engine: str = self.default.engine  # of the lines with seats
 
-    def _make(self, pipeline_id: str) -> PipelineOrchestrator:
-        orch = self._factory(pipeline_id)
+    def _make(self, pipeline_id: str, mode: str = "seats", session: dict | None = None) -> PipelineOrchestrator:
+        orch = self._factory(pipeline_id) if mode == "seats" else self.session_factory(pipeline_id, session)
         if orch.default_pipeline_id != pipeline_id:
             # A fixed line runs its own default line: built for another, it would run the wrong seats.
             raise ValueError(f"the orchestrator for line {pipeline_id!r} was built for {orch.default_pipeline_id!r}")
@@ -79,9 +83,15 @@ class ProjectPipelines:
     def orchestrators(self) -> dict[str, PipelineOrchestrator]:
         return dict(self._orchs)
 
+    def session_line(self, pipeline_id: str) -> SessionOrchestrator | None:
+        """The line's orchestrator when it is a session line."""
+
+        orch = self._orchs.get(pipeline_id)
+        return orch if orch is not None and orch.engine == "session" else None
+
     @property
-    def engine(self) -> str:
-        return self.default.engine
+    def _session_lines(self) -> list[SessionOrchestrator]:
+        return [orch for orch in self._orchs.values() if orch.engine == "session"]
 
     @property
     def lineup(self) -> Lineup:
@@ -141,8 +151,10 @@ class ProjectPipelines:
         self._orchs[lineup.pipeline_id].adopt_lineup(lineup, self.agents_for(lineup.pipeline_id, agents))
 
     def adopt_lines(self, lineups: Sequence[Lineup], agents: Mapping[str, BaseAgent], *,
-                    routes: Mapping[str, dict | None] | None = None) -> None:
-        """Start from every line of the project (restored at startup, before the workers start)."""
+                    routes: Mapping[str, dict | None] | None = None,
+                    sessions: Mapping[str, dict | None] | None = None) -> None:
+        """Start from every line of the project (restored at startup, before the workers start).
+        ``sessions``: the settings of each session line."""
 
         lineups = list(lineups)
         if not lineups:
@@ -153,6 +165,9 @@ class ProjectPipelines:
             lineups = lineups[:1]
         orchs: dict[str, PipelineOrchestrator] = {}
         for lineup in lineups:
+            if sessions and lineup.pipeline_id in sessions:
+                orchs[lineup.pipeline_id] = self._make(lineup.pipeline_id, "session", sessions[lineup.pipeline_id])
+                continue
             orch = self._orchs.get(lineup.pipeline_id) or self._make(lineup.pipeline_id)
             orch.adopt_lineup(lineup, self.agents_for(lineup.pipeline_id, agents))  # may raise: nothing replaced
             orchs[lineup.pipeline_id] = orch
@@ -172,15 +187,17 @@ class ProjectPipelines:
         return await orch.request_lineup(lineup, agents, roster=roster)
 
     async def add_line(self, lineup: Lineup, agents: Mapping[str, BaseAgent], *, name: str,
-                       route: dict | None = None, roster: Sequence[dict] | None = None) -> None:
+                       route: dict | None = None, roster: Sequence[dict] | None = None,
+                       mode: str = "seats", session: dict | None = None) -> None:
         """A new line with its own orchestrator, running at once (``pipeline:updated``)."""
 
         if self.engine != "langgraph":
             raise ValueError("the legacy engine runs one line")
         if lineup.pipeline_id in self._orchs:
             raise ValueError(f"line {lineup.pipeline_id!r} already exists")
-        orch = self._make(lineup.pipeline_id)
-        orch.adopt_lineup(lineup, self.agents_for(lineup.pipeline_id, agents))
+        orch = self._make(lineup.pipeline_id, mode, session)
+        if mode == "seats":
+            orch.adopt_lineup(lineup, self.agents_for(lineup.pipeline_id, agents))
         self._orchs[lineup.pipeline_id] = orch
         self._routes[lineup.pipeline_id] = route
         if self._started:
@@ -200,6 +217,38 @@ class ProjectPipelines:
             raise ValueError(f"task {busy} runs on line {pipeline_id!r}")
         orch = self._orchs.pop(pipeline_id)
         self._routes.pop(pipeline_id, None)
+        queued = self._unstarted(orch)
+        await orch.stop()
+        await orch._emit_live(EVENT_PIPELINE_REMOVED, {"pipeline_id": pipeline_id})
+        for task in queued:
+            self.enqueue(task)
+
+    async def replace_line(self, lineup: Lineup, agents: Mapping[str, BaseAgent], *, name: str, mode: str,
+                           session: dict | None = None, roster: Sequence[dict] | None = None) -> None:
+        """The line goes on in the other mode, with its place, rule, counters and queued tasks. ``ValueError``
+        while it is busy with a task."""
+
+        pipeline_id = lineup.pipeline_id
+        new = self._make(pipeline_id, mode, session)
+        if mode == "seats":
+            new.adopt_lineup(lineup, self.agents_for(pipeline_id, agents))
+        busy = self.busy_lines().get(pipeline_id)
+        if busy is not None:
+            raise ValueError(f"task {busy} runs on line {pipeline_id!r}")
+        old, self._orchs[pipeline_id] = self._orchs[pipeline_id], new
+        new.done_count, new.failed_count = old.done_count, old.failed_count
+        queued = self._unstarted(old)
+        await old.stop()
+        for task in queued:
+            self.enqueue(task)
+        if self._started:
+            new.start()
+        await new.announce_line(pipeline_id, name, roster)
+
+    @staticmethod
+    def _unstarted(orch: PipelineOrchestrator) -> list[Task]:
+        """Takes the tasks that have not begun away from a line that is about to stop."""
+
         queued: list[Task] = []
         # A task its worker took but has not started (waiting for the run lock) goes too. Nothing
         # runs between this check and the cancel in stop(), so it can not start in between.
@@ -208,10 +257,7 @@ class ProjectPipelines:
         while not orch._queue.empty():
             queued.append(orch._queue.get_nowait()[2])
             orch._queue.task_done()
-        await orch.stop()
-        await orch._emit_live(EVENT_PIPELINE_REMOVED, {"pipeline_id": pipeline_id})
-        for task in queued:
-            self.enqueue(task)
+        return queued
 
     async def announce_line(self, pipeline_id: str, name: str, roster: Sequence[dict] | None = None) -> None:
         await self._orchs[pipeline_id].announce_line(pipeline_id, name, roster)
@@ -262,24 +308,42 @@ class ProjectPipelines:
             await orch.stop()
 
     async def restore_gate(self, task: Task) -> bool:
-        """Restart recovery: hand ``task`` to the line its checkpoint names (the default when none)."""
+        """Restart recovery: hand ``task`` to the line that has its session, else to the one its checkpoint
+        names (the default when none)."""
 
-        if self.engine != "langgraph":
-            return False
-        pipeline_id = await self.default._graph_runner.gate_pipeline_id(task) or self.default_pipeline_id
-        orch = self._orchs.get(pipeline_id)
-        if orch is None:
-            return False
-        return await orch.restore_gate(task)
+        for line in self._session_lines:
+            if await line.restore_gate(task):
+                return True
+        orch = await self._line_in_checkpoint(task)
+        return orch is not None and await orch.restore_gate(task)
+
+    async def _line_in_checkpoint(self, task: Task) -> PipelineOrchestrator | None:
+        seats = next((orch for orch in self._orchs.values() if orch.engine == "langgraph"), None)
+        if seats is None:
+            return None
+        orch = self._orchs.get(await seats._graph_runner.gate_pipeline_id(task) or self.default_pipeline_id)
+        return orch if orch is not None and orch.engine == "langgraph" else None
 
     async def restore_interrupted(self, task: Task, since: datetime | None = None) -> tuple[str, bool] | None:
-        """Restart recovery (phase 2b): hand ``task`` to the line its checkpoint names."""
+        """Restart recovery (phase 2b): as :meth:`restore_gate`, for a task that was being worked on."""
 
-        if self.engine != "langgraph":
-            return None
-        pipeline_id = await self.default._graph_runner.gate_pipeline_id(task) or self.default_pipeline_id
-        orch = self._orchs.get(pipeline_id)
+        for line in self._session_lines:
+            if found := await line.restore_interrupted(task, since):
+                return found
+        orch = await self._line_in_checkpoint(task)
         return None if orch is None else await orch.restore_interrupted(task, since)
+
+    @property
+    def sessions_taken_up(self) -> set[str]:
+        return set().union(*(line.taken_up for line in self._session_lines))
+
+    async def stop_task(self, task_id: str) -> bool:
+        """End the session that works on the task; ``False`` when none does."""
+
+        for line in self._session_lines:
+            if await line.stop_task(task_id):
+                return True
+        return False
 
     # -- gates and what is running ------------------------------------------------------------------
 
