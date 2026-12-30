@@ -650,6 +650,15 @@ def test_an_approval_that_can_not_even_be_taken_back(world, tmp_path, monkeypatc
         assert _post(client, f"/tasks/{id}/changes/undo").status_code == 200 and not demo.exists()
 
 
+def test_who_did_what_and_what_each_of_them_cost(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        seen = _changes(client, _at_gate(client, "[team]")).json()
+    lead, *others = seen["agents"]
+    assert (lead["id"], lead["status"]) == ("lead", "done") and lead["summary"]
+    assert [a["name"] for a in others] == ["寫後端", "寫前端", "寫測試"] and all(a["summary"] and a["cost_usd"] > 0 for a in others)
+    assert round(sum(a["cost_usd"] for a in seen["agents"]), 6) == round(seen["cost_usd"], 6)
+
+
 def test_old_files_kept_beside_their_place_are_shown_after_a_restart(world, tmp_path):
     with TestClient(world.app(tmp_path)) as client:
         id = _at_gate(client)

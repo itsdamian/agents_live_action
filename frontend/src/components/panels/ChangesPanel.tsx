@@ -6,13 +6,15 @@ import { formatBytes, formatCost } from "../../lib/format";
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
-import type { ChangedFile, TaskChanges } from "../../types/api";
+import type { ChangedFile, NotePick, NoteProposal, TaskChanges } from "../../types/api";
 import { NUMBER_FIELDS } from "../../lib/sessionLine";
+import { ProposalText } from "./NotesPanel";
 import { ConfirmDialog } from "./ConfirmDialog";
 import styles from "./ChangesPanel.module.css";
 
 const KIND = { added: "新增", modified: "修改", deleted: "刪除" } as const;
 const TESTS = (passed: boolean | null) => (passed === null ? "沒有跑測試" : passed ? "通過" : "沒通過");
+const NOTE_MAX = 300;
 const BUDGET_MAX = NUMBER_FIELDS.budget_usd.max;
 /** Diffs open by themselves when there are only a few. */
 const OPEN_FILES = 3;
@@ -44,6 +46,8 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
   const [busy, setBusy] = useState(false);
   const [asking, setAsking] = useState<"abandon" | "undo" | null>(null);
   const [redo, setRedo] = useState(false);
+  const [proposals, setProposals] = useState<NoteProposal[]>([]);
+  const [picked, setPicked] = useState<Record<number, string>>({}); // by id, with the text to keep
   const [left, setLeft] = useState<string[]>([]); // notes that stay after an undo
   const statusRef = useRef<HTMLParagraphElement>(null);
   const asked = useRef(0);
@@ -52,17 +56,23 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
     if (!project) return;
     const n = ++asked.current;
     try {
-      const found = await env.api.changes(project, taskId);
+      const [found, notes] = await Promise.all([
+        env.api.changes(project, taskId),
+        waiting ? env.api.notes(project).catch(() => null) : null, // the changes can be decided about without them
+      ]);
       if (n !== asked.current) return;
+      const mine = notes?.proposals.filter((p) => p.task_id === taskId) ?? [];
+      setProposals(mine);
+      setPicked((old) => Object.fromEntries(Object.entries(old).filter(([id]) => mine.some((p) => p.id === Number(id)))));
       setChanges(found);
       setError(null);
     } catch (err) {
       if (n === asked.current) setError(err instanceof ApiRequestError ? err.detail : "載入失敗，請再試一次。");
     }
-  }, [env.api, project, taskId]);
+  }, [env.api, project, taskId, waiting]);
 
   // On open, and again whenever the task moves on or comes back to the user.
-  useEffect(() => { void load(); }, [load, task?.status, waiting]);
+  useEffect(() => { void load(); }, [load, task?.status]);
 
   async function decide(work: () => Promise<unknown>) {
     setAsking(null);
@@ -91,6 +101,10 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
   }
   if (!changes) return <p className={ui.hint}>載入中…</p>;
 
+  const picks: NotePick[] = proposals.filter((p) => p.id in picked).map((p) => {
+    const text = picked[p.id]!;
+    return text === p.text ? { id: p.id } : { id: p.id, text };
+  });
   const { files, state: where, revision } = changes;
   const over = ["done", "failed", "stopped"].includes(changes.status);
   const skipped = Object.entries(changes.skipped);
@@ -145,6 +159,25 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
         </section>
       )}
 
+      {waiting && proposals.length > 0 && (
+        <fieldset className={styles.proposals}>
+          <legend>要記進專案筆記嗎？</legend>
+          <p className={ui.hint}>勾選的會在寫入專案時一起存入，之後的任務都會讀到。沒勾的留在「專案筆記」等你決定。</p>
+          {proposals.map((p) => (
+            <div key={p.id} className={styles.proposal}>
+              <label>
+                <input type="checkbox" checked={p.id in picked} disabled={busy || p.stale}
+                  onChange={(e) => setPicked(({ [p.id]: _, ...rest }) => (e.target.checked ? { ...rest, [p.id]: p.text } : rest))} />
+                <span><ProposalText n={p} /></span>
+              </label>
+              {p.id in picked && p.action !== "delete" && (
+                <textarea className={ui.input} aria-label="存入的內容" value={picked[p.id]} maxLength={NOTE_MAX} disabled={busy}
+                  onChange={(e) => setPicked({ ...picked, [p.id]: e.target.value })} />
+              )}
+            </div>
+          ))}
+        </fieldset>
+      )}
       {/* The text names the first five. */}
       {refused && (
         <div role="alert" className={styles.refused}>
@@ -155,7 +188,7 @@ export function ChangesPanel({ taskId }: { taskId: string }) {
       {waiting && !redo && (
         <div className={`${ui.actions} ${styles.decide}`}>
           <button type="button" className={`${ui.btn} ${ui.primary}`} disabled={busy}
-            onClick={() => void decide(() => env.api.approve(project, taskId, { revision }))}>可以，寫入專案</button>
+            onClick={() => void decide(() => env.api.approve(project, taskId, { revision, ...(picks.length > 0 && { notes: picks }) }))}>可以，寫入專案</button>
           <button type="button" className={ui.btn} disabled={busy} onClick={() => setRedo(true)}>重做</button>
           <button type="button" className={`${ui.btn} ${ui.danger}`} disabled={busy} onClick={() => setAsking("abandon")}>放棄</button>
         </div>

@@ -174,6 +174,49 @@ export interface ChangedFile {
   cut?: boolean;
 }
 
+/** The lead ("lead") or a subagent of a session: its part, how it ended and what it cost. */
+export interface SessionPerson {
+  id: string;
+  name: string;
+  role: string;
+  model: string | null;
+  status: string;
+  summary: string;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+}
+
+export interface ProjectNote {
+  id: number;
+  text: string;
+  /** Null for one the user wrote. */
+  task_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NoteProposal extends ProjectNote {
+  action: "add" | "change" | "delete";
+  target_id: number | null;
+  target_text: string | null;
+  /** The note it is about reads differently now. */
+  stale: boolean;
+}
+
+export interface NotesView {
+  notes: ProjectNote[];
+  proposals: NoteProposal[];
+  proposals_full: boolean;
+  limits: { notes: number; text: number; bytes: number; proposals: number };
+}
+
+/** A proposal to take over with the approval, with the user's wording if it was changed. */
+export interface NotePick {
+  id: number;
+  text?: string;
+}
+
 /** `GET /tasks/{id}/changes`: what the newest session of a task did. */
 export interface TaskChanges {
   session_id: string;
@@ -189,6 +232,7 @@ export interface TaskChanges {
   skipped: Record<string, string>;
   /** Old files that could not go back to their place when a write was undone. */
   beside: string[];
+  agents: SessionPerson[];
   tests_passed: boolean | null;
   cost_usd: number;
   budget_usd: number;

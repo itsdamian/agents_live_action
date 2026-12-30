@@ -10,6 +10,7 @@ export type Panel =
   | { kind: "devops" }
   | { kind: "execution" }
   | { kind: "lines" }
+  | { kind: "notes" }
   | { kind: "import" }
   | { kind: "staffing" }
   /** `initial` picks the default filter: the inbox shows pending notes, the outbox done and failed ones. */

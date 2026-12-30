@@ -39,6 +39,9 @@ import type {
   RejectResponse,
   RerunResponse,
   TaskChanges,
+  NotePick,
+  NotesView,
+  ProjectNote,
   StaffingDecision,
   StaffingResult,
   StaffingView,
@@ -166,7 +169,7 @@ export function createApi(fetchImpl?: ApiFetch) {
     createTask: (project: string, req: NewTaskRequest) => send<NewTaskResponse>("POST", `${p(project)}/tasks`, req),
     taskDetail: (project: string, taskId: string) => get<TaskDetailResponse>(`${p(project)}/tasks/${enc(taskId)}`),
     /** `revision` (session lines): the changes the user has seen; 409 when there are newer ones. */
-    approve: (project: string, taskId: string, seen?: { revision: string | null }) =>
+    approve: (project: string, taskId: string, seen?: { revision: string | null; notes?: NotePick[] }) =>
       send<ApproveResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/approve`, seen),
     /** `budget_usd` (session lines): what the task may cost from now on, in all. */
     reject: (project: string, taskId: string, note = "", budget_usd?: number) =>
@@ -180,6 +183,13 @@ export function createApi(fetchImpl?: ApiFetch) {
     start: (project: string, taskId: string) => send<StartResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/start`),
     /** `task` is null when it is gone, or the task with its earlier result (only a rerun was called off). */
     cancelTask: (project: string, taskId: string) => request<{ task: TaskRecord | null }>("DELETE", `${p(project)}/tasks/${enc(taskId)}`),
+    notes: (project: string) => get<NotesView>(`${p(project)}/notes`),
+    addNote: (project: string, text: string) => send<ProjectNote>("POST", `${p(project)}/notes`, { text }),
+    /** Change the text of a note or a proposal, or take a proposal over. */
+    changeNote: (project: string, id: number, change: { text?: string; accept?: boolean }) =>
+      send<NotesView>("PUT", `${p(project)}/notes/${id}`, change),
+    /** Delete a note, or turn a proposal down. */
+    deleteNote: (project: string, id: number) => request<NotesView>("DELETE", `${p(project)}/notes/${id}`),
     /** End the session that works on the task: it fails as stopped, nothing more is spent. */
     stopTask: (project: string, taskId: string) => send<unknown>("POST", `${p(project)}/tasks/${enc(taskId)}/stop`),
     rerun: (project: string, taskId: string) => send<RerunResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/rerun`),

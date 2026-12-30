@@ -16,13 +16,13 @@ const AI: PipelineView = { id: "ai", name: "AI 線", seats: ["lead"], pending_se
 const CHANGES: TaskChanges = {
   session_id: "s1", status: "awaiting_approval", error: null, state: "proposed", revision: "r1", kept: true,
   files: [{ path: "a.html", kind: "modified", old_size: 1, new_size: 2, added: 1, removed: 1, cut: true, lines: ["@@ -1 +1 @@", "-old", "+<b>new</b>"] }],
-  skipped: { ".env": "受保護的檔案" }, beside: [], tests_passed: true, cost_usd: 0.4, budget_usd: 2,
+  skipped: { ".env": "受保護的檔案" }, beside: [], agents: [], tests_passed: true, cost_usd: 0.4, budget_usd: 2,
 };
 const waiting = () => apply(ready({ pipelines: [AI] }), "task:awaiting_approval", { task: summary("t1", "awaiting_approval"), station: "lead", approval: "none" });
 const over = () => apply(ready({ pipelines: [AI] }), "task:completed", { task: summary("t1", "done"), done_count: 1, deliverables: [] });
 const open = (state = waiting(), changes: Partial<TaskChanges> = {}, more = {}) => {
   const api = stubApi({
-    changes: vi.fn().mockResolvedValue({ ...CHANGES, ...changes }), abandon: vi.fn().mockResolvedValue({}), undoChanges: vi.fn().mockResolvedValue({ notes: [] }), ...more });
+    notes: vi.fn().mockResolvedValue({ proposals: [] }), changes: vi.fn().mockResolvedValue({ ...CHANGES, ...changes }), abandon: vi.fn().mockResolvedValue({}), undoChanges: vi.fn().mockResolvedValue({ notes: [] }), ...more });
   renderWith(<ChangesPanel taskId="t1" />, state, { api, projectId: "demo" });
   return api;
 };
@@ -60,6 +60,22 @@ it("sends it back with a note, and with a higher limit only", async () => {
   await userEvent.type(limit, "3");
   await click("送出重做");
   expect(api.reject).toHaveBeenCalledWith("demo", "t1", "標題", 3);
+});
+
+const proposed = (id: number, over = {}) => ({
+  id, text: `筆記 ${id}`, task_id: "t1", created_at: "", updated_at: "", action: "add", target_id: null, target_text: null, stale: false, ...over });
+
+it("takes over only the proposals that are ticked, in the user's words", async () => {
+  const notes = vi.fn().mockResolvedValue({ proposals: [proposed(1), proposed(2), proposed(3, { stale: true, action: "change", target_text: "舊" }), proposed(4, { task_id: "t9" })] });
+  const api = open(waiting(), {}, { notes });
+  const boxes = await screen.findAllByRole("checkbox");
+  expect(boxes).toHaveLength(3); // not the one of another task
+  boxes.forEach((b) => expect(b).not.toBeChecked());
+  expect(boxes[2]).toBeDisabled();
+  await userEvent.click(boxes[1]!);
+  await userEvent.type(screen.getByLabelText("存入的內容"), "！");
+  await click("可以，寫入專案");
+  expect(api.approve).toHaveBeenCalledWith("demo", "t1", { revision: "r1", notes: [{ id: 2, text: "筆記 2！" }] });
 });
 
 it("asks before giving up", async () => {

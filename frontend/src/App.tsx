@@ -8,6 +8,7 @@ import { LinesPanel } from "./components/panels/LinesPanel";
 import { DevOpsButton, DevOpsDrawer } from "./components/panels/DevOpsDrawer";
 import { Header } from "./components/panels/Header";
 import { NoteWall } from "./components/panels/NoteWall";
+import { NotesPanel } from "./components/panels/NotesPanel";
 import { PanelsProvider, panelKey, usePanels } from "./components/panels/PanelsContext";
 import { Sheet } from "./components/panels/Sheet";
 import { StaffingPanel } from "./components/panels/StaffingPanel";
@@ -21,6 +22,7 @@ import { Stage } from "./components/stage/Stage";
 import { useAlertToasts } from "./hooks/useAlertToasts";
 import { useLineup } from "./hooks/useLineup";
 import { useReplayDeferred } from "./hooks/useReplayDeferred";
+import { isSessionLine } from "./lib/sessionLine";
 import { useFactoryState } from "./state/FactoryProvider";
 import { selectCurrentTaskId } from "./state/selectors";
 import ui from "./styles/ui.module.css";
@@ -81,6 +83,12 @@ function PanelHost() {
           <LinesPanel />
         </Sheet>
       );
+    case "notes":
+      return (
+        <Sheet key={key} title="專案筆記" onClose={close}>
+          <NotesPanel />
+        </Sheet>
+      );
     case "import":
       return (
         <Sheet key={key} title="匯入專案" onClose={close}>
@@ -120,6 +128,11 @@ function AppBody() {
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "lines"} onClick={() => panels.toggle({ kind: "lines" })}>
           生產線
         </button>
+        {state.pipelines.some(isSessionLine) && (
+          <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "notes"} onClick={() => panels.toggle({ kind: "notes" })}>
+            專案筆記
+          </button>
+        )}
         <button type="button" className={ui.btn} aria-expanded={panels.panel?.kind === "execution"} onClick={() => panels.toggle({ kind: "execution" })}>
           執行環境
         </button>

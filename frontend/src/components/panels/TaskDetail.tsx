@@ -11,7 +11,7 @@ import { logAgentName, synthesizeFromHistory, synthesizeTaskDetail } from "../..
 import { ApiRequestError } from "../../net/api";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import ui from "../../styles/ui.module.css";
-import type { TaskDetailResponse, TaskRun } from "../../types/api";
+import type { SessionPerson, TaskDetailResponse, TaskRun } from "../../types/api";
 import type { AgentView, PipelineView } from "../../types/events";
 import { GateControls } from "../stage/GateControls";
 import { LEAD_ID } from "../../lib/sessionLine";
@@ -28,7 +28,9 @@ export const TABS = [
   { id: "outputs", label: "各 agent 產出" },
   { id: "runs", label: "執行紀錄" },
 ] as const;
-type TabId = (typeof TABS)[number]["id"];
+/** Only for the task of a session line. */
+const TEAM_TAB = { id: "team", label: "分工" } as const;
+type TabId = (typeof TABS)[number]["id"] | typeof TEAM_TAB.id;
 
 const OUTCOME = { done: "完成", failed: "失敗" } as const;
 const STEP_KIND = { station: "站", rework: "重做", gate: "閘門" } as const;
@@ -43,6 +45,7 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
   const env = useFactoryEnv();
   const state = useFactoryState();
   const [tab, setTab] = useState<TabId>("overview");
+  const [people, setPeople] = useState<SessionPerson[]>([]);
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [gone, setGone] = useState(false);
@@ -65,7 +68,10 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
         // The replay's own events first; a note that only the recorded note wall knows gets its summary.
         setDetail(synthesizeTaskDetail(state, taskId) ?? synthesizeFromHistory(await env.api.replayHistory(), taskId));
       } else if (project) {
-        setDetail(await env.api.taskDetail(project, taskId));
+        const found = await env.api.taskDetail(project, taskId);
+        // The rest of the task can be read without them.
+        setPeople(isSessionTask(found) ? await env.api.changes(project, taskId).then((c) => c.agents, () => []) : []);
+        setDetail(found);
         seen.current = true;
       }
     } catch (err) {
@@ -97,12 +103,13 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
     }
   }
 
+  const tabs = detail && !replay && isSessionTask(detail) ? [TABS[0], TEAM_TAB, ...TABS.slice(1)] : TABS;
   function onTabKey(e: KeyboardEvent, index: number) {
-    const next = e.key === "ArrowRight" ? index + 1 : e.key === "ArrowLeft" ? index - 1 : e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : null;
+    const next = e.key === "ArrowRight" ? index + 1 : e.key === "ArrowLeft" ? index - 1 : e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : null;
     if (next === null) return;
     e.preventDefault();
-    const i = (next + TABS.length) % TABS.length;
-    setTab(TABS[i]!.id);
+    const i = (next + tabs.length) % tabs.length;
+    setTab(tabs[i]!.id);
     tabRefs.current[i]?.focus();
   }
 
@@ -113,7 +120,7 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
     <div className={styles.detail} data-task={taskId}>
       <h2 className={styles.title}>{title}</h2>
       <div role="tablist" aria-label="任務詳情" className={styles.tabs}>
-        {TABS.map((t, i) => (
+        {tabs.map((t, i) => (
           <button
             key={t.id}
             ref={(el) => { tabRefs.current[i] = el; }}
@@ -146,6 +153,7 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
         ) : (
           <>
             {tab === "overview" && <Overview detail={detail} lines={state.pipelines} replay={replay} gate={gate ? <GateControls gate={gate} /> : null} liveStatus={status} onStart={start} starting={starting} startError={startError} onCancelled={(gone) => (gone ? onGone?.() : void load())} />}
+            {tab === "team" && <Team people={people} />}
             {tab === "logs" && <Logs detail={detail} agents={state.agents} />}
             {tab === "files" && <Files detail={detail} />}
             {tab === "execution" && <ExecutionReport runs={detail.runs} />}
@@ -162,7 +170,7 @@ function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, 
   const t = detail.task;
   const status = liveStatus ?? t.status;
   const panels = useOptionalPanels();
-  const session = detail.runs.some((r) => r.seats.some((s) => s.id === LEAD_ID));
+  const session = isSessionTask(detail);
   return (
     <div className={styles.overview}>
       <dl className={styles.facts}>
@@ -215,6 +223,35 @@ function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, 
         </>
       )}
     </div>
+  );
+}
+
+const isSessionTask = (detail: TaskDetailResponse) => detail.runs.some((r) => r.seats.some((s) => s.id === LEAD_ID));
+
+const PERSON_STATUS: Record<string, string> = { working: "工作中", done: "完成", failed: "失敗", stopped: "已停止" };
+
+/** Who did what in the newest session, and what each of them cost. */
+function Team({ people }: { people: SessionPerson[] }) {
+  if (people.length === 0) return <p className={ui.hint}>還沒有分工紀錄。</p>;
+  const total = people.reduce((sum, p) => sum + p.cost_usd, 0);
+  return (
+    <>
+      <p className={ui.hint}>共 {people.length} 人，合計 {formatCost(total)}。工作中的費用在每一輪結束時更新。</p>
+      <ul className={styles.list}>
+        {people.map((p) => (
+          <li key={p.id} className={styles.card} data-person={p.id}>
+            <div className={styles.cardHead}>
+              <b>{p.name}</b>
+              {p.id === LEAD_ID ? <span>帶隊</span> : p.role !== "general-purpose" && <span>{p.role}</span>}
+              <span>{PERSON_STATUS[p.status] ?? p.status}</span>
+              <span>{formatCost(p.cost_usd)}</span>
+              <span>{p.input_tokens + p.output_tokens} tokens</span>
+            </div>
+            {p.summary !== "" && <p className={styles.summary}>{p.summary}</p>}
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 

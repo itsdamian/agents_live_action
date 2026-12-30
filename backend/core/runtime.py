@@ -659,6 +659,10 @@ class FactoryRuntime:
             # Old files that could not go back to their place when a write was undone, also after a restart.
             "beside": await asyncio.to_thread(beside),
             "tests_passed": record.tests_passed, "cost_usd": record.cost_usd, "budget_usd": record.budget_usd,
+            "agents": [{
+                "id": a.id, "name": a.name, "role": a.role, "model": a.model, "status": a.status, "summary": a.summary,
+                "input_tokens": a.input_tokens, "output_tokens": a.output_tokens, "cost_usd": a.cost_usd,
+            } for a in sorted(await self.sessions.repo.list_agents(record.id), key=lambda a: (a.id != LEAD_ID, a.started_at))],
         }
 
     async def undo_changes(self, project_id: str, task_id: str) -> list[dict]:

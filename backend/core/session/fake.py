@@ -40,6 +40,10 @@ def _result(text: str, ok: bool = True) -> dict:
     return {"type": "result", "subtype": "success" if ok else "error_during_execution", "is_error": not ok, "result": text}
 
 
+def _use(cost: float) -> Use:
+    return Use(int(cost * 200_000), int(cost * 20_000), cost)
+
+
 class FakeSession:
     """``pace`` is the time between two events in seconds."""
 
@@ -51,6 +55,7 @@ class FakeSession:
         self._pace = pace
         self._turns: dict[int, list[bytes]] = {}
         self._costs: dict[int, float] = {}
+        self._shares: dict[str, float] = {}  # what each subagent cost, of the first turn
         self._stopped = asyncio.Event()
 
     commands: list[list[str]] = []
@@ -102,6 +107,9 @@ class FakeSession:
                 except TimeoutError:
                     pass
                 self._costs[n] = (self._budget if self._scenario == "cap" else 0.02 * len(lines)) * i / len(lines)
+                if n == 1 and (parts := sum(b'"task_started"' in x for x in lines[:i])):
+                    share = round(self._costs[1] / (parts + 1), 6)
+                    self._shares = {f"fake-{k}": share for k in range(1, parts + 1)}
                 yield line
             at += len(line)
 
@@ -120,8 +128,9 @@ class FakeSession:
 
     async def account(self) -> Account:
         cost = round(sum(self._costs.values()), 6)
-        use = Use(int(cost * 200_000), int(cost * 20_000), cost)
-        return Account(cost, 0, {self._model: use} if cost else {}, {"": use} if cost else {}, provider="mock")
+        agents = {"": cost - sum(self._shares.values())} | self._shares
+        return Account(cost, 0, {self._model: _use(cost)} if cost else {}, {a: _use(c) for a, c in agents.items()} if cost else {},
+                       provider="mock")
 
     async def limit(self, budget_usd: float) -> None:
         self._budget = budget_usd
