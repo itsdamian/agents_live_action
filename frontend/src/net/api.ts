@@ -38,6 +38,7 @@ import type {
   PutSettingsResponse,
   RejectResponse,
   RerunResponse,
+  TaskChanges,
   StaffingDecision,
   StaffingResult,
   StaffingView,
@@ -58,6 +59,8 @@ export class ApiRequestError extends Error implements ApiError {
   readonly errors: unknown[];
   /** The server's own `detail` when `detail` was replaced by a readable text (503). */
   readonly serverDetail?: string;
+  /** 409 of a session line: the files that were changed in the meantime. */
+  conflicts: string[] = [];
   constructor(status: number, detail: string, errors: unknown[] = [], serverDetail?: string) {
     super(detail);
     this.name = "ApiRequestError";
@@ -130,7 +133,10 @@ export function createApi(fetchImpl?: ApiFetch) {
       }
       const { detail, errors } = normalizeError(parsed, res.status, res.statusText);
       if (res.status === 503) throw new ApiRequestError(503, UNAVAILABLE_TEXT, errors, detail);
-      throw new ApiRequestError(res.status, detail, errors);
+      const refused = new ApiRequestError(res.status, detail, errors);
+      const paths = (parsed as { conflicts?: unknown } | null)?.conflicts;
+      if (Array.isArray(paths)) refused.conflicts = paths.map(String);
+      throw refused;
     }
     if (res.status === 204) return undefined as T;
     const type = res.headers.get("Content-Type") ?? "";
@@ -159,9 +165,18 @@ export function createApi(fetchImpl?: ApiFetch) {
     tasks: (project: string) => get<TasksResponse>(`${p(project)}/tasks`),
     createTask: (project: string, req: NewTaskRequest) => send<NewTaskResponse>("POST", `${p(project)}/tasks`, req),
     taskDetail: (project: string, taskId: string) => get<TaskDetailResponse>(`${p(project)}/tasks/${enc(taskId)}`),
-    approve: (project: string, taskId: string) => send<ApproveResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/approve`),
-    reject: (project: string, taskId: string, note = "") =>
-      send<RejectResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/reject`, { note }),
+    /** `revision` (session lines): the changes the user has seen; 409 when there are newer ones. */
+    approve: (project: string, taskId: string, seen?: { revision: string | null }) =>
+      send<ApproveResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/approve`, seen),
+    /** `budget_usd` (session lines): what the task may cost from now on, in all. */
+    reject: (project: string, taskId: string, note = "", budget_usd?: number) =>
+      send<RejectResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/reject`, { note, budget_usd }),
+    abandon: (project: string, taskId: string) => send<unknown>("POST", `${p(project)}/tasks/${enc(taskId)}/abandon`),
+    /** What a session changed; `path`: that one file in full. */
+    changes: (project: string, taskId: string, path?: string) =>
+      get<TaskChanges>(`${p(project)}/tasks/${enc(taskId)}/changes${path === undefined ? "" : `?path=${enc(path)}`}`),
+    undoChanges: (project: string, taskId: string) =>
+      send<{ notes: { id: number; text: string }[] }>("POST", `${p(project)}/tasks/${enc(taskId)}/changes/undo`),
     start: (project: string, taskId: string) => send<StartResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/start`),
     /** `task` is null when it is gone, or the task with its earlier result (only a rerun was called off). */
     cancelTask: (project: string, taskId: string) => request<{ task: TaskRecord | null }>("DELETE", `${p(project)}/tasks/${enc(taskId)}`),

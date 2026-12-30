@@ -162,6 +162,38 @@ export interface RejectResponse {
   note: string;
 }
 
+/** One file a session changed. `lines`: a unified diff without its header; null for a file that is not text. */
+export interface ChangedFile {
+  path: string;
+  kind: "added" | "modified" | "deleted";
+  old_size: number;
+  new_size: number;
+  added: number;
+  removed: number;
+  lines?: string[] | null;
+  cut?: boolean;
+}
+
+/** `GET /tasks/{id}/changes`: what the newest session of a task did. */
+export interface TaskChanges {
+  session_id: string;
+  status: string;
+  error: string | null;
+  state: "proposed" | "applied" | "undone" | null;
+  /** To send along with the approval: the changes the user has seen. */
+  revision: string | null;
+  /** False: only the list of files is left, without their diffs. */
+  kept: boolean;
+  files: ChangedFile[];
+  /** Files that are never written, with the reason. */
+  skipped: Record<string, string>;
+  /** Old files that could not go back to their place when a write was undone. */
+  beside: string[];
+  tests_passed: boolean | null;
+  cost_usd: number;
+  budget_usd: number;
+}
+
 export interface StatusHistoryEntry {
   /** The agent name in the log file (e.g. `PM_agent`, or a custom agent's id). */
   agent: string;

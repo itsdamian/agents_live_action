@@ -8,6 +8,8 @@ import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
 import { defaultLineId } from "../../state/deskKey";
 import type { Gate } from "../../state/reducer";
 import type { AgentView, ServerEvent, TaskSummary } from "../../types/events";
+import { isSessionLine } from "../../lib/sessionLine";
+import { useOptionalPanels } from "../panels/PanelsContext";
 import { useOptionalToasts } from "../panels/Toasts";
 import styles from "./GateControls.module.css";
 
@@ -34,6 +36,7 @@ export interface GateControlsProps {
 export function GateControls({ gate }: GateControlsProps) {
   const env = useFactoryEnv();
   const toasts = useOptionalToasts();
+  const panels = useOptionalPanels();
   const state = useFactoryState();
   const [mode, setMode] = useState<"choose" | "note">("choose");
   const [note, setNote] = useState("");
@@ -60,6 +63,7 @@ export function GateControls({ gate }: GateControlsProps) {
   }, [busy]);
 
   const task = state.tasks[gate.taskId];
+  const session = isSessionLine(state.pipelines.find((p) => p.id === gate.pipelineId));
   const summary = (status: TaskSummary["status"], rework = 0): TaskSummary => ({
     id: gate.taskId,
     title: gate.title,
@@ -112,7 +116,7 @@ export function GateControls({ gate }: GateControlsProps) {
       // Stay locked: the server's task:approved / task:rejected event removes the gate.
     } catch (err) {
       setBusy(false);
-      if (err instanceof ApiRequestError && err.status === 409) setError(STALE_GATE_TEXT);
+      if (err instanceof ApiRequestError && err.status === 409 && !session) setError(STALE_GATE_TEXT);
       else setError(err instanceof ApiRequestError ? err.detail : "送出失敗，請再試一次");
     }
   };
@@ -131,6 +135,9 @@ export function GateControls({ gate }: GateControlsProps) {
 
   return (
     <div className={styles.gate} data-gate-task={gate.taskId} aria-busy={busy || undefined}>
+      {session && panels && env.mode === "live" && mode === "choose" && (
+        <button type="button" className={styles.btn} onClick={() => panels.open({ kind: "changes", taskId: gate.taskId })}>看差異</button>
+      )}
       {mode === "choose" ? (
         <div className={styles.row}>
           <button type="button" className={`${styles.btn} ${styles.yes}`} disabled={busy} onClick={() => void send("approve")}>

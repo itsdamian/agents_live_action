@@ -2,7 +2,8 @@
 
 ``python scripts/serve_fake_session.py --port 18766`` serves the real app with in-memory repositories and Mock
 sessions on a project ``demo`` that has a few files. No Docker, no database, no API key, nothing is spent.
-``--pace``: seconds between two events of a session. ``[9人]`` in a title: that many subagents. Everything lives in a temp directory removed on exit.
+``--pace``: seconds between two events of a session. ``[9人]`` in a title: that many subagents;
+``[many]``: changes of every kind. Everything lives in a temp directory removed on exit, or in ``--dir``.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import yaml  # noqa: E402
 
 from core.runtime import FactoryRuntime  # noqa: E402
 from core.session import fake, service  # noqa: E402
+from core.session.export import Export  # noqa: E402
 from core.stores.memory import (  # noqa: E402
     InMemoryLineupRepository,
     InMemoryNoteRepository,
@@ -42,7 +44,20 @@ from main import create_app  # noqa: E402
 class Crowd(fake.FakeSession):
     def __init__(self, task, record, *, pace: float) -> None:
         super().__init__(task, record, pace=pace)
+        self._many = "[many]" in task.title
         self._people = int(found[1]) if (found := re.search(r"\[(\d+)人\]", task.title)) else 0
+
+    async def result(self, base: dict[str, bytes]) -> Export:
+        found = await super().result(base)
+        if self._many:
+            page = "<h1>hello</h1>\n<script>document.title = 'ran'</script>\n<img src=x onerror=\"document.title='ran'\">\n"
+            found.files.update({
+                "README.md": b"# demo\n\nNow with a search page.\n", "src/page.html": page.encode(), "src/logo.png": bytes(range(256)),
+                "src/long.py": "".join(f"value_{i} = {i}\n" for i in range(3000)).encode()
+            })
+            found.skip(".env", "受保護的檔案")
+            found.files.pop("old.txt", None)
+        return found
 
     def _events(self, n: int) -> list[dict]:
         three = fake._PARTS
@@ -58,12 +73,15 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=18766)
     parser.add_argument("--project", default="demo")
+    parser.add_argument("--dir", help="a folder to keep the projects and sessions in")
     parser.add_argument("--pace", type=float, default=0.4)
     args = parser.parse_args()
     service.FakeSession = lambda task, record: Crowd(task, record, pace=args.pace)
     with tempfile.TemporaryDirectory() as tmp:
+        tmp = args.dir or tmp
         root = Path(tmp) / "projects"
-        (root / args.project).mkdir(parents=True)
+        (root / args.project).mkdir(parents=True, exist_ok=True)
+        (root / args.project / "old.txt").write_text("not needed any more\n", encoding="utf-8")
         (root / args.project / "README.md").write_text("# demo\n", encoding="utf-8")
         (root / args.project / "tasks.yaml").write_text(yaml.safe_dump({"tasks": []}), encoding="utf-8")
         tasks, runs = InMemoryTaskRepository(), InMemoryRunRepository()

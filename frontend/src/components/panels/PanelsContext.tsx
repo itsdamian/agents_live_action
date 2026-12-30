@@ -6,6 +6,7 @@ export type Panel =
   | { kind: "add-agent" }
   | { kind: "task-form" }
   | { kind: "task-detail"; taskId: string }
+  | { kind: "changes"; taskId: string }
   | { kind: "devops" }
   | { kind: "execution" }
   | { kind: "lines" }
@@ -23,7 +24,9 @@ export interface PanelsApi {
 
 const PanelsContext = createContext<PanelsApi | null>(null);
 
-const same = (a: Panel | null, b: Panel) => a !== null && a.kind === b.kind && (a.kind !== "task-detail" || (b.kind === "task-detail" && a.taskId === b.taskId));
+/** One key per panel; a task has its own. */
+export const panelKey = (p: Panel): string => ("taskId" in p ? `${p.kind}:${p.taskId}` : p.kind);
+const same = (a: Panel | null, b: Panel) => a !== null && panelKey(a) === panelKey(b);
 
 export function PanelsProvider({ children, initial = null }: { children: ReactNode; initial?: Panel | null }) {
   const [panel, setPanel] = useState<Panel | null>(initial);
@@ -33,6 +36,9 @@ export function PanelsProvider({ children, initial = null }: { children: ReactNo
   const api = useMemo(() => ({ panel, open, close, toggle }), [panel, open, close, toggle]);
   return <PanelsContext.Provider value={api}>{children}</PanelsContext.Provider>;
 }
+
+/** Null where nothing can be opened (a stage on its own). */
+export const useOptionalPanels = (): PanelsApi | null => useContext(PanelsContext);
 
 export function usePanels(): PanelsApi {
   const api = useContext(PanelsContext);

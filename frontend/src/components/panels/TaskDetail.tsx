@@ -14,7 +14,9 @@ import ui from "../../styles/ui.module.css";
 import type { TaskDetailResponse, TaskRun } from "../../types/api";
 import type { AgentView, PipelineView } from "../../types/events";
 import { GateControls } from "../stage/GateControls";
+import { LEAD_ID } from "../../lib/sessionLine";
 import { CancelTask } from "./CancelTask";
+import { useOptionalPanels } from "./PanelsContext";
 import { useToasts } from "./Toasts";
 import styles from "./TaskDetail.module.css";
 
@@ -159,6 +161,8 @@ export function TaskDetail({ taskId, onGone }: TaskDetailProps) {
 function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, startError, onCancelled }: { detail: TaskDetailResponse; lines: readonly PipelineView[]; replay: boolean; gate: React.ReactNode; liveStatus: keyof typeof STATUS_LABELS | undefined; onStart: () => void; starting: boolean; startError: string | null; onCancelled: (gone: boolean) => void }) {
   const t = detail.task;
   const status = liveStatus ?? t.status;
+  const panels = useOptionalPanels();
+  const session = detail.runs.some((r) => r.seats.some((s) => s.id === LEAD_ID));
   return (
     <div className={styles.overview}>
       <dl className={styles.facts}>
@@ -187,6 +191,11 @@ function Overview({ detail, lines, replay, gate, liveStatus, onStart, starting, 
       {!replay && status === "pending" && (
         <div className={ui.actions}>
           <CancelTask taskId={t.id} title={t.title} ranBefore={detail.runs.length > 0} onCancelled={onCancelled} />
+        </div>
+      )}
+      {!replay && session && panels && !gate && (
+        <div className={ui.actions}>
+          <button type="button" className={ui.btn} onClick={() => panels.open({ kind: "changes", taskId: t.id })}>看差異</button>
         </div>
       )}
       {gate && (

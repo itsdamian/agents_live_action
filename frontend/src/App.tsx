@@ -1,5 +1,6 @@
 import { Bench } from "./components/roster/Bench";
 import { AddAgentForm } from "./components/roster/AddAgentForm";
+import { ChangesPanel } from "./components/panels/ChangesPanel";
 import { ConnectionBanner } from "./components/panels/ConnectionBanner";
 import { ExecutionPanel } from "./components/panels/ExecutionPanel";
 import { ImportPanel } from "./components/panels/ImportPanel";
@@ -7,7 +8,7 @@ import { LinesPanel } from "./components/panels/LinesPanel";
 import { DevOpsButton, DevOpsDrawer } from "./components/panels/DevOpsDrawer";
 import { Header } from "./components/panels/Header";
 import { NoteWall } from "./components/panels/NoteWall";
-import { PanelsProvider, usePanels } from "./components/panels/PanelsContext";
+import { PanelsProvider, panelKey, usePanels } from "./components/panels/PanelsContext";
 import { Sheet } from "./components/panels/Sheet";
 import { StaffingPanel } from "./components/panels/StaffingPanel";
 import { StatsBar } from "./components/panels/StatsBar";
@@ -30,7 +31,7 @@ function PanelHost() {
   if (!panel) return null;
   // Each panel gets its own Sheet instance: swapping content inside one Sheet would drop keyboard
   // focus (the clicked button disappears) and leave Escape without a target.
-  const key = panel.kind === "task-detail" ? `task-detail:${panel.taskId}` : panel.kind;
+  const key = panelKey(panel);
   switch (panel.kind) {
     case "add-agent":
       return (
@@ -48,6 +49,12 @@ function PanelHost() {
       return (
         <Sheet key={key} title="任務詳情" onClose={close}>
           <TaskDetail taskId={panel.taskId} onGone={close} />
+        </Sheet>
+      );
+    case "changes":
+      return (
+        <Sheet key={key} title="看差異" onClose={close}>
+          <ChangesPanel taskId={panel.taskId} />
         </Sheet>
       );
     case "note-wall":
