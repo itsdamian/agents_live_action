@@ -21,6 +21,13 @@ AFTER = {"keep.txt": b"keep", "src/a.py": b"new a\n", "src/deep/er/new.py": b"ne
 
 
 def tree(root):
+    try:
+        return _tree(root)
+    except FileNotFoundError:  # a folder that Docker Desktop mounts, while it is listed: look again
+        return _tree(root)
+
+
+def _tree(root):
     found = {}
     for path in sorted(root.rglob("*")):
         name = path.relative_to(root).as_posix()
