@@ -14,11 +14,11 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from core.pipeline import EVENT_AGENT_PHASE, EVENT_STATION_UPDATE, PipelineOrchestrator
+from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, EVENT_STATION_UPDATE, PipelineOrchestrator
 from core.session import prompts
 from core.session.events import OutputReader, SessionEvent
 from core.session.secrets import hide
-from core.session.space import SessionSpace, SpaceFactory, TurnSpec
+from core.session.space import Check, SessionSpace, SpaceError, SpaceFactory, TurnSpec
 from core.stores import SessionAgentRecord, SessionRecord, SessionRepository
 from models.lineup import Lineup
 from models.session_line import LEAD_ID, session_lineup, session_settings
@@ -93,6 +93,8 @@ class SessionOrchestrator(PipelineOrchestrator):
         try:
             await space.open()
             failed = await self._work(task, record, space)
+        except SpaceError as e:
+            failed = str(e)
         except Exception:
             await self._over(record, space, "failed", "系統內部錯誤")
             raise  # the worker fails the task
@@ -113,14 +115,21 @@ class SessionOrchestrator(PipelineOrchestrator):
     async def _work(self, task: Task, record: SessionRecord, space: SessionSpace) -> str | None:
         """Turns until the user approves (``None``) or it can not go on (the reason)."""
 
-        prompt, n = prompts.task_prompt(task), 0
+        prompt, n, asked = prompts.task_prompt(task), 0, 0
+        left = limit = record.settings["timeout_min"] * 60  # working time until the user is asked
+        clock = asyncio.get_running_loop().time
         while True:
             n += 1
+            if left < 1:
+                return self._too_long(record)
+            began = clock()
             await self._sessions.update(record.id, status="working", turn=n, output_offset=0)
-            if problem := await self._turn(task, record, space, n, prompt):
+            if problem := await self._turn(task, record, space, n, prompt, max(1, int(left))):
                 return problem
             await self._sessions.update(record.id, status="testing")
+            left -= clock() - began
             check = await space.check(n)
+            await self._report(task, check, n - asked)
             await self._sessions.update(record.id, tests_passed=check.passed)
             if check.passed is False:
                 task.rework_count += 1
@@ -129,24 +138,41 @@ class SessionOrchestrator(PipelineOrchestrator):
                 if task.rework_count > task.max_reworks:
                     return REASON_TESTS
                 await self._again(task)
-                prompt = prompts.tests_failed_prompt(check.report)
+                prompt = prompts.tests_failed_prompt(check.feedback)
                 continue
             await self._sessions.update(record.id, status="awaiting_approval")
             decision, note = await self._await_approval(task, LEAD_ID)
             if decision == "approve":
                 return None
+            left, asked = limit, n
             await self._again(task)  # the user's wish: not counted against ``max_reworks``
             prompt = prompts.rework_prompt(note)
+
+    @staticmethod
+    def _too_long(record: SessionRecord) -> str:
+        return f"時間達到上限（{record.settings['timeout_min']} 分鐘）"
+
+    async def _report(self, task: Task, check: Check, attempt: int) -> None:
+        """The system's test, in the history and to the screens as the execution station's runs are."""
+
+        if check.passed is None:
+            return
+        paths = await self._persist_deliverable(task, LEAD_ID, check.report, name_suffix="_tests")
+        await self._emit(EVENT_RUN_EXECUTED, {
+            "task_id": task.id, "station": LEAD_ID, "attempt": attempt, "passed": check.passed, "files": check.files,
+            "rejected_paths": [], "commands": check.commands, "report_path": paths[0] if paths else None})
 
     async def _again(self, task: Task) -> None:
         await self._emit(EVENT_STATION_UPDATE, {"station": LEAD_ID, "status": "rework", "task": self._task_summary(task)})
 
     # -- one turn ---------------------------------------------------------------------------------
-    async def _turn(self, task: Task, record: SessionRecord, space: SessionSpace, n: int, prompt: str) -> str | None:
+    async def _turn(self, task: Task, record: SessionRecord, space: SessionSpace, n: int, prompt: str,
+                    timeout_s: int) -> str | None:
         self._set_station(LEAD_ID, "working", task)
         await self._emit(EVENT_STATION_UPDATE, {"station": LEAD_ID, "status": "working", "task": self._task_summary(task)})
         started = asyncio.get_running_loop().time()
-        await space.start(n, TurnSpec(prompt, await self._system(record), await self._roles() if self._roles else {}))
+        await space.start(n, TurnSpec(
+            prompt, await self._system(record, space), timeout_s, await self._roles() if self._roles else {}))
         watch = _Watch(self, task, record, space)
         ticker = asyncio.create_task(watch.tick())
         try:
@@ -164,7 +190,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             if cost >= record.budget_usd:
                 problem = f"費用達到上限（${record.budget_usd:g}）"
             elif end.timed_out:
-                problem = f"時間達到上限（{record.settings['timeout_min']} 分鐘）"
+                problem = self._too_long(record)
             elif end.out_of_memory:
                 problem = "記憶體不足"
             else:
@@ -178,9 +204,9 @@ class SessionOrchestrator(PipelineOrchestrator):
         })
         return problem
 
-    async def _system(self, record: SessionRecord) -> str:
+    async def _system(self, record: SessionRecord, space: SessionSpace) -> str:
         return prompts.system_prompt(record.settings, claude_md=await asyncio.to_thread(_claude_md, self.project_path),
-                                     notes=record.notes)
+                                     notes=record.notes, commands=space.commands)
 
 
 def _claude_md(project: Path) -> str:

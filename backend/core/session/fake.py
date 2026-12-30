@@ -51,6 +51,8 @@ class FakeSession:
         self._costs: dict[int, float] = {}
         self._stopped = asyncio.Event()
 
+    commands: list[list[str]] = []
+
     async def open(self) -> None:
         pass
 
@@ -108,8 +110,8 @@ class FakeSession:
 
     async def check(self, n: int) -> Check:
         if self._scenario == "fix" and n == 1:
-            return Check(False, "（示範）tests/test_api.py：預期 200，實際 500")
-        return Check(True, "（示範）全部通過")
+            return Check(False, "（示範）tests/test_api.py：預期 200，實際 500", "（示範）1 個測試失敗")
+        return Check(True, report="（示範）全部通過")
 
     async def close(self) -> None:
         self._stopped.set()

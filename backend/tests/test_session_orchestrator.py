@@ -9,6 +9,7 @@ from tests.pipeline_harness import make_project, make_task
 
 from core.session.fake import FakeSession
 from core.session.orchestrator import SessionOrchestrator
+from core.session.space import Check, SpaceError
 from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
 from core.task_history import HistoryRecorder, TrackerUsage
 from core.usage_tracker import UsageTracker
@@ -76,7 +77,7 @@ class Line:
         return [e if e != "station:update" else f"{d['station']}:{d['status']}" for e, d in self.events]
 
 
-START = ["task:created", "lead:working", "lead:done"]
+START = ["task:created", "lead:working", "lead:done", "run:executed"]
 APPROVED = ["task:awaiting_approval", "task:approved", "task:completed"]
 
 
@@ -92,8 +93,8 @@ def test_a_team_works_waits_for_the_user_and_is_done(tmp_path):
     assert [(a.name, a.status, bool(a.summary)) for a in line.agents] == [
         ("寫後端", "done", True), ("寫前端", "done", True), ("寫測試", "done", True)]
     # How the lead divides the work is kept with the task (R2).
-    [said] = (line.project / "deliverables" / line.task.id).iterdir()
-    assert "分成 3 部分" in said.read_text()
+    said, tests = sorted((line.project / "deliverables" / line.task.id).iterdir())
+    assert "分成 3 部分" in said.read_text() and "全部通過" in tests.read_text()
 
 
 def test_what_the_subagents_do_goes_to_the_live_channel_only(tmp_path):
@@ -125,9 +126,50 @@ def test_no_subagents_allowed_means_alone(tmp_path):
 
 def test_failing_tests_go_back_to_the_same_session(tmp_path):
     line = Line(tmp_path, "[fix]").run(("approve",))
-    assert line.names == [*START, "lead:rework", "lead:working", "lead:done", *APPROVED]
+    assert line.names == [*START, "lead:rework", "lead:working", "lead:done", "run:executed", *APPROVED]
     assert (len(line.spaces), line.session.turn, line.task.rework_count) == (1, 2, 1)
     assert "預期 200，實際 500" in line.specs[1].prompt
+
+
+def space_with(line, **changed):
+    make = line.orch._space
+
+    def space(task, record):
+        made = make(task, record)
+        for name, value in changed.items():
+            setattr(made, name, value)
+        return made
+
+    line.orch._space = space
+
+
+def test_a_project_without_tests_reaches_the_gate_marked_as_untested(tmp_path):
+    async def check(n):
+        return Check(None)
+
+    line = Line(tmp_path, "[solo]")
+    space_with(line, check=check)
+    line.run(("approve",))
+    assert "run:executed" not in line.names and line.at_gate.tests_passed is None
+
+
+def test_a_test_that_can_not_run_fails_the_task_and_is_not_the_sessions_fault(tmp_path):
+    async def check(n):
+        raise SpaceError("系統測試無法執行：連不上 runner")
+
+    line = Line(tmp_path, "[solo]")
+    space_with(line, check=check)
+    line.run()
+    assert (line.names[-1], line.session.turn, line.task.rework_count) == ("task:failed", 1, 0)
+    assert line.events[-1][1]["reason"] == line.session.error == "系統測試無法執行：連不上 runner"
+
+
+def test_the_time_limit_holds_for_all_corrections_together(tmp_path):
+    line = Line(tmp_path, "[fix]")
+    line.orch.settings["timeout_min"] = 0.02  # 1.2 s
+    space_with(line, _pace=0.1)
+    line.run()
+    assert line.names[-1] == "task:failed" and "時間達到上限" in line.session.error
 
 
 def test_failing_tests_end_the_task_at_the_limit_and_never_reach_the_gate(tmp_path):
@@ -158,15 +200,9 @@ def test_an_unexpected_error_cleans_up(tmp_path):
     async def broken(*a):
         raise RuntimeError("boom")
 
+    space_with(line, check=broken)
+
     async def go():
-        make = line.orch._space
-
-        def space(task, record):
-            made = make(task, record)
-            made.check = broken
-            return made
-
-        line.orch._space = space
         with pytest.raises(RuntimeError):
             await line.orch.process_task(line.task)
         return await line.record()

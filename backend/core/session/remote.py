@@ -1,0 +1,200 @@
+"""A real session: its containers at the runner, its account at the gateway (plan S3, S5, S7, S8).
+
+The calls wait out a restart of either service. What the session itself says decides nothing here: exit
+codes come from Docker through the runner, the cost from the gateway, the test result from a sandbox the
+session never saw.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import tempfile
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
+
+import httpx
+
+from agents.run_agent import RunAgent
+from core.execution.languages import PYTHON_IMAGE
+from core.execution.runner_client import Runner
+from core.execution.settings import ExecutionSettings
+from core.execution.workspace import WorkspaceError, build_tar, collect_project_files
+from core.llm_client import ANTHROPIC_MODELS
+from core.session.export import SYSTEM_FILES, read_export
+from core.session.space import Check, SpaceError, TurnEnd, TurnSpec
+from core.stores import SessionRecord
+from core.usage_tracker import session_rates
+from models.task import Task
+
+logger = logging.getLogger(__name__)
+
+PATIENCE_S = 120  # how long a service may be away
+QUEUE_S = 900  # how long a turn waits for a free place, like the execution station
+RETRY_S = 2.0
+CLI_SHARE = 0.9  # the CLI is told less than the gateway allows, so the lead can still end properly
+
+
+class Service:
+    """The runner or the gateway: an address and the file with the secret it shares with the backend."""
+
+    def __init__(self, name: str, url: str, secret_file: str, client: httpx.AsyncClient) -> None:
+        self.name, self.url, self._secret_file, self.client = name, url.rstrip("/"), secret_file, client
+
+    def headers(self) -> dict[str, str]:
+        try:
+            return {"Authorization": f"Bearer {Path(self._secret_file).read_text().strip()}"}
+        except OSError as e:
+            raise SpaceError(f"讀不到 {self.name} 的密鑰檔") from e
+
+    async def ask(self, method: str, path: str, *, patience: float = PATIENCE_S, ok: tuple[int, ...] = (),
+                  **kwargs) -> httpx.Response:
+        """Asked again while the service is away (no answer, 502-504); ``ok`` names error codes to return."""
+
+        loop = asyncio.get_running_loop()
+        until = loop.time() + patience
+        while True:
+            try:
+                reply = await self.client.request(method, self.url + path, headers=self.headers(), **kwargs)
+                if reply.status_code < 400 or reply.status_code in ok:
+                    return reply
+                what = f"HTTP {reply.status_code}：{_detail(reply)}"
+                if reply.status_code not in (502, 503, 504):
+                    raise SpaceError(f"{self.name} 拒絕了請求（{what}）")
+            except httpx.TransportError as e:
+                what = type(e).__name__
+            if loop.time() >= until:
+                raise SpaceError(f"{self.name} 無法使用（{what}）")
+            await asyncio.sleep(RETRY_S)
+
+
+def _detail(reply: httpx.Response) -> str:
+    try:
+        return str(reply.json()["detail"])[:200]
+    except (ValueError, KeyError, TypeError):
+        return reply.text[:200]
+
+
+class RemoteSession:
+    def __init__(self, task: Task, record: SessionRecord, project: Path, *, runner: Service, gateway: Service,
+                 sandbox: Runner | None, execution: ExecutionSettings) -> None:
+        self._task, self._record, self._project = task, record, project
+        self._runner, self._gateway, self._sandbox, self._execution = runner, gateway, sandbox, execution
+        self._path = f"/v1/sessions/{record.id}"
+        self._account = f"/sessions/{record.id}"
+
+    @property
+    def commands(self) -> list[list[str]]:
+        return [c.argv for c in self._execution.commands] if self._execution.enabled else []
+
+    async def open(self) -> None:
+        settings = self._record.settings
+        try:
+            files = await asyncio.to_thread(collect_project_files, self._project, self._execution.exclude)
+        except WorkspaceError as e:
+            raise SpaceError(str(e)) from e
+        await self._gateway.ask("PUT", self._account, json={
+            "models": {m: session_rates(m) for m in ANTHROPIC_MODELS}, "budget_usd": self._record.budget_usd,
+            "max_parallel": settings["max_concurrent"] + 1})
+        # 409: an earlier try got through and only its answer was lost.
+        await self._runner.ask("PUT", self._path, files={"files": ("project.tar", build_tar(files), "application/x-tar")},
+                               ok=(409,), timeout=60)
+
+    async def start(self, n: int, spec: TurnSpec) -> None:
+        settings = self._record.settings
+        token = (await self._gateway.ask("POST", f"{self._account}/token")).json()["token"]
+        turn = {
+            "image": self._execution.image or PYTHON_IMAGE, "env": self._execution.env, "prompt": spec.prompt,
+            "system": spec.system, "agents": spec.agents, "token": token, "model": settings["model"],
+            "claude_session": str(uuid.UUID(self._record.id)), "resume": n > 1, "timeout_s": spec.timeout_s,
+            "budget_usd": max(0.01, (self._record.budget_usd - await self.spent()) * CLI_SHARE),
+            "max_concurrent": settings["max_concurrent"], "max_total": settings["max_total"],
+        }
+        # The image may have to be pulled first, hence the long wait for an answer.
+        reply = await self._runner.ask("POST", f"{self._path}/turns/{n}", json=turn, patience=QUEUE_S, ok=(409,), timeout=600)
+        if reply.status_code == 409 and (await self._status(n)) is None:
+            raise SpaceError(f"runner 拒絕了請求（{_detail(reply)}）")
+
+    async def _status(self, n: int) -> dict | None:
+        reply = await self._runner.ask("GET", f"{self._path}/turns/{n}", ok=(404,), timeout=60)
+        return None if reply.status_code == 404 else reply.json()
+
+    async def output(self, n: int, offset: int) -> AsyncIterator[bytes]:
+        while True:
+            whole = False
+            try:
+                async with self._runner.client.stream(
+                    "GET", f"{self._runner.url}{self._path}/turns/{n}/output", params={"offset": offset},
+                    headers=self._runner.headers(), timeout=httpx.Timeout(60, connect=5),
+                ) as reply:
+                    if reply.status_code == 200:
+                        async for chunk in reply.aiter_bytes():
+                            offset += len(chunk)
+                            yield chunk
+                        whole = True
+            except httpx.TransportError:  # a restart, or a minute of silence: go on from ``offset``
+                pass
+            status = await self._status(n)
+            if status is None:
+                raise SpaceError("session 的容器不見了")
+            if status["state"] != "running" and whole:
+                return
+            await asyncio.sleep(0 if whole else 0.5)
+
+    async def end_of(self, n: int) -> TurnEnd:
+        status = await self._status(n)
+        if status is None or status["state"] == "running":
+            raise SpaceError("session 的容器不見了" if status is None else "session 還沒有結束")
+        return TurnEnd(status["exit_code"], status["timed_out"], status["out_of_memory"], status["stderr"])
+
+    async def spent(self) -> float:
+        return (await self._gateway.ask("GET", self._account)).json()["spent_usd"]
+
+    async def _files(self) -> dict[str, bytes]:
+        """The project as the session left it, with the platform's own files as they were."""
+
+        with tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024) as kept:
+            try:
+                async with self._runner.client.stream("GET", f"{self._runner.url}{self._path}/files",
+                                                      headers=self._runner.headers(), timeout=60) as reply:
+                    if reply.status_code != 200:
+                        raise SpaceError(f"runner 無法交回檔案（HTTP {reply.status_code}）")
+                    async for chunk in reply.aiter_bytes():
+                        await asyncio.to_thread(kept.write, chunk)
+            except httpx.TransportError as e:
+                raise SpaceError("讀取 session 的檔案時中斷；檔案可能太大") from e
+            kept.seek(0)
+            try:
+                export = await asyncio.to_thread(read_export, kept, self._execution.exclude)
+                before = await asyncio.to_thread(collect_project_files, self._project, self._execution.exclude)
+            except WorkspaceError as e:
+                raise SpaceError(str(e)) from e
+        return export.files | {p: data for p, data in before.items() if p.casefold() in SYSTEM_FILES}
+
+    async def check(self, n: int) -> Check:
+        if not self.commands:
+            return Check(None)
+        agent = RunAgent("session_tests", self._execution, self._sandbox)
+        result = await asyncio.to_thread(agent.run, self._task, {"files": await self._files()}, self._project)
+        if not result.success:
+            raise SpaceError(f"系統測試無法執行：{result.error}")
+        meta = result.meta
+        return Check(meta["passed"], meta["feedback"], report=meta["report_full"], commands=meta["commands"], files=meta["files"])
+
+    async def close(self) -> None:
+        """The token first: from then on nothing can cost money, whatever fails afterwards."""
+
+        problems = []
+        steps: list[Callable[[], Awaitable[object]]] = [
+            lambda: self._gateway.ask("DELETE", f"{self._account}/token", ok=(404,), patience=10),
+            lambda: self._runner.ask("DELETE", self._path, ok=(404,), patience=10, timeout=60),
+            lambda: self._gateway.ask("DELETE", self._account, ok=(404,), patience=10),
+        ]
+        for step in steps:
+            try:
+                await step()
+            except SpaceError as e:
+                problems.append(str(e))
+        if problems:
+            logger.warning("session %s: not everything was removed: %s", self._record.id, "; ".join(problems))

@@ -1,6 +1,6 @@
 """Where a session runs, as the orchestrator sees it (plan S5, S7).
 
-Two implementations: :class:`core.session.fake.FakeSession` (Mock) and the runner with the gateway.
+Two implementations: :class:`core.session.fake.FakeSession` (Mock) and :class:`core.session.remote.RemoteSession`.
 """
 
 from __future__ import annotations
@@ -13,12 +13,17 @@ from core.stores import SessionRecord
 from models.task import Task
 
 
+class SpaceError(Exception):
+    """The session can not go on for a reason of ours, not of its work; the message is for the user."""
+
+
 @dataclass(frozen=True)
 class TurnSpec:
-    """One ``claude -p``. The session's limits come from its record."""
+    """One ``claude -p``. The session's other limits come from its record."""
 
     prompt: str
     system: str
+    timeout_s: int
     agents: dict[str, dict] = field(default_factory=dict)
 
 
@@ -32,13 +37,21 @@ class TurnEnd:
 
 @dataclass(frozen=True)
 class Check:
-    """The system's own test. ``passed`` is ``None`` when the project has nothing to run."""
+    """The system's own test. ``passed`` is ``None`` when the project has nothing to run. ``feedback`` is
+    for the session, ``report`` and ``commands`` for the user."""
 
     passed: bool | None
+    feedback: str = ""
     report: str = ""
+    commands: list[dict] = field(default_factory=list)
+    files: int = 0
 
 
 class SessionSpace(Protocol):
+    @property
+    def commands(self) -> list[list[str]]:
+        """What the system will run to test the work, for the lead to know."""
+
     async def open(self) -> None:
         """Copy the project in; nothing runs yet."""
 

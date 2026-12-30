@@ -6,7 +6,8 @@ infrastructure error (runner down, workspace cannot be built): the task fails wi
 A build/test failure is ``success=True`` with ``meta["passed"] == False``.
 
 ``context`` keys: ``manifest`` (a parsed :class:`Manifest`, required), ``on_progress`` (optional
-``callable(text, index, total)``, called from the worker thread before each command) and
+``callable(text, index, total)``, called from the worker thread before each command),
+``files`` (optional: the whole workspace, instead of the project with the manifest on top) and
 ``wait_for_runner_s`` (optional: give a runner that does not answer yet this long to start).
 """
 
@@ -30,7 +31,7 @@ from core.execution.report import (
 )
 from core.execution.runner_client import Runner, RunnerError, RunnerUnavailable
 from core.execution.settings import ExecutionSettings
-from core.execution.workspace import WorkspaceError, build_workspace
+from core.execution.workspace import WorkspaceError, build_tar, build_workspace
 from models.lineup import short_image_name
 from models.task import Task
 
@@ -77,11 +78,14 @@ class RunAgent:
                 raise RunnerUnavailable("這個專案沒有啟用執行站（請在「執行環境」啟用）")
             if self.runner is None:
                 raise RunnerUnavailable("runner 沒有啟用（RUNNER_MODE=off）")
-            if manifest.empty:
+            files = context.get("files")
+            if files is not None:
+                outcome.files = len(files)
+            if manifest.empty and files is None:
                 outcome.empty_manifest = True
             else:
                 self._wait_for_runner(context.get("wait_for_runner_s") or 0, on_progress)
-                self._execute(task, manifest, project_path, outcome, on_progress)
+                self._execute(task, manifest, project_path, outcome, on_progress, files)
         except (RunnerError, WorkspaceError) as exc:
             error = str(exc)
         except Exception as exc:  # noqa: BLE001 - never crash the pipeline
@@ -144,8 +148,11 @@ class RunAgent:
                 told = True
             time.sleep(RUNNER_POLL_S)
 
-    def _execute(self, task, manifest, project_path, outcome, on_progress) -> None:
-        tar = build_workspace(project_path or ".", manifest.files, self.settings.exclude)
+    def _execute(self, task, manifest, project_path, outcome, on_progress, files=None) -> None:
+        if files is not None:
+            tar = build_tar(files)
+        else:
+            tar = build_workspace(project_path or ".", manifest.files, self.settings.exclude)
         runs = self._plan(manifest)
         # Suggestions the allowlist refused are listed (not run) so the report explains them.
         skipped = [
