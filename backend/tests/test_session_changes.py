@@ -530,3 +530,63 @@ def test_only_our_own_staging_folders_are_removed(tmp_path):
     w.store.recover("p", w.root)
     assert sorted(x.name for x in w.root.glob(".ala-*")) == [".ala-write-file", ".ala-write-mine"]
     assert w.store.recover("p", tmp_path / "gone") == []
+
+
+@pytest.mark.parametrize("killed", [True, False])
+@pytest.mark.parametrize("before, after, theirs, at", [
+    ({"config": b"old", "z": b"1"}, {"config/a": b"new", "z": b"2"}, "config/cache.tmp", "move z to"),
+    ({"dir/x": b"old", "z": b"1"}, {"dir": b"new", "z": b"2"}, "dir", "to dir")], ids=["now a folder", "now a file"])
+def test_an_old_file_that_has_lost_its_place_is_kept_beside_it(tmp_path, monkeypatch, killed, before, after, theirs, at):
+    w = World(tmp_path, before, after)
+
+    def step(what):
+        if (what.startswith(at) or what.endswith(at)) and not (w.root / theirs).is_file():
+            write_later(w, theirs)
+            if killed:
+                raise Killed
+            write_later(w, "z")
+
+    monkeypatch.setattr(mod, "_step", step)
+    if killed:
+        with pytest.raises(Killed):
+            w.apply()
+        ChangeStore(tmp_path / "data").recover("p", w.root)
+    else:
+        with pytest.raises(ChangesError, match=r"另存為：\S+\.ala-old-"):
+            w.apply()
+    files = w.files()
+    assert files.pop(theirs) == b"typed just now" and files.pop("z") == (b"1" if killed else b"typed just now")
+    ((name, content),) = files.items()
+    assert ".ala-old-" in name and content == b"old" and not list(w.root.glob(".ala-*"))
+
+
+def test_cut_off_twice(tmp_path, monkeypatch):
+    """The write at one step, putting it back at another: a second try must not take what is back for ours."""
+
+    before = {"Read.md": b"1", "b": b"old", "d/x": b"x", "e": b"e"}
+    after = {"read.md": b"1", "b": b"new", "d": b"file", "e/y": b"y", "n": b"n"}
+    runs = 0
+    for first in (8, 11, 14, 17, 20, 23, 26):
+        for second in range(1, 40):
+            monkeypatch.setattr(mod, "_step", lambda what: None)
+            w = World(tmp_path / f"{first}-{second}", before, after)
+            steps(monkeypatch, first, Killed())
+            try:
+                w.apply()
+            except Killed:
+                pass
+            seen = steps(monkeypatch, second, Killed())
+            try:
+                ChangeStore(tmp_path / f"{first}-{second}" / "data").recover("p", w.root)
+            except Killed:
+                pass
+            monkeypatch.setattr(mod, "_step", lambda what: None)
+            w.store = ChangeStore(tmp_path / f"{first}-{second}" / "data")
+            w.store.recover("p", w.root)
+            assert w.files() == (after if w.store.state("p", ID) == "applied" else before), (first, second)
+            w.apply()
+            assert w.files() == after and not list(w.root.glob(".ala-*")), (first, second)
+            runs += 1
+            if len(seen) < second:
+                break
+    assert runs > 60

@@ -402,8 +402,9 @@ class _Folder:
                 pass
 
     def put_back(self, changes: list[Change], owners: dict[str, list[int]], stage: str, made: list[str]) -> list[str]:
-        """Undo a :meth:`put` that got anywhere; cut off itself, it can be done again. Returns what somebody
-        else changed since: it stays."""
+        """Undo a :meth:`put` that got anywhere; cut off itself, it can be done again. What somebody else
+        changed since stays. Returns the names under which old files are kept that have lost their place. The
+        staging folder is left to the caller, to go once this is on record."""
 
         def there() -> set[str]:
             try:
@@ -412,7 +413,7 @@ class _Folder:
             except FileNotFoundError:
                 return set()
 
-        others, names = [], there()
+        kept, names = [], there()
         if READY in names:
             for i, c in enumerate(changes):
                 ours = f"{stage}/new-{i}"
@@ -423,25 +424,42 @@ class _Folder:
                 elif self.same_file(ours, c.path):  # placed, but not yet gone from here
                     self._remove(c.path)
             self.remove_empty(made)
+            # Looked at once more before anything is taken for somebody else's: a folder that Docker Desktop
+            # mounts says now and then that something is not there although it is.
+            left = there()
             for i, c in enumerate(changes):
-                if c.old is None:
+                if c.new is not None and f"new-{i}" not in left and self.holds(c.path, c.new):
+                    raise OSError(errno.EAGAIN, "not put back", c.path)
+            for i, c in enumerate(changes):
+                if f"old-{i}" not in names:
                     continue
-                if not self.holds(c.path, None):
-                    if not self.holds(c.path, c.old):
-                        others.append(c.path)
-                elif f"old-{i}" in names:
+                if self.holds(c.path, None):
                     self._move(f"{stage}/old-{i}", c.path)  # as it is now: with an edit that was saved into it
-            # Looked at once more before the old files here go: a folder that Docker Desktop mounts says now
-            # and then that something is not there although it is.
-            names = there()
+                elif taken := self._taken(c.path):  # else somebody saved a file of that name: theirs is the newer
+                    beside = f"{taken}.ala-old-{secrets.token_hex(3)}{c.path[len(taken):]}"
+                    self._move(f"{stage}/old-{i}", beside)
+                    kept.append(beside)
+            names = there()  # and once more before the old files here go
             for i, c in enumerate(changes):
-                placed = c.new is not None and f"new-{i}" not in names and self.holds(c.path, c.new)
-                if placed or (f"old-{i}" in names and self.holds(c.path, None)):
+                if f"old-{i}" in names and self.holds(c.path, None):
                     raise OSError(errno.EAGAIN, "not put back", c.path)
         elif any(name.startswith("old-") for name in names):
             raise OSError(errno.EAGAIN, "not all of the folder is seen", stage)
-        self.clear(stage)
-        return others
+        return kept
+
+    def _taken(self, path: str) -> str | None:
+        """What keeps a file from its place: a folder of its name, or a file where one of its folders was."""
+
+        for parent in _parents(path):
+            found = self.look(parent)
+            if found is not None and not stat.S_ISDIR(found.st_mode):
+                return parent
+        found = self.look(path)
+        if found is None or not stat.S_ISDIR(found.st_mode):
+            return None
+        if not any(self._under(path)):
+            raise OSError(errno.EAGAIN, "an empty folder is in the way", path)
+        return path
 
 
 # -- what is kept ----------------------------------------------------------------------------------
@@ -550,7 +568,8 @@ class ChangeStore:
             changes = kept[0] if to == "applied" else [c.reversed() for c in kept[0]]
             try:
                 if state.get("doing"):
-                    state = self._put_back(project_id, session_id, project)
+                    self._put_back(project_id, session_id, project)
+                    state = self._read_state(project_id, session_id)
                 if not changes:
                     self._write_state(project_id, session_id, {"state": to, **more})
                     return
@@ -569,8 +588,10 @@ class ChangeStore:
                         after = {"state": to, "owners": owners, "made": doing["made"] if to == "applied" else [],
                                  "stage": doing["stage"], **more}
                         self._write_state(project_id, session_id, after)
-                    except Exception:
-                        self._put_back(project_id, session_id, project)
+                    except Exception as e:
+                        if beside := self._put_back(project_id, session_id, project).get("beside"):
+                            why = str(e) if isinstance(e, ChangesError) else "無法寫入專案，已還原"
+                            raise ChangesError(f"{why}。原位置被占用的舊檔案另存為：{'、'.join(beside)}") from e
                         raise
                     try:  # done; the rest is only tidying
                         folder.clear(doing["stage"])
@@ -596,17 +617,22 @@ class ChangeStore:
             for left in reversed(range(PUT_BACK_TRIES)):
                 try:
                     with _Folder(project) as folder:
-                        others = folder.put_back(changes, state["owners"], doing["stage"], doing["made"])
+                        beside = folder.put_back(changes, state["owners"], doing["stage"], doing["made"])
                     break
                 except OSError:
                     if not left:
                         raise
                     time.sleep(0.3)
-            if others:
-                logger.warning("session %s: changed by others since, so left as they are: %s", session_id, others)
+            if beside:
+                logger.warning("session %s: old files whose place is taken are kept as %s", session_id, beside)
             state["stage"] = doing["stage"]
             self._write_state(project_id, session_id, state)
-            return state
+            try:  # put back and on record: the rest is only tidying
+                with _Folder(project) as folder:
+                    folder.clear(doing["stage"])
+            except OSError:
+                logger.exception("session %s: %s could not be removed", session_id, doing["stage"])
+            return state | {"beside": beside}
         except Exception as e:
             logger.exception("session %s: the write that was cut off could not be undone", session_id)
             raise _Stuck from e
