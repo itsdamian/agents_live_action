@@ -25,9 +25,10 @@ regexTarget = "line"
 regexes = ['''SECRET = "Top''']
 
 # test_session_events.py checks that a value like a key is hidden from the screens, test_session_lines_api.py
-# that a note with one is refused; this is the value (in the history since f224bac).
+# that a note with one is refused; these are the values (in the history since f224bac and 5d9cc92).
 [[allowlists]]
-description = "fake key in the session tests"
+description = "fake key and password in the session tests"
 condition = "AND"
 paths = ['''^backend/tests/test_session_(events|lines_api)\.py$''']
-regexes = ['''abcdef123456''']
+regexTarget = "line"
+regexes = ['''abcdef123456''', '''curl -u admin:hunter2secret''']
