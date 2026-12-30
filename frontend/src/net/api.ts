@@ -165,6 +165,8 @@ export function createApi(fetchImpl?: ApiFetch) {
     start: (project: string, taskId: string) => send<StartResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/start`),
     /** `task` is null when it is gone, or the task with its earlier result (only a rerun was called off). */
     cancelTask: (project: string, taskId: string) => request<{ task: TaskRecord | null }>("DELETE", `${p(project)}/tasks/${enc(taskId)}`),
+    /** End the session that works on the task: it fails as stopped, nothing more is spent. */
+    stopTask: (project: string, taskId: string) => send<unknown>("POST", `${p(project)}/tasks/${enc(taskId)}/stop`),
     rerun: (project: string, taskId: string) => send<RerunResponse>("POST", `${p(project)}/tasks/${enc(taskId)}/rerun`),
     /** Absolute-path helpers for links (logs, deliverables come with their own URLs in the detail). */
     tasksExportUrl: (project: string) => `${p(project)}/tasks/export`,

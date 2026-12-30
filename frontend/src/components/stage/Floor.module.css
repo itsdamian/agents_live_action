@@ -18,3 +18,9 @@
   flex: 0 0 100%; margin: 0; order: -3; text-align: left;
   font-size: var(--fs-sm, 13px); font-weight: 700; color: var(--ink-soft); letter-spacing: .04em;
 }
+
+/* Subagents of a session beyond the desks on the floor. */
+.more {
+  flex: none; margin: 0; align-self: center; padding: 8px 14px; border: 2px dashed var(--line-strong); border-radius: 999px;
+  background: var(--surface); color: var(--ink-soft); font-size: var(--fs-sm, 13px); font-weight: 700;
+}

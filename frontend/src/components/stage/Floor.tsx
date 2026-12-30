@@ -5,6 +5,7 @@ import type { CSSProperties } from "react";
 import { metricsStyle, type DeskMetrics } from "../../lib/layout";
 import type { DeskView } from "../../state/selectors";
 import { Desk } from "./Desk";
+import { SessionMeter } from "./SessionMeter";
 import styles from "./Floor.module.css";
 import { Tray } from "./Tray";
 
@@ -26,9 +27,12 @@ export interface FloorProps {
   /** Desk whose recent-actions card is open. */
   cardDesk?: string | null;
   cardInline?: boolean;
+  /** Subagents at work beyond the desks that fit. */
+  hidden?: number;
 }
 
-export function Floor({ pipelineId, name, showName = false, views, metrics, queue, done, failed, onRemoveAgent, onOpenInbox, onOpenOutbox, onToggleCard, cardDesk = null, cardInline = true }: FloorProps) {
+export function Floor({ pipelineId, name, showName = false, views, metrics, queue, done, failed, onRemoveAgent, onOpenInbox, onOpenOutbox, onToggleCard, cardDesk = null, cardInline = true, hidden = 0 }: FloorProps) {
+  const lead = views.find((v) => v.lead);
   return (
     <div
       className={styles.floor}
@@ -39,10 +43,12 @@ export function Floor({ pipelineId, name, showName = false, views, metrics, queu
       aria-label={name}
     >
       {showName && name && <h3 className={styles.name}>{name}</h3>}
+      {lead?.lead?.running && <SessionMeter running={lead.lead.running} waiting={lead.gate !== null} />}
       <Tray kind="inbox" count={queue} onOpen={onOpenInbox} />
       {views.map((v) => (
         <Desk key={v.id} view={v} onRemove={onRemoveAgent} compact={metrics.compact} onToggleCard={onToggleCard} cardOpen={cardDesk === v.id} cardInline={cardInline} />
       ))}
+      {hidden > 0 && <p className={styles.more} role="status">還有 {hidden} 人</p>}
       <Tray kind="outbox" count={done} failed={failed} onOpen={onOpenOutbox} />
     </div>
   );

@@ -333,6 +333,8 @@ const EVENT_CHECKS: Record<EventName, Check> = {
   "agent:left": obj({ agent_id: str, pipeline_id: str }),
   "pipeline:updated": obj({ pipeline: pipelineCore, agents: arr(agentView) }),
   "pipeline:pending": obj({ pipeline_id: str, seats: arr(str), reason: str, task_id: str }),
+  "session:agent": obj({ task_id: str, session_id: str, agent_id: str, name: str, role: str, status: str, action: str, summary: str }),
+  "session:usage": obj({ task_id: str, session_id: str, cost_usd: num, budget_usd: num }),
   "pipeline:removed": obj({ pipeline_id: str }),
   "llm:updated": obj({
     project_llm: llmChoice,

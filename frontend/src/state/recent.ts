@@ -3,6 +3,8 @@
 // way the old frontend/js/stations.js built its log: actions that happened before the page loaded
 // are not known to the client, so a fresh page starts with an empty list.
 
+import { LEAD_ID } from "../lib/sessionLine";
+import { subSeat } from "./sessionAgents";
 import type { ServerEvent } from "../types/events";
 
 export const RECENT_LIMIT = 5;
@@ -16,7 +18,8 @@ export type RecentKind =
   | "fail" // agent:phase verdict, sent back
   | "waiting" // task:awaiting_approval
   | "approved" // task:approved
-  | "rejected"; // task:rejected
+  | "rejected" // task:rejected
+  | "action"; // what the lead or a subagent of a session does now
 
 export interface RecentAction {
   /** Caller's clock (ms) when the event arrived. */
@@ -48,6 +51,7 @@ export function recentFromEvent(ev: ServerEvent, now: number): { desk: string; a
     }
     case "agent:phase": {
       const d = ev.data;
+      if (d.station === LEAD_ID && d.phase === "thinking") return { desk: d.station, action: { ...base(d.task_id, "", 0), kind: "action", detail: d.text } };
       if (d.phase !== "verdict" || d.passed === null) return null;
       // The phase event carries no title; the caller fills it in from its task table.
       const b = base(d.task_id, "", 0);
@@ -69,6 +73,11 @@ export function recentFromEvent(ev: ServerEvent, now: number): { desk: string; a
         desk: d.station,
         action: { ...base(d.task.id, d.task.title, d.task.rework_count), kind: "rejected", detail: d.note || null },
       };
+    }
+    case "session:agent": {
+      const d = ev.data;
+      if (d.status !== "working" || !d.action) return null;
+      return { desk: subSeat(d.agent_id), action: { ...base(d.task_id, "", 0), kind: "action", detail: d.action } };
     }
     default:
       return null;

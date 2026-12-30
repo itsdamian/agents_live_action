@@ -32,6 +32,7 @@ export function bubbleText(view: DeskView): string {
   const duty = view.agent?.duty ?? "";
   switch (view.desk.state) {
     case "hello":
+      if (view.sub) return `我來負責「${name}」。`;
       return `大家好，我是 ${name}，負責${duty}！`;
     case "working":
       return view.desk.text ?? `${duty}中…`;

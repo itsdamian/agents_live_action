@@ -8,8 +8,9 @@ import { deskMetrics } from "../../lib/layout";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import { useViewportWidth } from "../../hooks/useViewport";
 import { useFactoryEnv, useFactoryState } from "../../state/FactoryProvider";
-import { defaultLineId, seatOf } from "../../state/deskKey";
-import { selectBusyFloors, selectDeskKeys, selectDeskViews, selectLineCounts, selectNotes, selectStats } from "../../state/selectors";
+import { defaultLineId } from "../../state/deskKey";
+import { deskName } from "../../state/sessionAgents";
+import { selectBusyFloors, selectDeskKeys, selectDeskViews, selectHiddenSubs, selectLineCounts, selectNotes, selectStats } from "../../state/selectors";
 import { SHEET_BREAKPOINT, Sheet } from "../panels/Sheet";
 import { RecentList, deskCardTitle } from "./DeskCard";
 import { Floor } from "./Floor";
@@ -102,6 +103,7 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
             onToggleCard={deskCards ? toggleCard : undefined}
             cardDesk={openCard}
             cardInline={cardInline}
+            hidden={selectHiddenSubs(state, p.id)}
           />
         );
       })}
@@ -111,7 +113,7 @@ export function Stage({ onRemoveAgent, onOpenInbox, onOpenOutbox, deskCards = fa
           <Note key={n.taskId} note={n} stage={stage} seatIds={selectDeskKeys(state, n.pipelineId)} />
         ))}
       {openCard && !cardInline && (
-        <Sheet title={deskCardTitle(state.agents[seatOf(openCard)]?.display_name ?? seatOf(openCard))} onClose={closeCard}>
+        <Sheet title={deskCardTitle(deskName(state, openCard))} onClose={closeCard}>
           <RecentList deskId={openCard} />
         </Sheet>
       )}

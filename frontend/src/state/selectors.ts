@@ -1,10 +1,12 @@
 // Pure selectors over FactoryState: desk views, note anchors, counters, history grouping.
 
 import type { HistoryItem } from "../types/api";
-import type { AgentView, EffectiveLlm, TaskStatus } from "../types/events";
+import type { AgentView, EffectiveLlm, RunningSession, TaskStatus } from "../types/events";
 import type { DeskState } from "./deskMachine";
-import { defaultLineId, deskKey, seatOf } from "./deskKey";
+import { defaultLineId, deskKey, lineOf, seatOf } from "./deskKey";
 import type { FactoryState, Gate, NoteState } from "./reducer";
+import { SUB_DESKS, agentAt, isSub } from "./sessionAgents";
+import { isSessionLine } from "../lib/sessionLine";
 
 export { DEFAULT_PIPELINE_ID } from "./deskKey";
 
@@ -19,6 +21,10 @@ export interface DeskView {
   desk: DeskState;
   /** Gate waiting on this desk, if any (drives `GateControls`). */
   gate: Gate | null;
+  /** A subagent of a session: it comes and goes on its own. */
+  sub?: true;
+  /** The desk of a session line's lead; `running` while it has a task. */
+  lead?: { running: RunningSession | null };
 }
 
 /** Seat ids of a pipeline in order (the default line when not named). */
@@ -34,12 +40,13 @@ export function selectDeskKeys(state: FactoryState, pipelineId?: string): string
   return selectSeatIds(state, id).map((seat) => deskKey(id, seat, def));
 }
 
-/** Desks of one pipeline in seat order, with their agent and gate. */
+/** Desks of one pipeline in seat order, with their agent and gate; the subagents at work follow their lead. */
 export function selectDeskViews(state: FactoryState, pipelineId?: string): DeskView[] {
   const def = defaultLineId(state.pipelines);
   const line = pipelineId ?? def;
   const gates = Object.values(state.awaiting);
   const views: DeskView[] = [];
+  const p = state.pipelines.find((x) => x.id === line);
   for (const seat of selectSeatIds(state, line)) {
     const id = deskKey(line, seat, def);
     const desk = state.desks[id];
@@ -48,12 +55,27 @@ export function selectDeskViews(state: FactoryState, pipelineId?: string): DeskV
       id,
       seat,
       pipelineId: line,
-      agent: state.agents[seat],
+      agent: agentAt(state, id),
       desk,
       gate: gates.find((g) => g.station === seat && (g.pipelineId ?? def) === line) ?? null,
+      ...(isSessionLine(p) ? { lead: { running: p?.running ?? null } } : {}),
     });
   }
+  for (const id of subDeskKeys(state, line).slice(0, SUB_DESKS)) {
+    views.push({ id, seat: seatOf(id), pipelineId: line, agent: agentAt(state, id), desk: state.desks[id]!, gate: null, sub: true });
+  }
   return views;
+}
+
+/** The desks of a line's subagents in the order they came, those that are just leaving included. */
+function subDeskKeys(state: FactoryState, line: string): string[] {
+  const def = defaultLineId(state.pipelines);
+  return Object.keys(state.subs).filter((id) => state.desks[id] && isSub(seatOf(id)) && lineOf(id, def) === line);
+}
+
+/** Subagents that have no desk of their own on the screen ("還有 N 人"). */
+export function selectHiddenSubs(state: FactoryState, line: string): number {
+  return Math.max(0, subDeskKeys(state, line).length - SUB_DESKS);
 }
 
 /** Floors with something going on (a desk not idle), for the dots on the floor tabs. */

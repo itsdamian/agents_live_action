@@ -30,6 +30,8 @@ export function recentText(a: RecentAction, nameOf: (id: string) => string): str
       return `${t}等你點頭`;
     case "approved":
       return `${t}你點頭了`;
+    case "action":
+      return a.detail ?? "";
     case "rejected":
       return a.detail ? `${t}你要求重做：${a.detail}` : `${t}你要求重做`;
   }

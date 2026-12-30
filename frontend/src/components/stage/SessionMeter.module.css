@@ -1,0 +1,6 @@
+/* A row of its own above the desks: what the task cost, and 中止. */
+.meter { flex: 0 0 100%; order: -3; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--sp-3); min-height: 44px; }
+.cost { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 10px; font-size: var(--fs-sm); font-weight: 600; color: var(--ink-soft); }
+.bar { width: 120px; height: 8px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line-strong); overflow: hidden; }
+.bar > i { display: block; height: 100%; background: var(--accent); transition: width var(--t-fast); }
+.bar[data-high] > i { background: var(--bad); }

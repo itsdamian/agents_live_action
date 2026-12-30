@@ -24,6 +24,7 @@ import type {
 } from "../types/events";
 import { deskStep, isGone, newDesk, type DeskInput, type DeskState } from "./deskMachine";
 import { defaultLineId, deskKey, lineOf, seatOf as seatOfKey } from "./deskKey";
+import { subKeys, subSeat, subsOf, withAgent, withUsage, type SubAgent } from "./sessionAgents";
 import { pruneRecent, pushRecent, recentFromEvent, type RecentByDesk } from "./recent";
 
 // ---- state -----------------------------------------------------------------
@@ -112,6 +113,8 @@ export interface FactoryState {
   /** Line each task ran on last, by task id; a task not in it belongs to the default line. */
   taskLines: Record<string, string>;
   desks: Record<string, DeskState>;
+  /** Subagents of the session lines, by desk key, as long as their desk is there. */
+  subs: Record<string, SubAgent>;
   notes: Record<string, NoteState>;
   awaiting: Record<string, Gate>;
   counters: Counters;
@@ -153,6 +156,7 @@ export function initialState(projectId: string | null = null): FactoryState {
     tasks: {},
     taskLines: {},
     desks: {},
+    subs: {},
     notes: {},
     awaiting: {},
     counters: { created: 0, completed: 0, failed: 0, reworks: 0 },
@@ -250,11 +254,13 @@ function setNote(state: FactoryState, taskId: string, patch: Partial<NoteState>,
   return { ...state, notes: { ...state.notes, [taskId]: { ...prev, ...patch } } };
 }
 
-/** The desk key of every seat of every line (a desk per line and seat, plan 10.2a E-e). */
+/** The desk key of every seat of every line (a desk per line and seat, plan 10.2a E-e), and of the subagents
+    at work. */
 function allDeskKeys(pipelines: PipelineView[]): string[] {
   const def = defaultLineId(pipelines);
   const seen = new Set<string>();
   for (const p of pipelines) for (const id of p.seats) seen.add(deskKey(p.id, id, def));
+  for (const key of subKeys(pipelines)) seen.add(key);
   return [...seen];
 }
 
@@ -358,6 +364,12 @@ function applySnapshot(prev: FactoryState, snap: Snapshot, now: number): Factory
   for (const id of allDeskKeys(state.pipelines)) desks[id] = newDesk(id, now);
   for (const id of Object.keys(snap.pipeline.stations)) if (!desks[id]) desks[id] = newDesk(id, now);
   state.desks = desks;
+  state.subs = subsOf(state.pipelines);
+  for (const p of state.pipelines) {
+    for (const a of p.running?.agents ?? []) {
+      state = setDesk(state, deskKey(p.id, subSeat(a.agent_id), def), { type: "phase", taskId: p.running!.task_id, phase: "thinking", text: a.action || "開始了…" }, now);
+    }
+  }
 
   // Each line's stations: `pipelines[].stations` (Task 42), else `pipeline.stations` for the default line.
   const stationsByLine: [string, Record<string, StationSnapshot>][] = [[def, snap.pipeline.stations]];
@@ -460,12 +472,15 @@ function reduceUi(state: FactoryState, action: UiAction): FactoryState {
           changed = true;
           continue;
         }
-        const next = deskStep(desk, { type: "tick" }, now);
+        let next = deskStep(desk, { type: "tick" }, now);
+        // A subagent has said hello and is at work, although it has not named an action yet.
+        if (next.state === "idle" && state.subs[id]) next = deskStep(next, { type: "phase", taskId: runningOn(state, id), phase: "thinking", text: "想想怎麼做…" }, now);
         if (next !== desk) changed = true;
         desks[id] = next;
       }
       if (!changed) return state;
-      return { ...state, desks, recent: pruneRecent(state.recent, Object.keys(desks)) };
+      const subs = Object.fromEntries(Object.entries(state.subs).filter(([id]) => id in desks));
+      return { ...state, desks, subs, recent: pruneRecent(state.recent, Object.keys(desks)) };
     }
   }
 }
@@ -551,7 +566,7 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       s = { ...s, counters: { ...s.counters, completed: done_count } };
       s = setNote(s, task.id, { at: "outbox", tone: "ok", reworks: task.rework_count, failed: false },
         noteFor(task.id, task.title, "outbox", task.rework_count, lineOfEvent(state, action)));
-      s = removeGate(s, task.id);
+      s = endSession(removeGate(s, task.id), task.id, now);
       // The idle desks of the task's floor cheer.
       return mapDesks(s, { type: "completed" }, now, floorKeys(s, lineOfEvent(state, action)));
     }
@@ -562,7 +577,7 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       s = { ...s, counters: { ...s.counters, failed: failed_count } };
       s = setNote(s, task.id, { at: "outbox", tone: "bad", reworks: task.rework_count, failed: true },
         noteFor(task.id, task.title, "outbox", task.rework_count, lineOfEvent(state, action)));
-      s = removeGate(s, task.id);
+      s = endSession(removeGate(s, task.id), task.id, now);
       return mapDesks(s, { type: "task_ended", taskId: task.id }, now);
     }
 
@@ -712,6 +727,26 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       return syncDesks(s, now);
     }
 
+    case "session:usage": {
+      const line = lineOfEvent(state, action);
+      const pipelines = state.pipelines.map((p) => (p.id === line ? { ...p, running: withUsage(p.running, action.data) } : p));
+      return syncDesks({ ...state, pipelines }, now);
+    }
+
+    case "session:agent": {
+      const d = action.data;
+      const line = lineOfEvent(state, action);
+      const p = state.pipelines.find((x) => x.id === line);
+      if (p?.running?.session_id !== d.session_id) return state;
+      const key = keyFor(state, action, subSeat(d.agent_id));
+      const isNew = !p.running.agents.some((a) => a.agent_id === d.agent_id);
+      const pipelines = state.pipelines.map((x) => (x === p ? { ...x, running: withAgent(p.running!, d) } : x));
+      if (d.status !== "working") return syncDesks({ ...state, pipelines }, now);
+      const s = syncDesks({ ...state, pipelines, subs: { ...state.subs, [key]: { name: d.name, role: d.role } } }, now);
+      if (d.action) return setDesk(s, key, { type: "phase", taskId: d.task_id, phase: "thinking", text: d.action }, now);
+      return isNew ? setDesk(s, key, { type: "joined" }, now) : s;
+    }
+
     case "llm:updated": {
       const d = action.data;
       const project: LlmChoice = d.project_llm;
@@ -722,6 +757,18 @@ function reduceEvent(state: FactoryState, action: ServerAction): FactoryState {
       };
     }
   }
+}
+
+/** The task of the session at a desk. */
+function runningOn(state: FactoryState, key: string): string {
+  const line = lineOf(key, defaultLineId(state.pipelines));
+  return state.pipelines.find((p) => p.id === line)?.running?.task_id ?? "";
+}
+
+/** The task is over: its session has nobody at work any more. */
+function endSession(state: FactoryState, taskId: string, now: number): FactoryState {
+  if (!state.pipelines.some((p) => p.running?.task_id === taskId)) return state;
+  return syncDesks({ ...state, pipelines: state.pipelines.map((p) => (p.running?.task_id === taskId ? { ...p, running: null } : p)) }, now);
 }
 
 function removeGate(state: FactoryState, taskId: string): FactoryState {

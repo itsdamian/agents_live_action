@@ -29,7 +29,7 @@ const TYPED_STATES: ReadonlySet<string> = new Set(["working", "hello", "reject",
 
 function ModelBadge({ view }: { view: DeskView }) {
   const llm = view.agent?.effective_llm;
-  if (!llm) return null;
+  if (!llm || view.sub) return null; // which model a subagent has is not known
   const badge = modelBadge(llm);
   const sandbox = llm.provider === "sandbox";
   const title = badge.hint ? mockHint(badge.hint) : sandbox ? `在沙盒裡執行（映像檔 ${llm.model}）` : llm.model;
@@ -55,7 +55,7 @@ export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen =
     .join(" ");
 
   return (
-    <div className={cls} data-desk={view.id} data-state={desk.state} data-compact={compact || undefined} data-pending-exit={desk.pendingExit || undefined} role="group" aria-label={`${name}：${status}`}>
+    <div className={cls} data-desk={view.id} data-state={desk.state} data-sub={view.sub} data-compact={compact || undefined} data-pending-exit={desk.pendingExit || undefined} role="group" aria-label={`${name}：${status}`}>
       <Bubble deskId={view.id} state={desk.state} text={bubbleText(view)} typed={TYPED_STATES.has(desk.state)} />
       <div className={styles.tail} />
       {view.gate && <GateControls gate={view.gate} />}
@@ -78,7 +78,7 @@ export function Desk({ view, onRemove, compact = false, onToggleCard, cardOpen =
       <div className={styles.plate}>
         <b>{name}</b>
         <ModelBadge view={view} />
-        {onRemove && (
+        {onRemove && !view.sub && !view.lead && (
           <button type="button" className={styles.x} aria-label={`請 ${name} 離開`} onClick={() => onRemove(view.seat, view.pipelineId)}>
             <span aria-hidden="true">×</span>
           </button>

@@ -403,6 +403,27 @@ export interface PipelineRemovedData {
   pipeline_id: string;
 }
 
+/** A subagent of a session: it starts, does something else (at most once a second), or is over. */
+export interface SessionAgentData {
+  task_id: string;
+  session_id: string;
+  agent_id: string;
+  name: string;
+  role: string;
+  /** "working", then "done" / "failed" / "stopped". */
+  status: string;
+  action: string;
+  summary: string;
+}
+
+/** What a session has cost; also the first event of each turn. */
+export interface SessionUsageData {
+  task_id: string;
+  session_id: string;
+  cost_usd: number;
+  budget_usd: number;
+}
+
 export interface LlmUpdatedData {
   project_llm: LlmChoice;
   agents: AgentView[];
@@ -430,6 +451,8 @@ export interface EventDataMap {
   "pipeline:pending": PipelinePendingData;
   "pipeline:removed": PipelineRemovedData;
   "llm:updated": LlmUpdatedData;
+  "session:agent": SessionAgentData;
+  "session:usage": SessionUsageData;
 }
 
 export type EventName = keyof EventDataMap;
@@ -455,6 +478,8 @@ export const EVENT_NAMES: readonly EventName[] = [
   "pipeline:pending",
   "pipeline:removed",
   "llm:updated",
+  "session:agent",
+  "session:usage",
 ];
 
 /** One WebSocket frame (`core/ws_manager.make_event`); `pipeline_id` only when non-null (E3). */
