@@ -23,7 +23,7 @@ from core.execution.settings import ExecutionSettings
 from core.execution.workspace import WorkspaceError, build_tar, collect_project_files
 from core.llm_client import ANTHROPIC_MODELS
 from core.session.export import SYSTEM_FILES, read_export
-from core.session.space import Check, SpaceError, TurnEnd, TurnSpec
+from core.session.space import Account, Check, SpaceError, TurnEnd, TurnSpec, Use
 from core.stores import SessionRecord
 from core.usage_tracker import session_rates
 from models.task import Task
@@ -83,20 +83,24 @@ class RemoteSession:
         self._runner, self._gateway, self._sandbox, self._execution = runner, gateway, sandbox, execution
         self._path = f"/v1/sessions/{record.id}"
         self._account = f"/sessions/{record.id}"
+        self._budget = record.budget_usd
 
     @property
     def commands(self) -> list[list[str]]:
         return [c.argv for c in self._execution.commands] if self._execution.enabled else []
 
+    async def limit(self, budget_usd: float) -> None:
+        self._budget = budget_usd
+        await self._gateway.ask("PUT", self._account, json={
+            "models": {m: session_rates(m) for m in ANTHROPIC_MODELS}, "budget_usd": budget_usd,
+            "max_parallel": self._record.settings["max_concurrent"] + 1})
+
     async def open(self) -> None:
-        settings = self._record.settings
         try:
             files = await asyncio.to_thread(collect_project_files, self._project, self._execution.exclude)
         except WorkspaceError as e:
             raise SpaceError(str(e)) from e
-        await self._gateway.ask("PUT", self._account, json={
-            "models": {m: session_rates(m) for m in ANTHROPIC_MODELS}, "budget_usd": self._record.budget_usd,
-            "max_parallel": settings["max_concurrent"] + 1})
+        await self.limit(self._record.budget_usd)
         # 409: an earlier try got through and only its answer was lost.
         await self._runner.ask("PUT", self._path, files={"files": ("project.tar", build_tar(files), "application/x-tar")},
                                ok=(409,), timeout=60)
@@ -108,7 +112,7 @@ class RemoteSession:
             "image": self._execution.image or PYTHON_IMAGE, "env": self._execution.env, "prompt": spec.prompt,
             "system": spec.system, "agents": spec.agents, "token": token, "model": settings["model"],
             "claude_session": str(uuid.UUID(self._record.id)), "resume": n > 1, "timeout_s": spec.timeout_s,
-            "budget_usd": max(0.01, (self._record.budget_usd - await self.spent()) * CLI_SHARE),
+            "budget_usd": max(0.01, (self._budget - (await self.account()).cost_usd) * CLI_SHARE),
             "max_concurrent": settings["max_concurrent"], "max_total": settings["max_total"],
         }
         # The image may have to be pulled first, hence the long wait for an answer.
@@ -148,8 +152,13 @@ class RemoteSession:
             raise SpaceError("session 的容器不見了" if status is None else "session 還沒有結束")
         return TurnEnd(status["exit_code"], status["timed_out"], status["out_of_memory"], status["stderr"])
 
-    async def spent(self) -> float:
-        return (await self._gateway.ask("GET", self._account)).json()["spent_usd"]
+    async def account(self) -> Account:
+        given = (await self._gateway.ask("GET", self._account)).json()
+        return Account(
+            given["spent_usd"], given["active"],
+            {k: Use(v["input"], v["output"], v["cost"]) for k, v in given["by_model"].items()},
+            {k: Use(v["input"] + v["cache_read"] + v["cache_write_5m"] + v["cache_write_1h"], v["output"], v["cost"])
+             for k, v in given["agents"].items()})
 
     async def _files(self) -> dict[str, bytes]:
         """The project as the session left it, with the platform's own files as they were."""

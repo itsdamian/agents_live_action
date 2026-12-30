@@ -47,6 +47,25 @@ class Check:
     files: int = 0
 
 
+@dataclass(frozen=True)
+class Use:
+    input_tokens: int = 0  # cached or not
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+@dataclass(frozen=True)
+class Account:
+    """What the session has used so far, from a source it can not change. Only the split over the agents
+    ("" is the lead) is the session's own word. ``active``: requests whose cost is not known yet."""
+
+    cost_usd: float
+    active: int = 0
+    models: dict[str, Use] = field(default_factory=dict)
+    agents: dict[str, Use] = field(default_factory=dict)
+    provider: str = "anthropic"
+
+
 class SessionSpace(Protocol):
     @property
     def commands(self) -> list[list[str]]:
@@ -62,8 +81,10 @@ class SessionSpace(Protocol):
 
     async def end_of(self, n: int) -> TurnEnd: ...
 
-    async def spent(self) -> float:
-        """What the session has cost so far in USD, from a source it can not change."""
+    async def account(self) -> Account: ...
+
+    async def limit(self, budget_usd: float) -> None:
+        """From now on no request once the session has cost this much in all."""
 
     async def check(self, n: int) -> Check: ...
 

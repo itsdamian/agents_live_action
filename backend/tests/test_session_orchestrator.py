@@ -3,25 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 import pytest
 from tests.pipeline_harness import make_project, make_task
 
 from core.session.fake import FakeSession
-from core.session.orchestrator import SessionOrchestrator
-from core.session.space import Check, SpaceError
+from core.session.orchestrator import SessionOrchestrator, _Watch
+from core.session.space import Account, Check, SpaceError, Use
+from core.stores import SessionRecord
 from core.stores.memory import InMemoryRunRepository, InMemorySessionRepository
 from core.task_history import HistoryRecorder, TrackerUsage
 from core.usage_tracker import UsageTracker
 
 
 class Line:
-    def __init__(self, tmp_path, title, *, settings=None, pace=0.0, **task):
+    def __init__(self, tmp_path, title, *, settings=None, pace=0.0, tracker=None, **task):
         self.task = make_task(title=title, **task)
         self.project = make_project(tmp_path, [self.task])
         self.events, self.live, self.spaces, self.specs = [], [], [], []
+        self.tracker = tracker or UsageTracker()
         self.sessions, self.runs = InMemorySessionRepository(), InMemoryRunRepository()
-        history = HistoryRecorder(self.runs, usage=TrackerUsage(UsageTracker()), line_seats=lambda p, line: [
+        history = HistoryRecorder(self.runs, usage=TrackerUsage(self.tracker), line_seats=lambda p, line: [
             s.snapshot() for s in self.orch.line(line).seats])
 
         async def on_event(event, data):
@@ -46,7 +49,7 @@ class Line:
 
         self.orch = SessionOrchestrator(
             "demo", self.project, pipeline_id="main", settings=settings, sessions=self.sessions, space=space,
-            default_model="claude-sonnet-5-6", run_id=run_id, on_event=on_event,
+            default_model="claude-sonnet-5-6", run_id=run_id, usage_tracker=self.tracker, on_event=on_event,
             on_live_event=lambda e, d: self.live.append((e, d)))
 
     async def gate(self):
@@ -64,7 +67,7 @@ class Line:
             async with asyncio.timeout(5):
                 await work
             self.session = await self.record()
-            self.agents = await self.sessions.list_agents(self.session.id)
+            self.agents = [a for a in await self.sessions.list_agents(self.session.id) if a.id != "lead"]
 
         asyncio.run(go())
         return self
@@ -74,7 +77,7 @@ class Line:
 
     @property
     def names(self):
-        return [e if e != "station:update" else f"{d['station']}:{d['status']}" for e, d in self.events]
+        return [e if e != "station:update" else f"{d['station']}:{d['status']}" for e, d in self.events if e != "usage:update"]
 
 
 START = ["task:created", "lead:working", "lead:done", "run:executed"]
@@ -265,3 +268,97 @@ def test_two_lines_at_once_do_not_mix(tmp_path):
     asyncio.run(go())
     assert a.names[-1] == "task:completed" and b.names[-1] == "task:failed"
     assert {d["task_id"] for _, d in a.live} == {"t-a"} and {d["task_id"] for _, d in b.live} == {"t-b"}
+
+
+# -- money (AC11) -----------------------------------------------------------------------------------
+class Paid(FakeSession):
+    """Costs real money: ``price`` per event, by two models; the second one is a subagent's."""
+
+    price = 0.1
+
+    async def account(self):
+        n = round(sum(self._costs.values()) / 0.02)  # events so far
+        lead, helper = Use(n * 100, n * 10, round(n * self.price * 0.75, 6)), Use(n * 30, n * 3, round(n * self.price * 0.25, 6))
+        self.asked = getattr(self, "asked", 0) + 1
+        return Account(round(n * self.price, 6), 1 if self.asked % 2 else 0,
+                       {"claude-sonnet-5-6": lead, "claude-haiku-5-5": helper} if n else {}, {"": lead, "fake-1": helper} if n else {})
+
+    async def limit(self, budget_usd):
+        self.limits = [*getattr(self, "limits", []), budget_usd]
+
+
+def paid(line, price=0.1):
+    def space(task, record):
+        made = Paid(task, record, pace=0.05)
+        made.price = price
+        line.spaces.append(made)
+        return made
+
+    line.orch._space = space
+    return line
+
+
+def test_the_screens_the_history_and_the_account_name_the_same_cost(tmp_path):
+    line = paid(Line(tmp_path, "[team]")).run(("reject", "x"), ("approve",))
+    total = asyncio.run(line.spaces[0].account()).cost_usd
+    run, _ = asyncio.run(_history(line))
+    usage = [d for e, d in line.events if e == "usage:update"]
+    assert total > 1 and line.session.cost_usd == total
+    assert line.tracker.task_usage("demo", "task-001").cost == pytest.approx(total, abs=1e-6)
+    assert run.cost_usd == pytest.approx(total, abs=1e-6)
+    assert usage[-1]["project_usage"]["cost"] == pytest.approx(total, abs=1e-6)
+    assert len(usage) > 2 and {r.model for r in line.tracker.records()} == {"claude-sonnet-5-6", "claude-haiku-5-5"}
+    rows = {a.id: a for a in asyncio.run(line.sessions.list_agents(line.session.id))}
+    assert rows["lead"].cost_usd + rows["fake-1"].cost_usd == pytest.approx(total, abs=1e-6)
+    assert (rows["lead"].name, rows["lead"].status) == ("Lead", "done")
+
+
+def test_mock_money_is_shown_but_charges_no_budget(tmp_path):
+    line = Line(tmp_path, "[team]", tracker=UsageTracker(project_budget_usd=0.01)).run(("approve",))
+    assert line.session.cost_usd > 0.01 and line.tracker.project_cost("demo") == 0
+    assert line.tracker.task_usage("demo", "task-001").input_tokens > 0 and not line.orch.is_budget_paused()
+
+
+def test_what_the_project_and_the_day_have_left_limits_the_session(tmp_path):
+    tracker = UsageTracker(project_budget_usd=1.5, daily_budget_usd=100)
+    asyncio.run(tracker.arecord("demo", "older", "anthropic", "claude-sonnet-5-6", 1, 1, cost=1.0))
+    line = paid(Line(tmp_path, "[error]", tracker=tracker), price=0.4).run()
+    assert line.spaces[0].limits[0] == 0.5
+    assert line.session.error == "專案或每日預算已用完"
+    assert line.orch.is_budget_paused() and [e for e in line.names if e == "devops:alert"] == ["devops:alert"]
+
+
+def test_two_lines_share_what_is_left(tmp_path):
+    tracker = UsageTracker(project_budget_usd=1.5)
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    a = paid(Line(tmp_path / "a", "[team]", tracker=tracker, id="t-a"), price=0.05)
+    b = paid(Line(tmp_path / "b", "[team]", tracker=tracker, id="t-b"), price=0.05)
+
+    async def go():
+        work = asyncio.gather(a.orch.process_task(a.task), b.orch.process_task(b.task))
+        for line in (a, b):
+            await line.gate()
+            line.orch.approve(line.task.id)
+        await work
+
+    asyncio.run(go())
+    spent = tracker.project_cost("demo")
+    assert spent == pytest.approx(a.spaces[0].price * 2 * len(a.spaces[0]._turns[1]), abs=1e-6)
+    # Nothing is left: whoever looked last may go no further than what it has spent itself.
+    assert spent > 1.5 and min(line.spaces[0].limits[-1] for line in (a, b)) == pytest.approx(spent / 2)
+
+
+def test_nothing_is_counted_twice_after_a_restart(tmp_path):
+    line = Line(tmp_path, "[team]")
+    record = SessionRecord("s", "demo", "task-001", "main", "working", 2.0, settings=dict(line.orch.settings), created_at=datetime.now())
+
+    async def go():
+        await line.tracker.arecord("demo", "task-001", "anthropic", "claude-sonnet-5-6", 100, 10, cost=0.5)
+        await line.sessions.create(record)
+        space = Paid(line.task, record)
+        space._costs[1] = 0.2  # 10 events, a dollar in all: 0.75 of it by Sonnet
+        space.asked = 1
+        await _Watch(line.orch, line.task, record, space).usage()
+
+    asyncio.run(go())
+    assert line.tracker.task_usage("demo", "task-001").cost == pytest.approx(1.0)

@@ -338,3 +338,13 @@ def test_the_admin_side(world):
     assert world.admin.put("/sessions/.x", json={"models": {SONNET: RATES}, "budget_usd": 1, "max_parallel": 1}).status_code == 422
     assert world.admin.delete("/sessions/s1").status_code == 204
     assert world.admin.get("/sessions").json() == [] and not (world.path / "s1").exists()
+
+
+def test_the_view_splits_the_cost_by_model(world):
+    token = world.session()
+    world.ask(token)
+    view = world.view()
+    [(model, used)] = view["by_model"].items()
+    assert model in view["agents"][""]["models"] and used["cost"] == pytest.approx(view["spent_usd"], abs=1e-6)
+    lead = view["agents"][""]
+    assert used["input"] == sum(lead[c] for c in ("input", "cache_read", "cache_write_5m", "cache_write_1h")) and used["output"] == lead["output"]

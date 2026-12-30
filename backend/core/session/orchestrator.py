@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,8 +19,9 @@ from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, EVENT_STATION_U
 from core.session import prompts
 from core.session.events import OutputReader, SessionEvent
 from core.session.secrets import hide
-from core.session.space import Check, SessionSpace, SpaceError, SpaceFactory, TurnSpec
+from core.session.space import Account, Check, SessionSpace, SpaceError, SpaceFactory, TurnSpec, Use
 from core.stores import SessionAgentRecord, SessionRecord, SessionRepository
+from core.usage_tracker import UsageTracker
 from models.lineup import Lineup
 from models.session_line import LEAD_ID, session_lineup, session_settings
 from models.task import Approval, Task
@@ -31,6 +33,7 @@ EVENT_SESSION_AGENT = "session:agent"
 EVENT_SESSION_USAGE = "session:usage"
 TICK_S = 0.2
 USAGE_EVERY = 10  # ticks
+SETTLE_S = 60  # how long to wait for the cost of requests that were cut off
 REASON_TESTS = "系統測試沒有通過，已達修正次數上限"
 
 
@@ -87,7 +90,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         record = SessionRecord(
             id=uuid.uuid4().hex, project_id=self.project_id, task_id=task.id, pipeline_id=pid, status="working",
             budget_usd=settings["budget_usd"], settings=settings,
-            run_id=await self._run_id(task.id) if self._run_id else None)
+            run_id=await self._run_id(task.id) if self._run_id else None, created_at=datetime.now())
         await self._sessions.create(record)
         space = self._space(task, record)
         try:
@@ -171,24 +174,30 @@ class SessionOrchestrator(PipelineOrchestrator):
         self._set_station(LEAD_ID, "working", task)
         await self._emit(EVENT_STATION_UPDATE, {"station": LEAD_ID, "status": "working", "task": self._task_summary(task)})
         started = asyncio.get_running_loop().time()
+        watch = _Watch(self, task, record, space)
+        await watch.usage()  # before anything is spent: the project may have less left than the task may cost
         await space.start(n, TurnSpec(
             prompt, await self._system(record, space), timeout_s, await self._roles() if self._roles else {}))
-        watch = _Watch(self, task, record, space)
         ticker = asyncio.create_task(watch.tick())
         try:
             async for chunk in space.output(n, 0):
                 await watch.feed(chunk)
-        finally:
+        except asyncio.CancelledError:  # the backend stops; what is not counted yet is after the restart
             ticker.cancel()
-            await asyncio.gather(ticker, return_exceptions=True)
+            raise
+        finally:
+            watch.over.set()  # not cancelled: a record that is being written must be counted
+            if not ticker.cancelled():
+                await asyncio.gather(ticker, return_exceptions=True)
         end = await space.end_of(n)
-        cost = await watch.finish()
+        cost = await watch.finish(end.exit_code == 0 and watch.ok)
         await self._persist_deliverable(task, LEAD_ID, "\n\n".join(watch.said) or None)
 
         problem = None
         if end.exit_code != 0 or not watch.ok:
-            if cost >= record.budget_usd:
-                problem = f"費用達到上限（${record.budget_usd:g}）"
+            if cost >= watch.limit or watch.ended == "error_max_budget_usd":
+                shared = watch.limit < record.budget_usd
+                problem = "專案或每日預算已用完" if shared else f"費用達到上限（${record.budget_usd:g}）"
             elif end.timed_out:
                 problem = self._too_long(record)
             elif end.out_of_memory:
@@ -228,8 +237,12 @@ class _Watch:
         self._open: dict[str, SessionAgentRecord] = {}
         self._stored = 0
         self._cost = -1.0
+        self.limit = record.budget_usd  # less when the project or the day has less left
+        self._counted = _counted(line._usage_tracker, record)
+        self.over = asyncio.Event()
+        self._began = datetime.now()
         self.said: list[str] = []
-        self.result = ""
+        self.result = self.ended = ""
         self.ok = False  # until a result says so
 
     async def feed(self, chunk: bytes) -> None:
@@ -250,13 +263,11 @@ class _Watch:
         elif e.kind == "ended" and e.agent in self._open:
             await self._end(e.agent, "done" if e.ok else "failed", e.text)
         elif e.kind == "result":  # the last one counts: the lead goes on when a subagent reports later
-            self.result, self.ok = e.text, e.ok
+            self.result, self.ok, self.ended = e.text, e.ok, e.name
 
     async def _end(self, agent: str, status: str, summary: str = "") -> None:
         await self._flush()
-        row = self._open.pop(agent)
-        row = SessionAgentRecord(row.session_id, row.id, row.name, status, row.started_at, role=row.role,
-                                 summary=summary, ended_at=datetime.now())
+        row = replace(self._open.pop(agent), status=status, summary=summary, ended_at=datetime.now())
         await self._line._sessions.save_agent(row)
         await self._send(row)
 
@@ -279,29 +290,95 @@ class _Watch:
             self._stored = self._reader.offset
             await self._line._sessions.update(self._record.id, output_offset=self._stored)
 
-    async def _usage(self) -> float:
-        cost = await self._space.spent()
-        if cost != self._cost:
-            self._cost = cost
-            await self._line._sessions.update(self._record.id, cost_usd=cost)
+    async def usage(self) -> Account:
+        account = await self._space.account()
+        await self._count(account)
+        if account.cost_usd != self._cost:
+            self._cost = account.cost_usd
+            await self._line._sessions.update(self._record.id, cost_usd=self._cost)
             await self._line._emit_live(EVENT_SESSION_USAGE, {
-                "task_id": self._task.id, "session_id": self._record.id, "cost_usd": cost, "budget_usd": self._record.budget_usd})
-        return cost
+                "task_id": self._task.id, "session_id": self._record.id, "cost_usd": self._cost,
+                "budget_usd": self._record.budget_usd})
+        return account
+
+    async def _count(self, account: Account) -> None:
+        """What is new goes into the usage records, and what the project and the day have left is the limit
+        of the session (several lines spend at once)."""
+
+        tracker = self._line._usage_tracker
+        if tracker is None:
+            return
+        for model, use in account.models.items():
+            had = self._counted.get(model, Use())
+            free = account.provider == "mock"
+            new = Use(use.input_tokens - had.input_tokens, use.output_tokens - had.output_tokens,
+                      0.0 if free else round(use.cost_usd - had.cost_usd, 6))
+            if new.input_tokens <= 0 and new.output_tokens <= 0:
+                continue
+            self._counted[model] = use
+            record = await tracker.arecord(
+                project_id=self._line.project_id, task_id=self._task.id, provider=account.provider, model=model,
+                input_tokens=new.input_tokens, output_tokens=new.output_tokens, cost=new.cost_usd)
+            await self._line._usage_recorded(self._task, record)
+        left = tracker.left(self._line.project_id)
+        if left is not None:
+            limit = round(min(self._record.budget_usd, account.cost_usd + left), 4)
+            if limit != self.limit:
+                await self._space.limit(limit)
+                self.limit = limit
 
     async def tick(self) -> None:
         n = 0
-        while True:
-            await asyncio.sleep(TICK_S)
+        while not self.over.is_set():
+            try:
+                await asyncio.wait_for(self.over.wait(), TICK_S)
+                return
+            except TimeoutError:
+                pass
             n += 1
             try:
                 await self._flush()
-                if n % USAGE_EVERY == 0:
-                    await self._usage()
+                if n % USAGE_EVERY == 1:  # at once: another line may have spent what was left
+                    await self.usage()
             except Exception:  # noqa: BLE001 - only the display; ``finish`` settles it
                 logger.warning("session %s: update failed", self._record.id, exc_info=True)
 
-    async def finish(self) -> float:
+    async def finish(self, ok: bool) -> float:
         for agent in list(self._open):  # stopped along with the session
             await self._end(agent, "stopped")
         await self._flush()
-        return await self._usage()
+        clock = asyncio.get_running_loop().time
+        until = clock() + SETTLE_S
+        while (account := await self.usage()).active:
+            if clock() >= until:
+                logger.warning("session %s: %d requests have not ended; their cost is missing", self._record.id, account.active)
+                break
+            await asyncio.sleep(0.5)
+        await self._save_costs(account, ok)
+        return account.cost_usd
+
+    async def _save_costs(self, account: Account, ok: bool) -> None:
+        sessions, now = self._line._sessions, datetime.now()
+        rows = {row.id: row for row in await sessions.list_agents(self._record.id)}
+        settings = self._record.settings
+        rows[LEAD_ID] = replace(
+            rows.get(LEAD_ID) or SessionAgentRecord(self._record.id, LEAD_ID, settings["lead_name"], "working", self._began,
+                                                    role=LEAD_ID, model=settings["model"]),
+            status="done" if ok else "failed", summary=self.result, ended_at=now)
+        for id, row in rows.items():
+            use = account.agents.get("" if id == LEAD_ID else id, Use())
+            await sessions.save_agent(replace(row, input_tokens=use.input_tokens, output_tokens=use.output_tokens,
+                                              cost_usd=use.cost_usd))
+
+
+def _counted(tracker: UsageTracker | None, record: SessionRecord) -> dict[str, Use]:
+    """What of this session is in the usage records already, by model. Read from the records themselves, so
+    a restart between a record and a note about it can not count anything twice."""
+
+    found: dict[str, Use] = {}
+    for r in tracker.records() if tracker is not None else ():
+        if (r.project_id, r.task_id) == (record.project_id, record.task_id) and r.timestamp >= record.created_at:
+            had = found.get(r.model, Use())
+            found[r.model] = Use(had.input_tokens + r.input_tokens, had.output_tokens + r.output_tokens,
+                                 round(had.cost_usd + r.cost, 6))
+    return found

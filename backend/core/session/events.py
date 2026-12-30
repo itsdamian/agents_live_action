@@ -27,7 +27,7 @@ class SessionEvent:
     """``kind``: ``started`` / ``ended`` (a subagent), ``action`` (a tool call), ``text``, ``result``.
 
     ``agent`` is the subagent's id, ``None`` for the lead. ``name`` and ``role`` belong to ``started``;
-    ``ok`` to ``ended`` and ``result``.
+    ``ok`` to ``ended`` and ``result``, whose ``name`` is the CLI's word for how it ended.
     """
 
     kind: str
@@ -74,7 +74,7 @@ def parse(line: bytes | str) -> list[SessionEvent]:
                 found.append(SessionEvent("action", agent, _action(block)))
         return found
     if kind == "result":
-        return [SessionEvent("result", text=_clean(event.get("result"), TEXT_MAX, one_line=False), ok=event.get("is_error") is False)]
+        return [SessionEvent("result", name=_clean(event.get("subtype"), NAME_MAX), text=_clean(event.get("result"), TEXT_MAX, one_line=False), ok=event.get("is_error") is False)]
     if kind != "system" or not isinstance(event.get("task_id"), str):
         return []
     agent = event["task_id"][:64]

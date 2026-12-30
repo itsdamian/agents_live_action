@@ -43,7 +43,7 @@ from core.budget_guard import ProjectBudgetGuard
 from core.deliverables import last_sequence, write_deliverable, write_deliverable_at
 from core.stores import LineupRepository, PipelineRecord, TaskRepository
 from core.task_watcher import write_task_status
-from core.usage_tracker import UsageTracker
+from core.usage_tracker import UsageRecord, UsageTracker
 from models.lineup import (
     BUILTIN_SEATS, DEFAULT_LINEUP, DEFAULT_PIPELINE_NAME, AgentView, InvalidLineup, Lineup, Seat,
     execution_mode_for, lineup_errors, select_pipeline,
@@ -1271,6 +1271,11 @@ class PipelineOrchestrator:
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
         )
+        await self._usage_recorded(task, record)
+
+    async def _usage_recorded(self, task: Task, record: UsageRecord) -> None:
+        """Announce a record that was just counted and look at the budgets."""
+
         task_usage = self._usage_tracker.task_usage(self.project_id, task.id)
         project_usage = self._usage_tracker.project_usage(self.project_id)
         await self._emit(

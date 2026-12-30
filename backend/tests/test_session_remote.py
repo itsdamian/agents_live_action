@@ -16,7 +16,7 @@ from core.execution.settings import ExecutionSettings
 from core.execution.workspace import WorkspaceError
 from core.session import export, remote
 from core.session.export import read_export
-from core.session.space import SpaceError, TurnSpec
+from core.session.space import SpaceError, TurnSpec, Use
 from core.stores import SessionRecord
 from models.session_line import DEFAULTS
 
@@ -95,7 +95,7 @@ class World:
         self.record = SessionRecord("ab" * 16, "demo", self.task.id, "main", "working", 2.0,
                                     settings={**DEFAULTS, "model": "claude-sonnet-5-6"})
         self.answers = {
-            "GET gateway": {"spent_usd": 0.5}, "PUT gateway": {}, "POST gateway/token": {"token": "ala-t"}, "DELETE gateway/token": 204,
+            "GET gateway": {"spent_usd": 0.5, "active": 0, "by_model": {}, "agents": {}}, "PUT gateway": {}, "POST gateway/token": {"token": "ala-t"}, "DELETE gateway/token": 204,
             "DELETE gateway": 204, "PUT runner": 201, "DELETE runner": 204, "POST runner/turns/1": 201, "POST runner/turns/2": 201,
             "GET runner/turns/1": {"state": "exited", "exit_code": 0, "timed_out": False, "out_of_memory": False, "stderr": ""}, **answers}
         secret = tmp_path / "secret"
@@ -183,7 +183,7 @@ def test_a_service_that_stays_away_is_an_error_after_a_while(tmp_path, monkeypat
     monkeypatch.setattr(remote.Service.ask, "__kwdefaults__", {"patience": 0.01, "ok": ()})
     w = World(tmp_path, monkeypatch, **{"GET gateway": httpx.ConnectError("x")})
     with pytest.raises(SpaceError, match="gateway 無法使用"):
-        asyncio.run(w.space.spent())
+        asyncio.run(w.space.account())
     assert len(w.seen) > 1
 
 
@@ -215,3 +215,13 @@ def test_closing_revokes_the_token_first_and_goes_on_after_a_failure(tmp_path, m
     w = World(tmp_path, monkeypatch, **{"DELETE runner": 500})
     asyncio.run(w.space.close())
     assert w.keys == ["DELETE gateway/token", "DELETE runner", "DELETE gateway"]
+
+
+def test_the_account_as_the_gateway_tells_it(tmp_path, monkeypatch):
+    counts = {"input": 1, "cache_read": 20, "cache_write_5m": 300, "cache_write_1h": 4000, "output": 7}
+    w = World(tmp_path, monkeypatch, **{"GET gateway": {
+        "spent_usd": 0.4, "active": 2, "by_model": {"claude-haiku-5-5": {"cost": 0.4, "input": 4321, "output": 7}},
+        "agents": {"": {**counts, "cost": 0.4, "requests": 1, "models": {}}}}})
+    account = asyncio.run(w.space.account())
+    assert (account.cost_usd, account.active) == (0.4, 2)
+    assert account.models == {"claude-haiku-5-5": Use(4321, 7, 0.4)} and account.agents == {"": Use(4321, 7, 0.4)}

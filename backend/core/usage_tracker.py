@@ -25,7 +25,7 @@ import asyncio
 import logging
 import threading
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Callable, Protocol
 
@@ -307,8 +307,11 @@ class UsageTracker:
         model: str,
         input_tokens: int,
         output_tokens: int,
+        cost: float | None = None,
     ) -> UsageRecord:
         """:meth:`record` for async code: the write runs in a worker thread, with retries.
+
+        ``cost`` is given when it is known exactly (a session: caching has its own prices).
 
         The record is stored (after any kept earlier) before this returns, unless every attempt
         of :attr:`store_retry_delays` failed; then it is kept and written by the next write or
@@ -316,6 +319,8 @@ class UsageTracker:
         """
 
         record = self._new_record(project_id, task_id, provider, model, input_tokens, output_tokens)
+        if cost is not None:
+            record = replace(record, cost=round(cost, 6))
         if self._store is not None:
             with self._unsaved_lock:
                 self._unsaved.append(record)
@@ -430,6 +435,16 @@ class UsageTracker:
 
         target = day or self._clock().date()
         return _copy(self._by_day.get(target))
+
+    def left(self, project_id: str) -> float | None:
+        """Dollars until the daily or the project's budget is used up; ``None`` without a budget."""
+
+        lefts = []
+        if self.daily_budget_usd is not None:
+            lefts.append(self.daily_budget_usd - self.daily_cost())
+        if self.project_budget_usd is not None:
+            lefts.append(self.project_budget_usd - self.project_cost(project_id))
+        return max(0.0, min(lefts)) if lefts else None
 
     def project_cost(self, project_id: str) -> float:
         return self.project_usage(project_id).cost

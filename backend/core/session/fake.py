@@ -1,7 +1,7 @@
 """A session without Claude, Docker or a network (plan S13).
 
 It prints what the real CLI prints, so everything after it is the real code. The title of the task
-chooses what happens; every scenario costs pretend money.
+chooses what happens. The money is pretend: it is shown for the session, but no budget is charged.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 
-from core.session.space import Check, TurnEnd, TurnSpec
+from core.session.space import Account, Check, TurnEnd, TurnSpec, Use
 from core.stores import SessionRecord
 from models.task import Task
 
@@ -46,6 +46,7 @@ class FakeSession:
         self._scenario = scenario_of(task.title)
         self._max_total = record.settings["max_total"]
         self._budget = record.budget_usd
+        self._model = record.settings["model"]
         self._pace = pace
         self._turns: dict[int, list[bytes]] = {}
         self._costs: dict[int, float] = {}
@@ -105,8 +106,13 @@ class FakeSession:
             return TurnEnd(1, stderr="（示範）Claude Code 意外結束")
         return TurnEnd(1 if self._scenario == "cap" else 0)
 
-    async def spent(self) -> float:
-        return round(sum(self._costs.values()), 6)
+    async def account(self) -> Account:
+        cost = round(sum(self._costs.values()), 6)
+        use = Use(int(cost * 200_000), int(cost * 20_000), cost)
+        return Account(cost, 0, {self._model: use} if cost else {}, {"": use} if cost else {}, provider="mock")
+
+    async def limit(self, budget_usd: float) -> None:
+        self._budget = budget_usd
 
     async def check(self, n: int) -> Check:
         if self._scenario == "fix" and n == 1:

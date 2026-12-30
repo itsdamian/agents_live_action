@@ -53,6 +53,7 @@ class Session:
     active: int = 0
     refused: dict[str, int] = field(default_factory=dict)
     agents: dict[str, dict] = field(default_factory=dict)
+    by_model: dict[str, dict] = field(default_factory=dict)  # what the backend puts into its usage records
 
     def add(self, entry: dict) -> None:
         self.spent_usd += entry["cost"]
@@ -64,12 +65,17 @@ class Session:
         agent["models"][entry["model"]] = agent["models"].get(entry["model"], 0) + 1
         for c in COUNTS:
             agent[c] += entry[c]
+        model = self.by_model.setdefault(entry["model"], {"cost": 0.0, "input": 0, "output": 0})
+        model["cost"] += entry["cost"]
+        model["input"] += sum(entry[c] for c in COUNTS if c != "output")  # cached or not
+        model["output"] += entry["output"]
 
     def view(self) -> dict:
         return {
             "id": self.id, "budget_usd": self.budget_usd, "spent_usd": round(self.spent_usd, 6), "requests": self.requests,
             "active": self.active, "capped": self.spent_usd >= self.budget_usd, "open": self.token_hash is not None,
             "refused": dict(self.refused), "agents": {k: {**v, "cost": round(v["cost"], 6)} for k, v in self.agents.items()},
+            "by_model": {k: {**v, "cost": round(v["cost"], 6)} for k, v in self.by_model.items()},
         }
 
 
