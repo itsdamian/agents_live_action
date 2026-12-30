@@ -18,7 +18,7 @@
 - [x] 7. runner session 操作：開始一輪、從指定位置讀取、中止、逾時、匯出檔案、刪除、清除沒有主人的資源；runner 重啟不誤刪（S5、S7、S11） — done when: 每項都有整合測試，結束後沒有殘留的容器、網路與空間
 - [x] 8. 人數上限：同時、累計、巢狀（S6） — done when: 同時啟動多人時也不會超過
 - [x] 9. compose 與 CI：gateway 服務、健康檢查、image 建置與測試（S3） — done when: 不開 runner 時 `docker compose up` 的行為不變；CI 全綠
-- [ ] **關卡 A**：隔離與惡意專案（AC4、AC5、AC6）— done when: 獨立檢查的 agent 在 macOS 跑過、Linux 由 CI 跑過，都找不到金鑰，也連不到不該連的地方
+- [x] **關卡 A**：隔離與惡意專案（AC4、AC5、AC6）— done when: 獨立檢查的 agent 在 macOS 跑過、Linux 由 CI 跑過，都找不到金鑰，也連不到不該連的地方
 
 ## 第 3 批：後端流程與 Mock
 
