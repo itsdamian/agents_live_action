@@ -11,6 +11,9 @@
 # misbehave has control of your Docker daemon. It is kept small and separate for that
 # reason: no LLM code, no .env, no published ports, a shared secret on every call, and
 # its own network that only the backend shares (README, "Execution station").
+#
+# It also adds the gateway of the session lines (specs/claude-session-lines): it alone gives the
+# sessions access to Claude, with ANTHROPIC_API_KEY from .env, and keeps their budgets.
 services:
   # Builds the Java sandbox image (JDK 21 + Maven with a pre-filled local repository) and exits;
   # the runner starts only after it, so the image exists locally.
@@ -57,9 +60,47 @@ services:
     command: ["true"]
     restart: "no"
 
+  # Claude Code itself; the runner copies it into a volume for the sessions.
+  claude-cli:
+    build: ./runner/images/claude-cli
+    image: ala-claude-cli:2.1.358-1
+    command: ["true"]
+    restart: "no"
+
+  gateway:
+    build: ./gateway
+    labels:
+      # The runner finds the gateway by this and connects it to the network of each session.
+      ala.gateway: ${COMPOSE_PROJECT_NAME}
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    volumes:
+      # What each session spent, and the random secret the backend shares.
+      - gateway-data:/data
+      - gateway-secret:/run/gateway-secret
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # No "ports": reachable from the backend and from the sessions only.
+    networks:
+      - gateway-net
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u;t=open('/run/gateway-secret/token').read().strip();u.urlopen(u.Request('http://127.0.0.1:8081/health',headers={'Authorization':'Bearer '+t}),timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
   runner:
     build: ./runner
     depends_on:
+      claude-cli:
+        condition: service_completed_successfully
       sandbox-java:
         condition: service_completed_successfully
       sandbox-python:
@@ -84,6 +125,9 @@ services:
       # execution templates).
       - RUNNER_IMAGE_ALLOWLIST=${RUNNER_IMAGE_ALLOWLIST:-}
       - RUNNER_MAX_WORKSPACES=${RUNNER_MAX_WORKSPACES:-3}
+      # Session lines: how many Claude Code sessions run at once, and whose they are.
+      - RUNNER_MAX_SESSIONS=${RUNNER_MAX_SESSIONS:-3}
+      - RUNNER_SPACE=${COMPOSE_PROJECT_NAME}
     # No "ports": the API is reachable from the compose network only.
     networks:
       - runner-net
@@ -105,22 +149,32 @@ services:
       - RUNNER_MODE=remote
       - RUNNER_URL=http://runner:8000
       - RUNNER_TOKEN_FILE=/run/runner-secret/token
+      - GATEWAY_URL=http://gateway:8081
+      - GATEWAY_SECRET_FILE=/run/gateway-secret/token
       # Demo of a rework: the Mock SWE's first file manifest does not compile, so the first run in the
       # sandbox fails for real and goes back to SWE (only with the Mock LLM; default off).
       - MOCK_RUN_FAIL_FIRST=${MOCK_RUN_FAIL_FIRST:-false}
     volumes:
       - runner-secret:/run/runner-secret:ro
+      - gateway-secret:/run/gateway-secret:ro
     networks:
       - default
       - runner-net
+      - gateway-net
     depends_on:
       runner:
+        condition: service_healthy
+      gateway:
         condition: service_healthy
 
 volumes:
   runner-secret:
+  gateway-data:
+  gateway-secret:
 
 networks:
   # Shared by the backend and the runner only, so a compromised runner cannot reach
   # Postgres or the frontend.
   runner-net:
+  # The backend and the gateway; also the gateway's way out to Claude's API.
+  gateway-net:

@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Agent", "hooks": [{ "type": "command", "command": "/opt/claude/guard.sh take" }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "Agent", "hooks": [{ "type": "command", "command": "/opt/claude/guard.sh release" }] }
+    ]
+  }
+}

@@ -153,8 +153,16 @@ jobs:
       - name: Execution tests against the real runner (every template)
         working-directory: backend
         run: pytest -m "integration and execution" -q
-      - name: No sandbox container is left behind
-        run: test -z "$(docker ps -a -q --filter label=ala.runner=1)"
+      # The images of all languages exist now: Claude Code must start and work in each of them.
+      - name: Claude Code in the image of every language
+        working-directory: runner
+        env:
+          ALL_SANDBOX_IMAGES: '1'
+        run: pytest -q tests/test_sessions_integration.py -k every_language
+      - name: No sandbox or session is left behind
+        run: |
+          test -z "$(docker ps -a -q --filter label=ala.runner=1)"
+          test -z "$(docker ps -a -q --filter label=ala.session)$(docker volume ls -q --filter label=ala.session)"
 
   frontend:
     name: frontend

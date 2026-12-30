@@ -140,3 +140,22 @@ def test_runner_image_copies_only_service_files_and_runs_the_factory():
     assert "--factory" in text and "app:get_app" in text
     ignore = (ROOT / "runner" / ".dockerignore").read_text()
     assert "tests/" in ignore and ".env" in ignore
+
+
+# ---- the gateway of the session lines --------------------------------------------
+def test_only_the_gateway_gets_the_key_for_sessions_and_it_is_closed(merged):
+    gateway, runner = merged["services"]["gateway"], merged["services"]["runner"]
+    assert any(e.startswith("ANTHROPIC_API_KEY=") for e in gateway["environment"])
+    assert not any("API_KEY" in e for e in runner["environment"]) and "env_file" not in gateway
+    assert "ports" not in gateway and gateway["read_only"] and gateway["cap_drop"] == ["ALL"]
+    assert gateway["networks"] == ["gateway-net"] and "gateway-net" not in runner["networks"]
+    # The runner looks for the gateway of its own installation.
+    assert f"RUNNER_SPACE={gateway['labels']['ala.gateway']}" in runner["environment"]
+
+
+def test_the_cli_image_is_the_one_the_runner_asks_for(merged):
+    from sessions import CLAUDE_IMAGE
+
+    assert merged["services"]["claude-cli"]["image"] == CLAUDE_IMAGE
+    version = CLAUDE_IMAGE.split(":")[1].rsplit("-", 1)[0]
+    assert f"claude-code@{version}" in (ROOT / "runner/images/claude-cli/Dockerfile").read_text()

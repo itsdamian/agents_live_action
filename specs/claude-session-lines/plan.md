@@ -64,7 +64,7 @@ Status: CONFIRMED（2026-12-30 使用者確認，含 S14 專案筆記）
 
 ### S5 session 容器（runner）
 - 和現有沙盒相同的限制：非 root、唯讀根目錄、移除所有 capabilities、`no-new-privileges`、數量上限。資源放寬為 2 CPU、2 GB 記憶體、512 個程序。
-- **每個 session 一個獨立的封閉網路**，裡面只有它和 gateway。兩個 session 互相連不到。
+- **每個 session 一個獨立的封閉網路**，裡面只有它和 gateway。兩個 session 互相連不到。網路使用 `isolated` 模式（需要較新的 Docker；開發機是 29.8），因為 Linux 的 `internal` 網路仍連得到主機。
 - 三個空間：`/work`（專案副本）、`/state`（CLI 的對話與輸出）、`/opt/claude`（唯讀的執行檔）。前兩個在容器消失後保留，任務結束才刪除。
 - Claude Code 固定 2.1.358，由一個小映像檔在啟動時放進共用空間；更新版本要改版本號並重跑相容性測試。
 - 固定參數由 runner 決定，後端只能傳入允許的欄位：`-p`、`stream-json`、`--forward-subagent-text`、`--setting-sources user`、`--strict-mcp-config`、`--permission-mode bypassPermissions`、`--disallowedTools WebFetch WebSearch`、巢狀深度 1。
@@ -78,7 +78,7 @@ Status: CONFIRMED（2026-12-30 使用者確認，含 S14 專案筆記）
 
 ### S7 執行、讀取與結束
 - 每一輪（第一次、修正、重做）是一次 `claude -p`；後續輪次用 `--resume` 接同一個 session。
-- 輸出寫到 `/state/turn-N.jsonl`，結束碼寫到另一個檔。後端透過 runner 從指定位置持續讀取，並把已處理的位置存進資料庫。
+- 每一輪是一個容器：輸出就是容器的紀錄，結束碼由 Docker 回報（實作時簡化；session 改不了結束碼，也不需要另外的檔案）。後端透過 runner 從指定位置持續讀取，並把已處理的位置存進資料庫。
 - **以程序結束為準**，不看第一個 `result`；成敗同時看 `is_error` 與結束碼。
 - 事件檔可能被專案程式竄改，所以只用於顯示與紀錄。測試、差異與費用都來自其他來源。
 - 時間上限由 runner 計時，後端中斷時也有效。
@@ -125,7 +125,7 @@ Status: CONFIRMED（2026-12-30 使用者確認，含 S14 專案筆記）
 
 ### S14 專案筆記
 - 存在新表 `project_notes`，每條有內容、狀態（`approved`／`proposed`）、來源任務與時間。上限：已核准 40 條、每條 300 字、總長 8 KB；待處理的提議最多 40 條，超過時不再收新的並在畫面提示。
-- lead 的指示附上目前的筆記與編號，並要求結束前把提議寫到 `/state/notes.json`（新增、修改某編號、刪除某編號，每張任務最多 5 條）。只提議程式碼與 `CLAUDE.md` 看不出來的事。
+- lead 的指示附上目前的筆記與編號，並要求結束前把提議寫到 `$HOME/notes.json`（新增、修改某編號、刪除某編號，每張任務最多 5 條）。只提議程式碼與 `CLAUDE.md` 看不出來的事。
 - 後端讀取後驗證格式、長度與疑似金鑰的字串；格式不對就略過，不影響任務結果。每一輪都重讀，以最後一輪為準。
 - 任務開始時把當時的筆記存進 `session_runs`，所以重做與接續都使用同一份，紀錄裡也查得到當時讀到什麼。
 - `approve` 多一個選填的 `notes`（要存入的提議與修改後的文字）。先寫回程式，成功後才存筆記；衝突時兩者都不生效。沒帶 `notes` 時提議維持待處理。
