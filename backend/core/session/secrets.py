@@ -22,7 +22,7 @@ _ASSIGNED = re.compile(
 
 # The same in Chinese. Without a colon the value needs a digit: 密碼 bcrypt is no password.
 _NAMED = re.compile(
-    r"""((?:密碼|密码|口令|金鑰|密鑰|密钥)\s*(?:[:：=＝]\s*|(?:是|為|为)?\s*(?=[!-~]*\d)))(?![$<{])([!-~]{6,})"""
+    r"""((?:密碼|密码|口令|通行碼|金鑰|密鑰|密钥)\s*(?:[:：=＝「]\s*|(?:設為|设为|是|為|为)?\s*(?=[!-~]*\d)))(?![$<{]|[A-Z]+_[A-Z_]+\b)([!-~]{6,})"""
 )
 
 

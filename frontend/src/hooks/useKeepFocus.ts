@@ -1,17 +1,16 @@
 // Keyboard users keep their place inside `ref`. A pressed button is often switched off while its request is
 // out, or gone afterwards; the browser then drops the focus on the page body, where Escape and Tab start over.
-// Switched on again: it gets the focus back. Gone: the control before it does (never the one after it, so a
-// second Enter can not press something else that matters).
+// Switched on again: it gets the focus back. Gone: what held it does. Never another control: a second Enter would
+// press it, and it may be 刪除.
 
 import { useEffect, type RefObject } from "react";
-import { focusableIn } from "./useFocusTrap";
 
 export function useKeepFocus(ref: RefObject<HTMLElement | null>): void {
   useEffect(() => {
     const root = ref.current;
     if (!root) return;
     let last: HTMLElement | null = null;
-    let around: { el: HTMLElement; place: number }[] = []; // what holds it, inside out, and its place there
+    let around: HTMLElement[] = []; // what holds it, inside out
 
     const onFocus = (e: FocusEvent) => {
       const el = e.target;
@@ -19,9 +18,7 @@ export function useKeepFocus(ref: RefObject<HTMLElement | null>): void {
       if (!(el instanceof HTMLElement) || !root.contains(el) || el === root) return;
       last = el;
       around = [];
-      for (let up = el.parentElement; up && root.contains(up); up = up.parentElement) {
-        around.push({ el: up, place: focusableIn(up).indexOf(el) });
-      }
+      for (let up = el.parentElement; up && root.contains(up); up = up.parentElement) around.push(up);
     };
     const onPointer = () => { last = null; }; // a click elsewhere takes the focus away on purpose
     const onChange = () => {
@@ -30,14 +27,9 @@ export function useKeepFocus(ref: RefObject<HTMLElement | null>): void {
         if (!last.matches(":disabled")) last.focus({ preventScroll: true });
         return;
       }
-      for (const { el, place } of around) {
-        if (!el.isConnected) continue;
-        const items = focusableIn(el);
-        if (items.length === 0) continue;
-        items[Math.min(Math.max(0, place - 1), items.length - 1)]!.focus({ preventScroll: true });
-        return;
-      }
-      root.focus({ preventScroll: true });
+      const holder = around.find((el) => el.isConnected) ?? root;
+      if (!holder.hasAttribute("tabindex")) holder.tabIndex = -1;
+      holder.focus({ preventScroll: true });
     };
 
     document.addEventListener("focusin", onFocus);

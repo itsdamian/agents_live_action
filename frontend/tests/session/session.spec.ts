@@ -101,6 +101,12 @@ test("[team]: a desk for each subagent; approved from the desk, the proposed not
   await expect(waiting.getByRole("listitem")).toHaveCount(1);
   await waiting.getByRole("button", { name: "存入" }).click();
   await expect(waiting).toHaveCount(0);
+  const kept = page.getByRole("region", { name: "目前的筆記" });
+  await press(page, kept, "修改");
+  await press(page, kept, "取消");
+  await page.keyboard.press("Enter"); // once more by mistake: nothing happens, above all no 刪除
+  await expect(kept.getByRole("button", { name: "刪除" })).not.toBeFocused();
+  await expect(kept.locator(":focus")).toHaveCount(1);
   await expect(page.getByRole("region", { name: "目前的筆記" })).toContainText("來自任務");
 
   await outbox(page).click();
@@ -124,7 +130,7 @@ test("[fix]: the system's own test fails once, the session repairs it, then it i
   await expect(panel(page).getByRole("button", { name: "可以，寫入專案" })).toBeFocused();
   await press(page, panel(page), "重做");
   await page.keyboard.press("Escape");
-  await expect(panel(page).locator(":focus")).toHaveCount(1);
+  await expect(page.locator("[data-changes]:focus, [data-changes] :focus")).toHaveCount(1);
   expect(readFileSync(inProject(`mock-demo/${id}.md`), "utf8")).toBe("mine\n");
   await press(page, panel(page), "放棄");
   await press(page, page.getByRole("alertdialog"), "放棄");
@@ -150,7 +156,13 @@ test("中止 ends a session at work", async ({ page, request }) => {
   await page.reload(); // the task is still known to be at work
   await expect(page.getByTestId("stat-in-flight")).toContainText("1");
   await page.getByRole("button", { name: "中止" }).click();
-  await page.getByRole("alertdialog").getByRole("button", { name: "中止" }).click();
+  await page.evaluate(() => {
+    const w = window as unknown as { through: string[] };
+    w.through = [];
+    document.getElementById("root")!.addEventListener("click", (e) => { if (!(e.target as Element).closest('[role="alertdialog"]')) w.through.push((e.target as Element).outerHTML.slice(0, 80)); });
+  });
+  await page.getByRole("alertdialog").getByRole("button", { name: "中止" }).dblclick();
+  expect(await page.evaluate(() => (window as unknown as { through: string[] }).through)).toEqual([]); // nothing under the dialog
   await expect.poll(async () => (await detail(request, id)).task.status).toBe("failed");
   await expect(subs(page)).toHaveCount(0);
   await expect(page.locator("[data-session-meter]")).toHaveCount(0);

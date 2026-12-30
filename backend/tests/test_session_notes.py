@@ -131,12 +131,12 @@ def test_they_come_from_the_runner(tmp_path, monkeypatch):
     assert asyncio.run(w.space.notes()) is None
 
 
-@pytest.mark.parametrize("text", ["密碼：Tr0ub4dor&3xyz", "資料庫密碼 hunter2", "正式機的金鑰是 a1b2c3d4", "密码=letmein"])
+@pytest.mark.parametrize("text", ["密碼：Tr0ub4dor&3xyz", "資料庫密碼 hunter2", "正式機的金鑰是 a1b2c3d4", "密码=letmein", "登入密碼「hunter2」", "密碼設為 hunter22", "通行碼：Ab12Cd34"])
 def test_a_password_with_a_chinese_name_is_no_note(text):
     with pytest.raises(NoteError):
         clean(text)
 
 
-@pytest.mark.parametrize("text", ["密碼要用 bcrypt 雜湊", "金鑰放在 .env，不要寫進程式", "密碼 欄位最多 72 字", "金鑰：${API_KEY}"])
+@pytest.mark.parametrize("text", ["密碼要用 bcrypt 雜湊", "金鑰放在 .env，不要寫進程式", "密碼 欄位最多 72 字", "金鑰：${API_KEY}", "金鑰：ANTHROPIC_API_KEY 環境變數"])
 def test_talking_about_passwords_is_fine(text):
     assert clean(text) == text

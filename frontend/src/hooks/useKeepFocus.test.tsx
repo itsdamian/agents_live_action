@@ -28,12 +28,12 @@ it("gives the focus back to a button that was off for a while", async () => {
   expect(screen.getByText("send")).toHaveFocus();
 });
 
-it("goes to the control before one that is gone", async () => {
+it("goes to what held a control that is gone, never to another control", async () => {
   const r = render(<Box step="start" />);
   act(() => screen.getByText("send").focus());
   r.rerender(<Box step="gone" />);
   await settle();
-  expect(screen.getByText("before")).toHaveFocus();
+  expect(screen.getByText("before").parentElement).toHaveFocus();
 });
 
 it("leaves the focus alone after a click elsewhere", async () => {
