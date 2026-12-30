@@ -1,4 +1,4 @@
-# gitleaks config for the `secrets` job in .github/workflows/ci.yml: the default rules, plus two
+# gitleaks config for the `secrets` job in .github/workflows/ci.yml: the default rules, plus three
 # narrow allowlists.
 #
 # Why: the backend tests set ANTHROPIC_API_KEY to obviously fake values (sk-ant-FAKE-...,
@@ -23,3 +23,11 @@ condition = "AND"
 paths = ['''^backend/tests/test_runtime_flags\.py$''']
 regexTarget = "line"
 regexes = ['''SECRET = "Top''']
+
+# test_session_events.py checks that a value like a key is hidden from the screens; this is the value
+# (in the history since f224bac).
+[[allowlists]]
+description = "fake key in the session event tests"
+condition = "AND"
+paths = ['''^backend/tests/test_session_events\.py$''']
+regexes = ['''abcdef123456''']
