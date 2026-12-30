@@ -13,6 +13,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 
+from core.session.export import visible
 from core.session.secrets import has_secret
 from core.stores import NoteRecord, NoteRepository
 
@@ -42,7 +43,7 @@ class Pick:
 def clean(text: object) -> str:
     if not isinstance(text, str):
         raise NoteError("筆記必須是文字")
-    line = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    line = " ".join("".join(c if visible(c) else " " for c in text).split())
     if not line:
         raise NoteError("筆記不能是空的")
     if len(line) > TEXT_MAX:
@@ -190,12 +191,16 @@ class NoteBook:
         return list(picked.values())
 
     async def store(self, project_id: str, picked: Iterable[NoteRecord]) -> None:
+        """All of them or, after an error, none."""
+
+        changed, gone = {}, []
         for n in picked:
             if n.action == "add":
-                await self._repo.update(project_id, n.id, status="approved", text=n.text)
+                changed[n.id] = {"status": "approved", "text": n.text}
                 continue
+            gone.append(n.id)
             if n.action == "change":
-                await self._repo.update(project_id, n.target_id, text=n.text)
+                changed[n.target_id] = {"text": n.text}
             else:
-                await self._repo.delete(project_id, n.target_id)
-            await self._repo.delete(project_id, n.id)
+                gone.append(n.target_id)
+        await self._repo.rewrite(project_id, changed, gone)

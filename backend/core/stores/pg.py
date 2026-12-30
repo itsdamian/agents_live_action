@@ -1036,3 +1036,14 @@ class PgNoteRepository:
         stmt = delete(ProjectNoteRow).where(ProjectNoteRow.project_id == project_id, ProjectNoteRow.id == note_id)
         async with self._sessions.begin() as session:
             return (await session.execute(stmt)).rowcount > 0
+
+    async def rewrite(self, project_id: str, changed: dict[int, dict], gone: list[int]) -> None:
+        if wrong := {k for fields_ in changed.values() for k in fields_} - NOTE_UPDATABLE_FIELDS:
+            raise ValueError(f"note fields can not be updated: {sorted(wrong)}")
+        async with self._sessions.begin() as session:
+            for id, values in changed.items():
+                await session.execute(
+                    update(ProjectNoteRow).where(ProjectNoteRow.project_id == project_id, ProjectNoteRow.id == id)
+                    .values(**values, updated_at=self._clock()))
+            await session.execute(
+                delete(ProjectNoteRow).where(ProjectNoteRow.project_id == project_id, ProjectNoteRow.id.in_(gone)))

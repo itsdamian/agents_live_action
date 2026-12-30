@@ -69,6 +69,7 @@ def tar(entries):
 def test_protected_files_are_never_among_the_changes():
     names = ["tasks.yaml", "TASKS.yaml", "TODO.md", "execution.yaml", "agents/pm.md", "Agents/pm.md", "deliverables/x", "logs/x",
              ".env", ".env.local", "sub/.ENV", ".git/config", "sub/.git/hooks/pre-commit", ".GIT/config", ".git", "sub/.git",
+             "TODO.md/x", "execution.yaml/x", "logs", "deliverables", ".env/x", "sub/.env.local/x", ".ala-write-1/x", "blank\u3164", "v\ufe0f",
              "node_modules/x/index.js", "a/__pycache__/x.pyc", ".git./config", "git~1/config", "trail /x", "a\u202eb", "a\\b"]
     base = {n: b"mine" for n in ("tasks.yaml", ".env", "agents/pm.md")} | {"ok.py": b"1"}
     left = read_export(tar([(f"src/{n}", b"evil") for n in names] + [("src/ok.py", b"2")]))
@@ -133,8 +134,7 @@ def test_written_as_shown_and_undone_again(tmp_path):
     assert stat.S_IMODE((w.root / "run.sh").stat().st_mode) == 0o755
     w.undo()
     after = tree(w.root)
-    # A folder that was made stays only if something is in it; the files are as before, with their modes.
-    assert {k: v for k, v in after.items() if v} == {k: v for k, v in before.items() if v}
+    assert after == before  # with the modes, and without the folders that were made
     with pytest.raises(ChangesError):
         w.apply()
 
@@ -225,13 +225,27 @@ def test_cut_off_at_any_step_it_is_all_or_nothing(tmp_path, monkeypatch, does, e
             w.apply()
         old, state = tree(w.root), w.store.state("p", ID)
         steps(monkeypatch, at, error)
-        with pytest.raises(Killed if isinstance(error, Killed) else (ChangesError, OSError)):
+        try:
             getattr(w, does)()
+        except Killed:
+            pass
+        except (ChangesError, OSError):
+            assert not isinstance(error, Killed)
+        else:  # only the tidying failed
+            left = {k: v for k, v in w.files().items() if not k.startswith(".ala-")}
+            assert left == (AFTER if does == "apply" else BEFORE)
+            monkeypatch.setattr(mod, "_step", lambda what: None)
+            w.store.recover("p", w.root)
+            assert not list(w.root.glob(".ala-*"))
+            continue
         monkeypatch.setattr(mod, "_step", lambda what: None)
         if isinstance(error, Killed):
             again = ChangeStore(tmp_path / str(at) / "data")
             again.recover("p", w.root)
             assert again.recover("p", w.root) == []
+            if again.state("p", ID) != state:  # it was finished, only not tidied
+                assert w.files() == (AFTER if does == "apply" else BEFORE) and not list(w.root.glob(".ala-*"))
+                continue
             w.store = again
         assert {k: v for k, v in tree(w.root).items() if v} == {k: v for k, v in old.items() if v}, at
         assert not list(w.root.glob(".ala-*")) and w.store.state("p", ID) == state
@@ -266,7 +280,7 @@ def test_cut_off_again_while_it_is_put_back(tmp_path, monkeypatch):
 def test_what_others_changed_after_the_crash_stays(tmp_path, monkeypatch):
     w = World(tmp_path)
     seen = steps(monkeypatch, 0, None)
-    monkeypatch.setattr(mod, "_step", lambda what: seen.append(what) or (_ for _ in ()).throw(Killed()) if what == "place src/deep/er/new.py" else None)
+    monkeypatch.setattr(mod, "_step", lambda what: seen.append(what) or (_ for _ in ()).throw(Killed()) if what.endswith("to src/deep/er/new.py") else None)
     with pytest.raises(Killed):
         w.apply()
     monkeypatch.setattr(mod, "_step", lambda what: None)
@@ -291,3 +305,114 @@ def test_only_the_last_ones_are_kept(tmp_path, monkeypatch):
     assert store.base("p", "0" * 32) and not store.base("p", "1" * 32)
     store.tidy("p", [])
     assert [bool(store.proposal("p", f"{i}" * 32)) for i in range(5)] == [False, True, True, True, True]
+
+
+# -- somebody saves while it is written (gate C) -----------------------------------------------------
+def does_at(monkeypatch, start, does):
+    """``does()`` once, right before the first step that starts so."""
+
+    done = []
+
+    def step(what):
+        if what.startswith(start) and not done:
+            done.append(what)
+            does()
+
+    monkeypatch.setattr(mod, "_step", step)
+    return done
+
+
+def write_later(w, path):
+    (w.root / path).parent.mkdir(parents=True, exist_ok=True)
+    (w.root / path).write_bytes(b"typed just now")
+
+
+@pytest.mark.parametrize("at", ["move src/a.py to", "move src/gone.py to", "move run.sh to"])
+@pytest.mark.parametrize("path", ["src/a.py", "src/gone.py", "src/deep/er/new.py"])
+def test_an_edit_during_the_write_is_kept(tmp_path, monkeypatch, at, path):
+    w = World(tmp_path)
+    assert does_at(monkeypatch, at, lambda: write_later(w, path)) == []
+    with pytest.raises(Conflict):
+        w.apply()
+    assert w.files() == BEFORE | {path: b"typed just now"} and not list(w.root.glob(".ala-*")) and w.store.state("p", ID) == "proposed"
+
+
+def test_an_editor_that_has_the_old_file_open(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    with open(w.root / "src/a.py", "r+b") as editor:
+        def save():
+            editor.write(b"NEW LINE")
+            editor.flush()
+
+        seen = []
+
+        def step(what):
+            if what.endswith("to src/a.py") and not seen:
+                seen.append(what)
+                save()
+
+        monkeypatch.setattr(mod, "_step", step)
+        with pytest.raises(Conflict):
+            w.apply()
+    assert seen and w.files() == BEFORE | {"src/a.py": b"NEW LINE"}
+
+
+def test_a_file_system_without_hard_links(tmp_path, monkeypatch):
+    def link(*args, **kwargs):
+        raise OSError(1, "not permitted")
+
+    monkeypatch.setattr(os, "link", link)
+    w = World(tmp_path)
+    before = tree(w.root)
+    w.apply()
+    assert w.files() == AFTER
+    w.undo()
+    assert tree(w.root) == before
+
+
+@pytest.mark.skipif(os.path.exists(__file__.upper()), reason="one file here, whatever the case")
+def test_somebody_elses_file_with_the_name_in_the_other_case(tmp_path):
+    w = World(tmp_path, {"Read.md": b"1"}, {"read.md": b"1"})
+    change(w, "read.md")
+    with pytest.raises(Conflict):
+        w.apply()
+    assert w.files() == {"Read.md": b"1", "read.md": b"theirs"}
+
+
+def test_when_putting_back_fails_too_the_user_is_told_and_can_try_again(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    broken = [False]
+
+    def step(what):
+        broken[0] = broken[0] or what.endswith("to src/a.py")
+        if broken[0]:
+            raise OSError(28, "disk full")
+
+    monkeypatch.setattr(mod, "_step", step)
+    with pytest.raises(ChangesError, match="還沒有完全還原"):
+        w.apply()
+    monkeypatch.setattr(mod, "_step", lambda what: None)
+    w.apply()
+    assert w.files() == AFTER and w.store.state("p", ID) == "applied"
+
+
+def test_an_approval_taken_back_is_asked_for_again(tmp_path):
+    w = World(tmp_path)
+    before = tree(w.root)
+    w.apply()
+    w.store.retract("p", ID, w.root)
+    assert tree(w.root) == before and w.store.state("p", ID) == "proposed" and w.store.recover("p", w.root) == [ID]
+    w.apply()
+    assert w.store.recover("p", w.root) == []
+
+
+def test_the_base_of_a_session_at_work_stays(tmp_path):
+    store = ChangeStore(tmp_path)
+    store.save_base("p", ID, {"a": b""})
+    store.at_work.add(ID)
+    store.tidy("p", [])
+    assert store.base("p", ID) == {"a": b""}
+
+
+def test_blank_characters_are_named():
+    assert show(Change("a", None, "x\u3164\u2800\ufe0f = 1\n".encode()))["lines"][1] == "+x<U+3164><U+2800><U+FE0F> = 1"

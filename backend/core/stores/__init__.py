@@ -675,3 +675,6 @@ class NoteRepository(Protocol):
         """Change the given fields (``NOTE_UPDATABLE_FIELDS`` only, else ``ValueError``)."""
 
     async def delete(self, project_id: str, note_id: int) -> bool: ...
+
+    async def rewrite(self, project_id: str, changed: dict[int, dict], gone: list[int]) -> None:
+        """Several updates and deletions, all or nothing."""

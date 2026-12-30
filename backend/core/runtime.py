@@ -606,12 +606,13 @@ class FactoryRuntime:
         if not await self.orchestrators[project_id].stop_task(task_id):
             raise ValueError(f"No session is working on task {task_id}")
 
-    async def approve_session(self, project_id: str, task_id: str, picks: Sequence[Pick] = ()) -> None:
+    async def approve_session(self, project_id: str, task_id: str, picks: Sequence[Pick] = (),
+                              revision: str | None = None) -> None:
         """Write the changes of a session line's task and let it go on: ``ValueError`` when it does not wait
         for the user, :class:`ChangesError` when nothing was written and it still waits."""
 
         line = self.orchestrators[project_id].session_gate(task_id)
-        if line is None or not await line.deliver(task_id, picks):
+        if line is None or not await line.deliver(task_id, picks, revision):
             raise ValueError(f"Task {task_id} is not awaiting approval")
 
     async def reject_session(self, project_id: str, task_id: str, note: str, budget_usd: float | None) -> None:
@@ -644,6 +645,7 @@ class FactoryRuntime:
             return None
         return {
             "session_id": record.id, "status": record.status, "error": record.error, "state": summary["state"],
+            "revision": summary.get("revision"),  # to send along with the approval
             "kept": files is not None,  # else only the list is left
             "files": files if files is not None else summary["files"], "skipped": summary["skipped"],
             "tests_passed": record.tests_passed, "cost_usd": record.cost_usd, "budget_usd": record.budget_usd,

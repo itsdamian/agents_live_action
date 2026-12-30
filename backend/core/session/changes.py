@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import difflib
 import errno
-import io
+import hashlib
 import json
 import logging
 import os
+import secrets
 import shutil
 import stat
 import tarfile
@@ -30,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.execution.workspace import build_tar
-from core.session.export import Export, _refused
+from core.session.export import STAGE, Export, _refused, visible
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,14 @@ MAX_COMPARED = 1_000_000  # old lines x new lines; beyond it a file is shown as 
 
 class ChangesError(Exception):
     """The changes can not be used; the message is for the user."""
+
+
+class Outdated(ChangesError):
+    """The user decided about changes that are not the latest."""
+
+
+class _Stuck(Exception):
+    """A write that was cut off could not be undone yet; ``doing`` stays on the disk."""
 
 
 class Conflict(ChangesError):
@@ -122,7 +131,7 @@ def _lines(data: bytes | None) -> list[str] | None:
 def _shown(line: str) -> str:
     """Characters that would hide or reorder what the line says are named instead."""
 
-    return "".join(c if c == "\t" or c.isprintable() or c == " " else f"<U+{ord(c):04X}>" for c in line)
+    return "".join(c if c == "\t" or visible(c) else f"<U+{ord(c):04X}>" for c in line)
 
 
 def show(change: Change, limit: int | None = DIFF_LINES) -> dict:
@@ -220,6 +229,10 @@ class _Folder:
             with open(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as f:
                 return f.read(len(content) + 1) == content
 
+    def same_file(self, path: str, other: str) -> bool:
+        found, that = self.look(path), self.look(other)
+        return bool(found and that) and (found.st_dev, found.st_ino) == (that.st_dev, that.st_ino)
+
     def _under(self, path: str) -> Iterator[str]:
         """What is in a folder at any depth; an empty folder counts for nothing."""
 
@@ -237,16 +250,18 @@ class _Folder:
 
     def conflicts(self, changes: list[Change]) -> list[str]:
         going = {c.path for c in changes if c.new is None}
-        keys = {_key(path) for path in going}
+        names = {_key(path): path for path in going}
 
         def as_seen(c: Change) -> bool:
             if self.holds(c.path, c.old):
                 return True
             if c.old is not None:
                 return False
-            if _key(c.path) in keys or going & set(_parents(c.path)):
-                return True  # only its case changes, or a file makes room for a folder
+            if going & set(_parents(c.path)):
+                return True  # a file makes room for a folder
             try:
+                if (other := names.get(_key(c.path))) and self.same_file(c.path, other):
+                    return True  # only the case of its name changes, where that is one file
                 found = self.look(c.path)
                 return found is not None and stat.S_ISDIR(found.st_mode) and set(self._under(c.path)) <= going
             except OSError:
@@ -282,10 +297,25 @@ class _Folder:
                 os.fsync(f.fileno())
             self._own(name, fd, owned or (0o644, self.owner.st_uid, self.owner.st_gid))
 
-    def _place(self, stage: str, name: str, path: str) -> None:
-        with self.within(f"{stage}/{name}") as (source, _), self.within(path, make=True) as (target, last):
-            _step(f"place {path}")
-            os.replace(name, last, src_dir_fd=source, dst_dir_fd=target)
+    def _move(self, path: str, to: str) -> None:
+        """Only to a name that is free: what somebody just put there is never replaced."""
+
+        with self.within(path) as (source, name), self.within(to, make=True) as (target, last):
+            _step(f"move {path} to {to}")
+            try:
+                os.link(name, last, src_dir_fd=source, dst_dir_fd=target, follow_symlinks=False)
+            except FileExistsError:
+                raise
+            except OSError:  # a file system without hard links
+                try:
+                    os.stat(last, dir_fd=target, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.rename(name, last, src_dir_fd=source, dst_dir_fd=target)
+                else:
+                    raise FileExistsError(errno.EEXIST, "exists", to) from None
+            else:
+                _step(f"unlink {path}")
+                os.unlink(name, dir_fd=source)
             os.fsync(target)
 
     def _remove(self, path: str) -> None:
@@ -316,40 +346,67 @@ class _Folder:
         self._remove_folder(stage)
 
     def put(self, changes: list[Change], owners: dict[str, list[int]], stage: str) -> None:
-        new = [c for c in changes if c.new is not None]
-        for i, c in enumerate(new):
-            self._stage(stage, str(i), c.new, owners.get(c.path))
+        """Old files are moved aside and looked at there, so an edit made a moment ago is seen and never lost."""
+
+        for i, c in enumerate(changes):
+            if c.new is not None:
+                self._stage(stage, f"new-{i}", c.new, owners.get(c.path))
         if conflicts := self.conflicts(changes):  # changed while the new files were prepared
             raise Conflict(conflicts)
-        for c in changes:
+        aside = [(f"{stage}/old-{i}", c) for i, c in enumerate(changes) if c.old is not None]
+        for name, c in aside:
+            try:
+                self._move(c.path, name)
+            except FileNotFoundError:
+                raise Conflict([c.path]) from None
+            if not self.holds(name, c.old):
+                raise Conflict([c.path])
+        for i, c in enumerate(changes):
             if c.new is None:
-                self._remove(c.path)
-        for i, c in enumerate(new):
-            if c.old is None and (found := self.look(c.path)) and stat.S_ISDIR(found.st_mode):
-                self._remove_folder(c.path)
-            self._place(stage, str(i), c.path)
-        self.clear(stage)
+                continue
+            try:
+                if c.old is None and (found := self.look(c.path)) and stat.S_ISDIR(found.st_mode):
+                    self._remove_folder(c.path)
+                self._move(f"{stage}/new-{i}", c.path)
+            except (FileExistsError, NotADirectoryError):
+                raise Conflict([c.path]) from None
+        # An editor that had the old file open may have saved into it since.
+        if late := [c.path for name, c in aside if not self.holds(name, c.old)]:
+            raise Conflict(late)
+
+    def remove_empty(self, folders: Iterable[str]) -> None:
+        for path in sorted(folders, reverse=True):
+            try:
+                self._remove_folder(path)
+            except OSError:  # not there, or somebody put a file in it
+                pass
 
     def put_back(self, changes: list[Change], owners: dict[str, list[int]], stage: str, made: list[str]) -> list[str]:
         """Undo a :meth:`put` that got anywhere. Returns what somebody else changed since: it stays."""
 
         others = []
-        for c in changes:
-            if c.old is None and not self.holds(c.path, None) and self.holds(c.path, c.new):
-                self._remove(c.path)
-        for path in reversed(made):
-            try:
-                self._remove_folder(path)
-            except OSError:  # not made yet, or somebody put a file there
-                pass
         for i, c in enumerate(changes):
-            if c.old is None or self.holds(c.path, c.old):
+            if c.new is None or not self.holds(c.path, c.new):
                 continue
-            if not self.holds(c.path, c.new) and self.holds(c.path, None) is False:
+            # Our own new file, not one that only looks like it: until it was moved, ours is still prepared.
+            ours = f"{stage}/new-{i}"
+            if (self.look(ours) is None or self.same_file(ours, c.path)) and (
+                    c.old is None or self.look(f"{stage}/old-{i}") is not None):
+                self._remove(c.path)
+        self.remove_empty(made)
+        for i, c in enumerate(changes):
+            if c.old is None:
+                continue
+            aside = f"{stage}/old-{i}"
+            there = self.look(aside) is not None
+            if self.holds(c.path, None):
+                if there:
+                    self._move(aside, c.path)  # as it is now: with an edit that was saved into it
+                else:
+                    self._stage(stage, f"back-{i}", c.old, owners.get(c.path))
+                    self._move(f"{stage}/back-{i}", c.path)
+            elif not self.holds(c.path, c.old):
                 others.append(c.path)
-                continue
-            self._stage(stage, f"back-{i}", c.old, owners.get(c.path))
-            self._place(stage, f"back-{i}", c.path)
         self.clear(stage)
         return others
 
@@ -386,6 +443,7 @@ class ChangeStore:
         self._root = root
         # One at a time per project: writes, and the copies sessions start from.
         self.locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+        self.at_work: set[str] = set()  # sessions a line still works on, whatever the database says
 
     def _dir(self, project_id: str, session_id: str) -> Path:
         return self._root / project_id / session_id
@@ -404,10 +462,11 @@ class ChangeStore:
 
         files = {f"{side}/{c.path}": data for c in changes for side, data in (("old", c.old), ("new", c.new)) if data is not None}
         files["skipped.json"] = json.dumps(skipped, ensure_ascii=False).encode()
-        _save(self._dir(project_id, session_id) / "proposal.tar", _pack(files))
+        packed = _pack(files)
+        _save(self._dir(project_id, session_id) / "proposal.tar", packed)
         self._write_state(project_id, session_id, {"state": "proposed"})
         shown = [show(c, 0) for c in changes]
-        return {"state": "proposed", "skipped": skipped,
+        return {"state": "proposed", "revision": hashlib.sha256(packed).hexdigest()[:16], "skipped": skipped,
                 "files": [{k: s[k] for k in ("path", "kind", "added", "removed")} | {"binary": s["lines"] is None} for s in shown]}
 
     def proposal(self, project_id: str, session_id: str) -> tuple[list[Change], dict[str, str]] | None:
@@ -443,39 +502,75 @@ class ChangeStore:
     def undo(self, project_id: str, session_id: str, project: Path) -> None:
         self._switch(project_id, session_id, project, "applied", "undone")
 
-    def _switch(self, project_id: str, session_id: str, project: Path, since: str, to: str) -> None:
+    def retract(self, project_id: str, session_id: str, project: Path) -> None:
+        """Take back an :meth:`apply` whose approval could not be carried through: it is asked for again."""
+
+        self._switch(project_id, session_id, project, "applied", "proposed", ask=True)
+
+    def _switch(self, project_id: str, session_id: str, project: Path, since: str, to: str, **more: object) -> None:
         with self.locks[project_id]:
             state, kept = self._read_state(project_id, session_id), self.proposal(project_id, session_id)
-            if state.get("state") == to:
-                return
-            if kept is None or state.get("state") != since:
+            if kept is None or state.get("state") not in (since, to):
                 raise ChangesError("找不到這張任務的修改內容，可能已超過保留的數量")
-            if state.get("doing"):
-                raise ChangesError("上次寫入中斷後還沒有還原，請查看後端的紀錄")
-            changes = kept[0] if to == "applied" else [c.reversed() for c in kept[0]]
-            if not changes:
-                self._write_state(project_id, session_id, {"state": to})
+            if state["state"] == to:
                 return
+            changes = kept[0] if to == "applied" else [c.reversed() for c in kept[0]]
             try:
+                if state.get("doing"):
+                    state = self._put_back(project_id, session_id, project)
+                self._clear_stages(project_id, project)
+                if not changes:
+                    self._write_state(project_id, session_id, {"state": to, **more})
+                    return
                 with _Folder(project) as folder:
                     if conflicts := folder.conflicts(changes):
                         raise Conflict(conflicts)
                     owners = state.get("owners", {}) | folder.owners(changes)
-                    doing = {"to": to, "stage": f".ala-write-{session_id[:12]}", "made": folder.missing_folders(changes)}
-                    self._write_state(project_id, session_id, {"state": since, "owners": owners, "doing": doing})
+                    doing = {"to": to, "stage": STAGE + secrets.token_hex(8), "made": folder.missing_folders(changes)}
+                    # Folders made for the changes go again with them.
+                    before = {"state": since, "owners": owners, "made": state.get("made", [])}
+                    self._write_state(project_id, session_id, {**before, "doing": doing})
                     try:
                         folder.put(changes, owners, doing["stage"])
-                        self._write_state(project_id, session_id, {"state": to, "owners": owners})
+                        after = {"state": to, "owners": owners, "made": doing["made"] if to == "applied" else [], **more}
+                        self._write_state(project_id, session_id, after)
                     except Exception:
-                        folder.put_back(changes, owners, doing["stage"], doing["made"])
-                        self._write_state(project_id, session_id, {"state": since, "owners": owners})
+                        self._put_back(project_id, session_id, project)
                         raise
+                    try:  # done; the rest is only tidying
+                        folder.clear(doing["stage"])
+                        if to != "applied":
+                            folder.remove_empty(before["made"])
+                    except OSError:
+                        logger.exception("session %s: %s could not be removed", session_id, doing["stage"])
+            except _Stuck as e:
+                raise ChangesError("寫入中斷，專案還沒有完全還原。排除問題（例如磁碟空間）後再按一次，或重新啟動後端") from e
             except OSError as e:
                 logger.exception("session %s: its changes could not be written", session_id)
                 raise ChangesError(f"無法寫入專案（{errno.errorcode.get(e.errno or 0, type(e).__name__)}），專案維持原狀") from e
 
+    def _put_back(self, project_id: str, session_id: str, project: Path) -> dict:
+        """Undo the write that ``doing`` names. Returns the state after it; :class:`_Stuck` if that fails too."""
+
+        try:
+            state = self._read_state(project_id, session_id)
+            doing = state.pop("doing")
+            changes = self.proposal(project_id, session_id)[0]
+            if doing["to"] != "applied":
+                changes = [c.reversed() for c in changes]
+            with _Folder(project) as folder:
+                others = folder.put_back(changes, state["owners"], doing["stage"], doing["made"])
+            if others:
+                logger.warning("session %s: changed by others since, so left as they are: %s", session_id, others)
+            self._write_state(project_id, session_id, state)
+            return state
+        except Exception as e:
+            logger.exception("session %s: the write that was cut off could not be undone", session_id)
+            raise _Stuck from e
+
     def recover(self, project_id: str, project: Path) -> list[str]:
-        """After a crash: put the project back where a write was cut off. Returns the sessions concerned."""
+        """After a crash: put the project back where a write was cut off. Returns the sessions whose approval
+        has to be asked for again."""
 
         found = []
         with self.locks[project_id]:
@@ -483,27 +578,34 @@ class ChangeStore:
                 id = path.parent.name
                 try:
                     state = self._read_state(project_id, id)
-                    if not (doing := state.pop("doing", None)):
-                        continue
-                    changes = self.proposal(project_id, id)[0]
-                    if doing["to"] != "applied":
-                        changes = [c.reversed() for c in changes]
-                    with _Folder(project) as folder:
-                        others = folder.put_back(changes, state["owners"], doing["stage"], doing["made"])
-                    self._write_state(project_id, id, state)
-                    found.append(id)
-                    logger.warning("session %s: a write that was cut off is undone%s", id,
-                                   f"; changed by others since, so left as they are: {others}" if others else "")
-                except Exception:  # noqa: BLE001 - one session's trouble must not keep the backend from starting
-                    logger.exception("session %s: the write that was cut off could not be undone", id)
+                    if state.get("doing"):
+                        state = self._put_back(project_id, id, project)
+                        logger.warning("session %s: a write that was cut off is undone", id)
+                        found.append(id)
+                    elif state.get("ask"):
+                        found.append(id)
+                except (_Stuck, OSError, ValueError):  # one session's trouble must not keep the backend from starting
+                    logger.error("session %s: its files are not looked after", id)
+            self._clear_stages(project_id, project)
         return found
+
+    def _clear_stages(self, project_id: str, project: Path) -> None:
+        """Folders of writes that were finished, when the backend ended before it had removed them."""
+
+        for path in (self._root / project_id).glob("*/state.json"):
+            if self._read_state(project_id, path.parent.name).get("doing"):
+                return
+        with _Folder(project) as folder:
+            for name in os.listdir(folder.fd):
+                if name.startswith(STAGE):
+                    folder.clear(name)
 
     # -- the end
     def tidy(self, project_id: str, open_sessions: Iterable[str]) -> None:
         """Sessions that are over need no base, and only the last ones keep their changes."""
 
         kept: dict[bool, int] = defaultdict(int)
-        busy = set(open_sessions)
+        busy = {*open_sessions, *self.at_work}
         folders = [p for p in (self._root / project_id).glob("*") if p.is_dir() and p.name not in busy]
         for path in sorted(folders, key=lambda p: p.stat().st_mtime, reverse=True):
             state = self._read_state(project_id, path.name)

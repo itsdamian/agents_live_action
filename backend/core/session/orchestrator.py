@@ -18,12 +18,13 @@ from types import SimpleNamespace
 from core.execution.workspace import WorkspaceError, collect_project_files
 from core.pipeline import EVENT_AGENT_PHASE, EVENT_RUN_EXECUTED, EVENT_STATION_UPDATE, PipelineOrchestrator
 from core.session import prompts
-from core.session.changes import ChangesError, ChangeStore, compare
+from core.session.changes import ChangesError, ChangeStore, Outdated, compare
 from core.session.events import OutputReader, SessionEvent
+from core.session.export import STAGE
 from core.session.notes import NoteBook, Pick, read_proposals
 from core.session.secrets import hide
 from core.session.space import Account, Check, SessionSpace, SpaceError, SpaceFactory, TurnSpec, Use
-from core.stores import SESSION_OVER, SessionAgentRecord, SessionRecord, SessionRepository
+from core.stores import SESSION_OVER, NoteRecord, SessionAgentRecord, SessionRecord, SessionRepository
 from core.usage_tracker import UsageRecord, UsageTracker
 from models.lineup import Lineup
 from models.session_line import LEAD_ID, session_lineup, session_settings
@@ -153,6 +154,7 @@ class SessionOrchestrator(PipelineOrchestrator):
         except SpaceError as e:
             await self._sessions.update(record.id, status="failed", error=str(e))
             return await self._fail_task(task, str(e))
+        self._changes.at_work.add(record.id)
         settled = True  # whether every turn was counted to its end
         self._spaces[task.id] = space
         self.running = {
@@ -184,7 +186,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             self.running = None
             done = await self._complete_task(task, [])
             await self._sessions.update(record.id, status="done")  # last: until then a restart goes on from here
-            await self._tidy()
+            await self._tidy(record)
             return done
         failed = REASON_STOPPED if stopped else failed
         await self._fail(task, record, space, "stopped" if stopped else "failed", failed, settled)
@@ -214,10 +216,11 @@ class SessionOrchestrator(PipelineOrchestrator):
                 logger.warning("session %s: its unfinished changes are not kept: %s", record.id, e)
         if settled is not None:
             await self._close(record, space)
-        await self._tidy()
+        await self._tidy(record)
         self.running = None
 
-    async def _tidy(self) -> None:
+    async def _tidy(self, record: SessionRecord) -> None:
+        self._changes.at_work.discard(record.id)
         try:
             still = [r.id for r in await self._sessions.list_open(self.project_id)]
             await asyncio.to_thread(self._changes.tidy, self.project_id, still)
@@ -232,7 +235,7 @@ class SessionOrchestrator(PipelineOrchestrator):
             files = self._changes.base(self.project_id, record.id)
             if files is None:
                 with self._changes.locks[self.project_id]:
-                    files = collect_project_files(self.project_path, space.exclude)
+                    files = collect_project_files(self.project_path, [*space.exclude, STAGE + "*"])
                 self._changes.save_base(self.project_id, record.id, files)
             return files
 
@@ -270,36 +273,47 @@ class SessionOrchestrator(PipelineOrchestrator):
         except Exception as e:  # noqa: BLE001
             logger.warning("session %s: its proposals for the notes are not kept: %s", record.id, e)
 
-    async def _write(self, record: SessionRecord) -> None:
-        """The changes into the project. Raises :class:`ChangesError` when nothing was written; then it is the
+    async def _write(self, record: SessionRecord, picked: Sequence[NoteRecord] = ()) -> None:
+        """The changes into the project, then the notes that go with them. Raises :class:`ChangesError` when nothing was written; then it is the
         user's turn again. The approval is kept first, so a restart goes on from here."""
 
         await self._sessions.update(record.id, status="writing")
+        store, where = self._changes, (self.project_id, record.id, Path(self.project_path))
         try:
-            await asyncio.to_thread(self._changes.apply, self.project_id, record.id, Path(self.project_path))
+            await asyncio.to_thread(store.apply, *where)
+            try:
+                stored = await self._sessions.get(record.id)
+                await self._sessions.update(record.id, changes={**(stored.changes or {}), "state": "applied"})
+                if picked:
+                    await self._notes.store(self.project_id, picked)
+            except Exception as e:  # half an approval is none
+                logger.exception("session %s: the approval could not be stored", record.id)
+                await asyncio.to_thread(store.retract, *where)
+                raise ChangesError("核准沒有存成功，已還原寫入的檔案，請再試一次") from e
         except ChangesError:
-            await self._sessions.update(record.id, status="awaiting_approval")
+            stored = await self._sessions.get(record.id)
+            await self._sessions.update(
+                record.id, status="awaiting_approval", changes={**(stored.changes or {}), "state": "proposed"})
             raise
-        stored = await self._sessions.get(record.id)
-        await self._sessions.update(record.id, changes={**(stored.changes or {}), "state": "applied"})
 
-    async def deliver(self, task_id: str, picks: Sequence[Pick] = ()) -> bool:
+    async def deliver(self, task_id: str, picks: Sequence[Pick] = (), revision: str | None = None) -> bool:
         """Approve: write the changes, take over the picked proposals for the notes, then let the task go on.
         ``False``: it does not wait for the user. After a :class:`ChangesError` or :class:`NoteError` nothing of
-        both is done and it still waits."""
+        both is done and it still waits. ``revision``: the changes the user has seen."""
 
         if task_id in self._deciding or not self.is_awaiting_approval(task_id):
             return False
         self._deciding.add(task_id)
         try:
             record = await self._sessions.latest(self.project_id, task_id)
+            if revision is not None and revision != (record.changes or {}).get("revision"):
+                raise Outdated("修改內容已經更新，請重新查看差異後再核准")
             if not picks:
                 await self._write(record)
             else:
                 async with self._notes.locks[self.project_id]:
                     picked = await self._notes.check(self.project_id, picks)
-                    await self._write(record)
-                    await self._notes.store(self.project_id, picked)
+                    await self._write(record, picked)
             return self.approve(task_id)
         finally:
             self._deciding.discard(task_id)

@@ -11,6 +11,7 @@ from core.execution.workspace import MAX_PROJECT_BYTES, ROOT_EXCLUDED_DIRS, Work
 
 # The platform's own files: with them a session could give itself tasks or change how it is tested.
 SYSTEM_FILES = frozenset({"tasks.yaml", "todo.md", "execution.yaml"})
+STAGE = ".ala-write-"  # the folder new files are prepared in while they are written back
 MAX_FILES = 20_000
 MAX_SKIPPED = 100
 MAX_PATH = 400
@@ -24,7 +25,15 @@ class Export:
 
     def skip(self, path: str, why: str) -> None:
         if len(self.skipped) < MAX_SKIPPED:
-            self.skipped.setdefault("".join(c if c.isprintable() else "?" for c in path)[:MAX_PATH], why)
+            self.skipped.setdefault("".join(c if visible(c) else "?" for c in path)[:MAX_PATH], why)
+
+
+# Printable for Python, but nothing to see: fillers, the blank Braille cell, variation selectors.
+_BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
+
+
+def visible(c: str) -> bool:
+    return c.isprintable() and not _BLANK.match(c)
 
 
 def _refused(path: str, exclude: list[str]) -> tuple[str, str] | None:
@@ -32,21 +41,21 @@ def _refused(path: str, exclude: list[str]) -> tuple[str, str] | None:
     same here: on macOS and Windows ``.GIT/config`` is git's own file."""
 
     parts = path.split("/")
-    if any(p in ("", ".", "..") for p in parts) or "\\" in path or not path.isprintable() or len(path) > MAX_PATH:
+    if any(p in ("", ".", "..") for p in parts) or "\\" in path or not all(map(visible, path)) or len(path) > MAX_PATH:
         return path, "檔名不合法"
-    if path.casefold() in SYSTEM_FILES:
-        return path, "系統自己的檔案"
+    # Whatever they are: a folder named TODO.md is as bad as another TODO.md.
+    if (first := parts[0].casefold()) in SYSTEM_FILES | ROOT_EXCLUDED_DIRS or first.startswith(STAGE):
+        return parts[0], "系統自己的檔案"
     # ``.git`` may also be a file that names a repository elsewhere; Windows ignores a dot or space at the end.
     for i, part in enumerate(parts, 1):
         if part[-1] in ". ":
             return path, "檔名不合法"
-        if re.fullmatch(r"(?i)\.git|git~\d", part):
+        if re.fullmatch(r"(?i)\.git|git~\d|\.env(\..*)?", part):
             return "/".join(parts[:i]), "不帶回的項目"
     for i in range(1, len(parts) + 1):
         prefix, is_dir = "/".join(parts[:i]), i < len(parts)
         if _excluded(prefix, is_dir, exclude) or _excluded(prefix.casefold(), is_dir, []):
-            own = i == 1 and prefix.casefold() in ROOT_EXCLUDED_DIRS
-            return prefix, "系統自己的檔案" if own else "不帶回的項目"
+            return prefix, "不帶回的項目"
     return None
 
 

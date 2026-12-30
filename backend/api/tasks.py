@@ -41,7 +41,7 @@ from core.deliverables import (
     resolve_deliverable,
 )
 from core.runtime import ProjectInitFailedError
-from core.session.changes import ChangesError, Conflict
+from core.session.changes import ChangesError, Conflict, Outdated
 from core.session.notes import NoteError, NoteGone, Pick
 from core.session.space import SpaceError
 from core.task_logs import list_task_logs, resolve_task_log
@@ -73,6 +73,8 @@ class ApproveRequest(BaseModel):
     """Session lines: which of the lead's proposals go into the project notes; the others keep waiting."""
 
     notes: list[NotePick] = Field(default_factory=list, max_length=40)
+    # ``revision`` of the changes the user looked at: ``409`` when there are newer ones.
+    revision: str | None = None
 
 
 class RejectRequest(BaseModel):
@@ -286,7 +288,7 @@ def approve_task(project_id: str, task_id: str, request: Request, payload: Appro
         raise HTTPException(status_code=404, detail=f"Unknown project: {project_id}")
     if orchestrator.session_gate(task_id) is not None:
         picks = [Pick(n.id, n.text) for n in payload.notes] if payload else []
-        _, refused = _decide(runtime.approve_session(project_id, task_id, picks), runtime)
+        _, refused = _decide(runtime.approve_session(project_id, task_id, picks, payload and payload.revision), runtime)
         return refused or {"task_id": task_id, "decision": "approved"}
     if payload and payload.notes:
         raise HTTPException(status_code=422, detail="只有 session 線的任務可以存入筆記")
@@ -333,6 +335,8 @@ def _decide(work, runtime, refused: int = 500) -> tuple[Any, JSONResponse | None
         return runtime.run_on_loop(work, timeout=120), None
     except Conflict as exc:
         return None, JSONResponse(status_code=409, content={"detail": str(exc), "conflicts": exc.paths})
+    except Outdated as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ChangesError as exc:
         raise HTTPException(status_code=refused, detail=str(exc)) from exc
     except NoteError as exc:

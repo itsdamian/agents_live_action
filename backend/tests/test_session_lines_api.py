@@ -516,7 +516,7 @@ def test_a_write_cut_off_by_the_end_of_the_backend(world, tmp_path, monkeypatch)
         store = client.app.state.runtime.sessions.changes
 
     def step(what):
-        if what.startswith("place"):
+        if " to mock-demo/" in what:
             raise Killed
 
     asyncio.run(world.sessions.update(record.id, status="writing"))
@@ -593,3 +593,36 @@ def test_notes_by_hand(world, tmp_path):
         assert client.put(_url("/notes/99"), json={"text": "x"}).status_code == 409
         for bad in ("", " \u202e ", "x" * 301, "token=abcdef123456", "\x00"):
             assert _post(client, "/notes", {"text": bad}).status_code == 422, bad
+
+
+@pytest.mark.parametrize("breaks", ["update", "rewrite"])
+@pytest.mark.parametrize("then", ["approve", "abandon"])
+def test_an_approval_that_can_not_be_stored_leaves_nothing_in_the_project(world, tmp_path, monkeypatch, breaks, then):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client, "[team] a")
+        demo, (p,) = tmp_path / PROJECT / f"mock-demo/{id}.md", _notes(client)["proposals"]
+        repo, once = (world.sessions, [1]) if breaks == "update" else (world.notes, [1])
+        real = getattr(repo, breaks)
+
+        async def fails(*args, **kwargs):
+            if once and (breaks == "rewrite" or (kwargs.get("changes") or {}).get("state") == "applied"):
+                once.clear()
+                raise OSError("no database")
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(repo, breaks, fails)
+        body = {"notes": [{"id": p["id"]}]}
+        assert _post(client, f"/tasks/{id}/approve", body).status_code == 500 and not once
+        assert not demo.exists() and _notes(client)["notes"] == [] and _changes(client, id).json()["state"] == "proposed"
+        assert _post(client, f"/tasks/{id}/{then}", body).status_code == 200
+        wait_status(client, id, "done" if then == "approve" else "failed")
+        assert demo.exists() == bool(_notes(client)["notes"]) == (then == "approve")
+
+
+def test_only_the_changes_that_were_seen_are_approved(world, tmp_path):
+    with TestClient(world.app(tmp_path)) as client:
+        id = _at_gate(client)
+        revision = _changes(client, id).json()["revision"]
+        assert _post(client, f"/tasks/{id}/approve", {"revision": "older"}).status_code == 409
+        assert client.get(_url(f"/tasks/{id}")).json()["task"]["status"] == "awaiting_approval"
+        assert _post(client, f"/tasks/{id}/approve", {"revision": revision}).status_code == 200

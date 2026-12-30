@@ -695,3 +695,9 @@ class InMemoryNoteRepository:
             return False
         del self._notes[note_id]
         return True
+
+    async def rewrite(self, project_id: str, changed: dict[int, dict], gone: list[int]) -> None:
+        for note_id, fields in changed.items():
+            await self.update(project_id, note_id, **fields)
+        for note_id in gone:
+            await self.delete(project_id, note_id)

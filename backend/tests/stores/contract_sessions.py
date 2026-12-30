@@ -81,5 +81,11 @@ class NoteRepositoryContract:
             assert await notes.delete("p", a.id) and await notes.list("p") == [b] and await notes.list("q") == [other]
             with pytest.raises(ValueError):
                 await notes.update("p", b.id, task_id="q")
+            c = await notes.add(NoteRecord("p", "proposed", "c"))
+            await notes.rewrite("p", {b.id: {"text": "b2", "status": "approved"}, other.id: {"text": "x"}}, [c.id, other.id])
+            assert [(n.text, n.status) for n in await notes.list("p")] == [("b2", "approved")] and await notes.list("q") == [other]
+            with pytest.raises(ValueError):
+                await notes.rewrite("p", {b.id: {"task_id": "q"}}, [b.id])
+            assert await notes.get("p", b.id)
 
         asyncio.run(scenario())
